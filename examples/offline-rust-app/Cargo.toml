@@ -1,0 +1,8 @@
+[package]
+name = "offline-rust-app"
+version = "0.1.0"
+edition = "2021"
+
+# Example manifest for a locked Rust project. Replace with a real pinned registry crate and a
+# pinned Git revision (40-char commit SHA), generate `Cargo.lock`, then run `mitibox rust prepare`.
+[dependencies]

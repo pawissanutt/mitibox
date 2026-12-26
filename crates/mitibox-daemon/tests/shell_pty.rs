@@ -71,6 +71,8 @@ async fn setup_running_env(
                 ..ResourceProfile::default()
             },
             declared_services: Vec::new(),
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()

@@ -133,6 +133,7 @@ publishing host ports, joining the host network, or running any inbound TCP list
   Prints the exact pinned reference (`localhost/mitibox-node-shell@sha256:<digest>`) to pass to `mitiboxd --image`.
 - **Pinned upstream template**: [profiles/node-shell/Containerfile](../profiles/node-shell/Containerfile) documents building from a digest-pinned upstream `node` slim image.
 - **Offline web example & dependency prep guide**: [examples/offline-node-web/README.md](../examples/offline-node-web/README.md).
+- **Opt-in offline Rust profile & immutable Cargo dependencies**: [docs/rust-offline-deps.md](rust-offline-deps.md) and [profiles/rust-shell/](../profiles/rust-shell/) (enable via `mitiboxd --rust-image <repo>@sha256:<digest>`).
 
 ---
 

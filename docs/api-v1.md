@@ -81,6 +81,7 @@ Capabilities are enumerated in `Capability`:
 - `shell_attach_v1` — interactive PTY open, attach, resize, signal, detach, and close
 - `service_stream_v1` — internal loopback byte streams by `(env_id, generation, internal_port)`
 - `stream_cancellation_v1` — explicit cancellation of in-flight operations and streams
+- `rust_offline_deps_v1` — opt-in offline Rust profile with pinned toolchain and immutable vendored Cargo dependencies
 
 `ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
 - If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.

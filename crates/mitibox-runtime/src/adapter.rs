@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
-    EnvironmentId, EnvironmentSummary, ResourceProfile, RunGeneration, RuntimeHealth, ServiceInfo,
-    ServiceStatus, ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest,
-    SnapshotFormat, SnapshotId, SnapshotMetadata,
+    EnvironmentId, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RunGeneration,
+    RuntimeHealth, RustEnvironmentConfig, RustEnvironmentStatus, ServiceInfo, ServiceStatus,
+    ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest, SnapshotFormat, SnapshotId,
+    SnapshotMetadata,
 };
 
 use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
@@ -52,6 +53,15 @@ pub struct RuntimeCreateEnv {
     pub name: Option<String>,
     pub resources: ResourceProfile,
     pub declared_services: Vec<DeclaredService>,
+    pub profile: EnvironmentProfile,
+    pub rust: Option<RustEnvironmentConfig>,
+}
+
+/// Verified storage provisioning result returned to the daemon.
+#[derive(Debug, Clone)]
+pub struct ProvisionedStorage {
+    pub snapshot: SnapshotMetadata,
+    pub rust_status: Option<RustEnvironmentStatus>,
 }
 
 /// Request passed across the runtime boundary to open or resume a PTY shell.
@@ -128,7 +138,7 @@ pub trait RuntimeAdapter: Send + Sync {
         &self,
         ownership: &StorageOwnership,
         req: &RuntimeCreateEnv,
-    ) -> Result<SnapshotMetadata, ApiError>;
+    ) -> Result<ProvisionedStorage, ApiError>;
 
     /// Inspect environment storage ownership without following symlinks.
     fn inspect_environment_storage(

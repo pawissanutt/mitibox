@@ -14,7 +14,8 @@
     "snapshot_import_v1",
     "shell_attach_v1",
     "service_stream_v1",
-    "stream_cancellation_v1"
+    "stream_cancellation_v1",
+    "rust_offline_deps_v1"
   ],
   "fixtures": [
     "client_compatibility.json",

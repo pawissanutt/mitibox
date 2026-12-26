@@ -7,13 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use mitibox_client::MitiBoxClient;
 use mitibox_protocol::{
-    CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentState, OperationId,
-    ResourceProfile, RunGeneration, SnapshotFormat, SnapshotId,
+    CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentProfile, EnvironmentState,
+    OperationId, ProjectId, ResourceProfile, RunGeneration, RustDepBundleId, RustEnvironmentConfig,
+    SnapshotFormat, SnapshotId, TrustBoundaryId,
 };
-use mitibox_runtime::pack_directory_snapshot;
+use mitibox_runtime::{
+    list_rust_dep_bundles, pack_directory_snapshot, prepare_rust_dependency_bundle,
+    probe_rust_image_toolchain, verify_rust_dep_bundle, PinnedImageRef, PrepareRustDepsRequest,
+    RustDependencyPolicy,
+};
 
 use crate::error::format_client_error;
 use crate::service_cmd::{handle_service, print_service_list, ServiceAction};
@@ -83,6 +88,84 @@ enum Command {
         #[arg(long)]
         generation: Option<u64>,
     },
+    /// Trusted host-side preparation and verification for immutable offline Rust dependencies.
+    Rust {
+        #[command(subcommand)]
+        action: RustAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    NodeShell,
+    RustShell,
+}
+
+#[derive(Debug, Subcommand)]
+enum RustAction {
+    /// Prepare an immutable, checksum-verified Rust dependency bundle on the trusted host path.
+    Prepare {
+        /// Path to the locked Rust project directory (must contain Cargo.toml and Cargo.lock).
+        #[arg(long)]
+        source: PathBuf,
+        /// Authorized project identifier scoping this dependency bundle.
+        #[arg(long)]
+        project: String,
+        /// Host-enforced trust boundary identifier.
+        #[arg(long, default_value = "local-trusted")]
+        trust_boundary: String,
+        /// Digest-pinned Rust profile image reference (<repo>@sha256:<64 lowercase hex>).
+        #[arg(long)]
+        image: String,
+        /// Private 0700 MitiBox state directory (defaults to $MITIBOX_STATE_DIR / $XDG_DATA_HOME/mitibox).
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Target triple (defaults to the pinned image's primary installed target).
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional local Cargo registry mirror directory for offline preparation.
+        #[arg(long)]
+        local_registry: Option<PathBuf>,
+        /// Explicitly allow network fetches during trusted host-side preparation (disabled by default).
+        #[arg(long)]
+        allow_network: bool,
+        /// Path to podman binary used for offline image toolchain inspection.
+        #[arg(long, default_value = "podman")]
+        podman_bin: PathBuf,
+        /// Optional explicit direct cargo binary path (defaults to rustc sysroot cargo).
+        #[arg(long)]
+        cargo_bin: Option<PathBuf>,
+    },
+    /// Verify an immutable Rust dependency bundle against host policy, image, toolchain, and Cargo.lock.
+    Verify {
+        /// Bundle ID (`rdep_...`) to verify.
+        #[arg(long)]
+        bundle: String,
+        /// Project identifier expected to own the bundle.
+        #[arg(long)]
+        project: String,
+        /// Trust boundary expected to own the bundle.
+        #[arg(long, default_value = "local-trusted")]
+        trust_boundary: String,
+        /// Digest-pinned Rust profile image reference (<repo>@sha256:<64 lowercase hex>).
+        #[arg(long)]
+        image: String,
+        /// Project source directory containing Cargo.lock.
+        #[arg(long)]
+        source: PathBuf,
+        /// Private 0700 MitiBox state directory.
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Path to podman binary used for offline image toolchain inspection.
+        #[arg(long, default_value = "podman")]
+        podman_bin: PathBuf,
+    },
+    /// List prepared immutable Rust dependency bundles in the local private store.
+    List {
+        /// Private 0700 MitiBox state directory.
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -110,54 +193,7 @@ enum EnvAction {
     ///
     /// Exactly one of --snapshot, --from-dir, or --from-archive must be supplied.
     /// Local directories are packed into an immutable snapshot client-side and never bind-mounted.
-    Create {
-        /// Existing daemon snapshot ID (snap_...).
-        #[arg(
-            long,
-            conflicts_with_all = ["from_dir", "from_archive"],
-            required_unless_present_any = ["from_dir", "from_archive"]
-        )]
-        snapshot: Option<String>,
-        /// Pack and import a local project directory into an immutable snapshot before creating the env.
-        #[arg(
-            long,
-            conflicts_with_all = ["snapshot", "from_archive"],
-            required_unless_present_any = ["snapshot", "from_archive"]
-        )]
-        from_dir: Option<PathBuf>,
-        /// Import a local mitibox.snapshot.v1 ustar archive before creating the env.
-        #[arg(
-            long,
-            conflicts_with_all = ["snapshot", "from_dir"],
-            required_unless_present_any = ["snapshot", "from_dir"]
-        )]
-        from_archive: Option<PathBuf>,
-        #[arg(long)]
-        name: Option<String>,
-        /// Declare an internal loopback service port as `<name>:<port>` (repeatable).
-        #[arg(long = "service")]
-        services: Vec<String>,
-        /// CPU budget in millicores (100..=16000).
-        #[arg(long)]
-        cpu_millicores: Option<u32>,
-        /// Memory ceiling in MiB (64..=32768).
-        #[arg(long)]
-        memory_mib: Option<u32>,
-        /// Maximum processes/threads (16..=4096).
-        #[arg(long)]
-        pids_max: Option<u32>,
-        /// Total writable disk budget including persistent data in MiB (64..=65536).
-        #[arg(long)]
-        writable_disk_mib: Option<u32>,
-        /// Maximum concurrent interactive shells (1..=16).
-        #[arg(long)]
-        max_shells: Option<u16>,
-        /// Maximum concurrent private service streams (1..=64).
-        #[arg(long)]
-        max_service_streams: Option<u16>,
-        #[arg(long)]
-        op_id: Option<String>,
-    },
+    Create(Box<EnvCreateArgs>),
     /// Start a stopped environment (advances its run generation).
     Start {
         env_id: String,
@@ -189,6 +225,74 @@ enum EnvAction {
         #[arg(long)]
         op_id: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct EnvCreateArgs {
+    /// Existing daemon snapshot ID (snap_...).
+    #[arg(
+        long,
+        conflicts_with_all = ["from_dir", "from_archive"],
+        required_unless_present_any = ["from_dir", "from_archive"]
+    )]
+    snapshot: Option<String>,
+    /// Pack and import a local project directory into an immutable snapshot before creating the env.
+    #[arg(
+        long,
+        conflicts_with_all = ["snapshot", "from_archive"],
+        required_unless_present_any = ["snapshot", "from_archive"]
+    )]
+    from_dir: Option<PathBuf>,
+    /// Import a local mitibox.snapshot.v1 ustar archive before creating the env.
+    #[arg(
+        long,
+        conflicts_with_all = ["snapshot", "from_dir"],
+        required_unless_present_any = ["snapshot", "from_dir"]
+    )]
+    from_archive: Option<PathBuf>,
+    #[arg(long)]
+    name: Option<String>,
+    /// Container profile (`node-shell` default, or opt-in `rust-shell`).
+    #[arg(long, value_enum, default_value_t = ProfileArg::NodeShell)]
+    profile: ProfileArg,
+    /// Authorized project identifier (required for `--profile rust-shell`).
+    #[arg(long)]
+    project: Option<String>,
+    /// Host-enforced trust boundary identifier (used with `--profile rust-shell`).
+    #[arg(long, default_value = "local-trusted")]
+    trust_boundary: String,
+    /// Prepared immutable Rust dependency bundle ID (`rdep_...`).
+    #[arg(long)]
+    rust_bundle: Option<String>,
+    /// Optional pinned Rust toolchain override checked against bundle and image.
+    #[arg(long)]
+    rust_toolchain: Option<String>,
+    /// Optional pinned Rust target triple override checked against bundle and image.
+    #[arg(long)]
+    rust_target: Option<String>,
+    /// Declare an internal loopback service port as `<name>:<port>` (repeatable).
+    #[arg(long = "service")]
+    services: Vec<String>,
+    /// CPU budget in millicores (100..=16000).
+    #[arg(long)]
+    cpu_millicores: Option<u32>,
+    /// Memory ceiling in MiB (64..=32768).
+    #[arg(long)]
+    memory_mib: Option<u32>,
+    /// Maximum processes/threads (16..=4096).
+    #[arg(long)]
+    pids_max: Option<u32>,
+    /// Total writable disk budget including persistent data in MiB (64..=65536).
+    #[arg(long)]
+    writable_disk_mib: Option<u32>,
+    /// Maximum concurrent interactive shells (1..=16).
+    #[arg(long)]
+    max_shells: Option<u16>,
+    /// Maximum concurrent private service streams (1..=64).
+    #[arg(long)]
+    max_service_streams: Option<u16>,
+    #[arg(long)]
+    op_id: Option<String>,
 }
 
 #[tokio::main]
@@ -272,7 +376,76 @@ async fn import_local_snapshot(
         .map_err(|e| format_client_error(&e, socket_path))
 }
 
+fn default_state_dir() -> Result<PathBuf, String> {
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(data_home).join("mitibox"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(".local/share/mitibox"));
+    }
+    Err("neither XDG_DATA_HOME nor HOME is set; pass --state-dir <path>".to_string())
+}
+
+fn resolve_local_image_id(podman_bin: &std::path::Path, image: &PinnedImageRef) -> Result<String, String> {
+    let out = std::process::Command::new(podman_bin)
+        .args(["image", "inspect", "--format", "{{.Id}}", image.as_str()])
+        .output()
+        .map_err(|e| format!("failed to run '{}': {e}", podman_bin.display()))?;
+    if out.status.success() {
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
+    let list_out = std::process::Command::new(podman_bin)
+        .args(["images", "--format", "json"])
+        .output()
+        .map_err(|e| format!("failed to run '{} images': {e}", podman_bin.display()))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "failed to list local Podman images: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&list_out.stdout)
+        .map_err(|e| format!("failed to parse podman images JSON: {e}"))?;
+    for entry in entries {
+        let Some(id) = entry.get("Id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let insp = std::process::Command::new(podman_bin)
+            .args(["image", "inspect", "--format", "json", id])
+            .output()
+            .map_err(|e| format!("failed to inspect image: {e}"))?;
+        if !insp.status.success() {
+            continue;
+        }
+        if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&insp.stdout) {
+            if let Some(item) = arr.first() {
+                let d_ok = item
+                    .get("Digest")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|d| d == image.digest());
+                let rd_ok = item
+                    .get("RepoDigests")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|rd| rd.iter().filter_map(serde_json::Value::as_str).any(|x| x == image.as_str()));
+                if d_ok || rd_ok {
+                    return Ok(id.to_string());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "pinned image '{}' is not present in local Podman storage; silent pulls are disabled",
+        image.as_str()
+    ))
+}
+
 async fn run(cli: Cli) -> Result<i32, String> {
+    if let Command::Rust { action } = cli.command {
+        return run_rust_local_command(action, cli.json).map(|()| 0);
+    }
     let socket_path = resolve_socket(cli.socket)?;
     let mut client = MitiBoxClient::connect(&socket_path)
         .await
@@ -404,6 +577,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                 } else {
                     println!("env_id:     {}", detail.env_id);
                     println!("name:       {}", detail.name.as_deref().unwrap_or("-"));
+                    println!("profile:    {:?}", detail.profile);
                     match &detail.state {
                         EnvironmentState::Uncertain { reason } => {
                             println!("state:      Uncertain");
@@ -442,23 +616,65 @@ async fn run(cli: Cli) -> Result<i32, String> {
                             .collect();
                         println!("services:   {}", list.join(", "));
                     }
+                    if let Some(ref rust) = detail.rust {
+                        let dr = &rust.dependency_reuse;
+                        let cc = &rust.compiler_cache;
+                        println!(
+                            "deps:       bundle={} project={} boundary={} reused={} (registry={}, git={}) fetched={} unpacked_in_guest={} immutable_bytes={} ro_verified={}",
+                            dr.bundle_id,
+                            dr.project_id,
+                            dr.trust_boundary,
+                            dr.reused_crates,
+                            dr.registry_crates,
+                            dr.git_crates,
+                            dr.fetched_crates,
+                            dr.unpacked_in_guest,
+                            dr.immutable_store_bytes,
+                            dr.immutable_mount_verified
+                        );
+                        println!(
+                            "compiler:   enabled={} hits={} misses={} bypasses={} compiled_fresh={} target_fresh={}",
+                            cc.enabled,
+                            cc.hits,
+                            cc.misses,
+                            cc.bypasses,
+                            cc.compiled_fresh,
+                            cc.target_fresh
+                        );
+                        println!(
+                            "paths:      workspace={} cargo_home={} target={} deps={} config={} rustup={}",
+                            rust.internal_paths.workspace_dir,
+                            rust.internal_paths.cargo_home,
+                            rust.internal_paths.target_dir,
+                            rust.internal_paths.deps_dir,
+                            rust.internal_paths.cargo_config_path,
+                            rust.internal_paths.rustup_home
+                        );
+                    }
                 }
                 Ok(0)
             }
-            EnvAction::Create {
-                snapshot,
-                from_dir,
-                from_archive,
-                name,
-                services,
-                cpu_millicores,
-                memory_mib,
-                pids_max,
-                writable_disk_mib,
-                max_shells,
-                max_service_streams,
-                op_id,
-            } => {
+            EnvAction::Create(args) => {
+                let EnvCreateArgs {
+                    snapshot,
+                    from_dir,
+                    from_archive,
+                    name,
+                    profile,
+                    project,
+                    trust_boundary,
+                    rust_bundle,
+                    rust_toolchain,
+                    rust_target,
+                    services,
+                    cpu_millicores,
+                    memory_mib,
+                    pids_max,
+                    writable_disk_mib,
+                    max_shells,
+                    max_service_streams,
+                    op_id,
+                } = *args;
                 let snapshot_id = if let Some(raw_snap) = snapshot {
                     SnapshotId::parse(raw_snap).map_err(|e| e.to_string())?
                 } else if let Some(dir_path) = from_dir {
@@ -514,6 +730,33 @@ async fn run(cli: Cli) -> Result<i32, String> {
                 if let Some(v) = max_service_streams {
                     resources.max_service_streams = v;
                 }
+                let (env_profile, rust_cfg) = match profile {
+                    ProfileArg::NodeShell => (EnvironmentProfile::NodeShell, None),
+                    ProfileArg::RustShell => {
+                        let raw_project = project.ok_or_else(|| {
+                            "--project <id> is required when --profile rust-shell".to_string()
+                        })?;
+                        let project_id = ProjectId::parse(raw_project).map_err(|e| e.to_string())?;
+                        let boundary =
+                            TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+                        let dep_bundle_id = match rust_bundle {
+                            Some(raw) => {
+                                Some(RustDepBundleId::parse(raw).map_err(|e| e.to_string())?)
+                            }
+                            None => None,
+                        };
+                        (
+                            EnvironmentProfile::RustShell,
+                            Some(RustEnvironmentConfig {
+                                project_id,
+                                trust_boundary: boundary,
+                                dep_bundle_id,
+                                toolchain: rust_toolchain,
+                                target: rust_target,
+                            }),
+                        )
+                    }
+                };
                 let resp = client
                     .create_environment(CreateEnvironmentRequest {
                         operation_id,
@@ -521,6 +764,8 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         name,
                         resources,
                         declared_services,
+                        profile: env_profile,
+                        rust: rust_cfg,
                     })
                     .await
                     .map_err(|e| format_client_error(&e, &socket_path))?;
@@ -658,6 +903,166 @@ async fn run(cli: Cli) -> Result<i32, String> {
                 .map_err(|e| format_client_error(&e, &socket_path))?;
             print_service_list(&services, cli.json)?;
             Ok(0)
+        }
+        Command::Rust { .. } => unreachable!("handled before daemon connect"),
+    }
+}
+
+fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), String> {
+    match action {
+        RustAction::Prepare {
+            source,
+            project,
+            trust_boundary,
+            image,
+            state_dir,
+            target,
+            local_registry,
+            allow_network,
+            podman_bin,
+            cargo_bin,
+        } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let project_id = ProjectId::parse(project).map_err(|e| e.to_string())?;
+            let boundary = TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+            let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+            let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
+            let image_tc =
+                probe_rust_image_toolchain(&podman_bin, &image_id).map_err(|e| e.to_string())?;
+            let expected_toolchain = image_tc
+                .to_record(target.as_deref())
+                .map_err(|e| e.to_string())?;
+
+            let prepared = prepare_rust_dependency_bundle(&PrepareRustDepsRequest {
+                state_dir,
+                source_dir: source,
+                project_id,
+                trust_boundary: boundary,
+                image: pinned_image,
+                expected_toolchain,
+                local_registry_dir: local_registry,
+                allow_network,
+                cargo_bin,
+                git_bin: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "manifest": prepared.manifest,
+                        "reused_existing": prepared.reused_existing,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("bundle_id:      {}", prepared.manifest.bundle_id);
+                println!("project:        {}", prepared.manifest.project_id);
+                println!("trust_boundary: {}", prepared.manifest.trust_boundary);
+                println!("image_digest:   {}", prepared.manifest.image_digest);
+                println!("toolchain:      {}", prepared.manifest.toolchain.toolchain);
+                println!("target:         {}", prepared.manifest.toolchain.target);
+                println!("lockfile:       {}", prepared.manifest.lockfile_sha256);
+                println!("crates:         {}", prepared.manifest.sources.len());
+                println!("tree_sha256:    {}", prepared.manifest.tree_sha256);
+                println!("reused:         {}", prepared.reused_existing);
+            }
+            Ok(())
+        }
+        RustAction::Verify {
+            bundle,
+            project,
+            trust_boundary,
+            image,
+            source,
+            state_dir,
+            podman_bin,
+        } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let bundle_id = RustDepBundleId::parse(bundle).map_err(|e| e.to_string())?;
+            let project_id = ProjectId::parse(project).map_err(|e| e.to_string())?;
+            let boundary = TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+            let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+            let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
+            let image_tc =
+                probe_rust_image_toolchain(&podman_bin, &image_id).map_err(|e| e.to_string())?;
+            let lockfile = fs::read_to_string(source.join("Cargo.lock"))
+                .map_err(|e| format!("failed to read Cargo.lock: {e}"))?;
+            let policy =
+                RustDependencyPolicy::with_allowed_projects(boundary.clone(), [project_id.clone()]);
+            let verified = verify_rust_dep_bundle(
+                &state_dir,
+                &policy,
+                pinned_image.digest(),
+                &image_tc,
+                &RustEnvironmentConfig {
+                    project_id,
+                    trust_boundary: boundary,
+                    dep_bundle_id: Some(bundle_id),
+                    toolchain: None,
+                    target: None,
+                },
+                &lockfile,
+            )
+            .map_err(|e| e.to_string())?;
+
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&verified.reuse_report)
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                let r = &verified.reuse_report;
+                println!("verified:       true");
+                println!("bundle_id:      {}", r.bundle_id);
+                println!("project:        {}", r.project_id);
+                println!("trust_boundary: {}", r.trust_boundary);
+                println!("toolchain:      {}", r.toolchain);
+                println!("target:         {}", r.target);
+                println!(
+                    "crates:         {} (registry={}, git={})",
+                    r.total_vendored_crates, r.registry_crates, r.git_crates
+                );
+                println!("bytes:          {}", r.immutable_store_bytes);
+            }
+            Ok(())
+        }
+        RustAction::List { state_dir } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let bundles = list_rust_dep_bundles(&state_dir).map_err(|e| e.to_string())?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&bundles).map_err(|e| e.to_string())?
+                );
+            } else if bundles.is_empty() {
+                println!("(no prepared Rust dependency bundles)");
+            } else {
+                for b in bundles {
+                    println!(
+                        "{}  project={}  boundary={}  toolchain={}  target={}  crates={}  bytes={}",
+                        b.bundle_id,
+                        b.project_id,
+                        b.trust_boundary,
+                        b.toolchain.toolchain,
+                        b.toolchain.target,
+                        b.sources.len(),
+                        b.total_bytes
+                    );
+                }
+            }
+            Ok(())
         }
     }
 }

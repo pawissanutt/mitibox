@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use mitibox_protocol::{
     ApiError, Capability, CreateEnvironmentRequest, CreateEnvironmentResponse, DaemonStatus,
-    DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentState,
-    EnvironmentSummary, ErrorCode, ImportSnapshotResponse, OperationId, Response, RunGeneration,
-    ServiceInfo, ServiceStatus, ShellCloseReason, PROTOCOL_VERSION,
+    DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentProfile,
+    EnvironmentState, EnvironmentSummary, ErrorCode, ImportSnapshotResponse, OperationId, Response,
+    RunGeneration, ServiceInfo, ServiceStatus, ShellCloseReason, PROTOCOL_VERSION,
 };
 use mitibox_protocol::messages::LifecycleMutationResponse;
 use mitibox_runtime::{
@@ -1005,6 +1005,18 @@ impl LifecycleManager {
             return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason)
                 .with_operation_id(req.operation_id));
         }
+        if req.profile == EnvironmentProfile::RustShell
+            && !rt_info.capabilities.supports(Capability::RustOfflineDepsV1)
+        {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::RustOfflineDepsV1)
+                .unwrap_or("offline Rust profile is not enabled");
+            return Err(
+                ApiError::unsupported_capability(Capability::RustOfflineDepsV1, reason)
+                    .with_operation_id(req.operation_id),
+            );
+        }
         req.validate(rt_info.limits.max_declared_services_per_env)?;
 
         let op_id = req.operation_id.clone();
@@ -1061,12 +1073,15 @@ impl LifecycleManager {
             let rec = PersistedEnvRecord {
                 env_id: env_id.clone(),
                 name: req.name.clone(),
+                profile: req.profile,
                 snapshot_id: snapshot_meta.snapshot_id.clone(),
                 snapshot_digest: snapshot_meta.digest.clone(),
                 state: EnvironmentState::Creating,
                 run_generation: RunGeneration::NEVER_STARTED,
                 resources: req.resources.clone(),
                 declared_services: req.declared_services.clone(),
+                rust_config: req.rust.clone(),
+                rust_status: None,
                 storage_ownership: storage_ownership.clone(),
                 active_run: None,
                 pending_run: None,
@@ -1092,6 +1107,8 @@ impl LifecycleManager {
             name: req.name,
             resources: req.resources,
             declared_services: req.declared_services,
+            profile: req.profile,
+            rust: req.rust,
         };
         let own_for_rt = storage_ownership.clone();
         let provision_res = self
@@ -1099,7 +1116,7 @@ impl LifecycleManager {
             .await;
 
         match provision_res {
-            Ok(_) => {
+            Ok(provisioned) => {
                 let mut core = self.core.lock().await;
                 let rec = core
                     .persisted
@@ -1108,6 +1125,7 @@ impl LifecycleManager {
                     .expect("creating record exists");
                 rec.state = EnvironmentState::Stopped;
                 rec.pending_operation = None;
+                rec.rust_status = provisioned.rust_status;
                 let detail = rec.to_detail();
                 let resp = Response::CreateEnvironment(CreateEnvironmentResponse {
                     environment: detail,

@@ -12,8 +12,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use mitibox_protocol::{
-    DeclaredService, EnvironmentDetail, EnvironmentId, EnvironmentState, EnvironmentSummary,
-    ResourceProfile, RunGeneration, SnapshotDigest, SnapshotId,
+    DeclaredService, EnvironmentDetail, EnvironmentId, EnvironmentProfile, EnvironmentState,
+    EnvironmentSummary, ResourceProfile, RunGeneration, RustEnvironmentConfig,
+    RustEnvironmentStatus, SnapshotDigest, SnapshotId,
 };
 use mitibox_runtime::{RunOwnership, RuntimeInstanceId, StorageOwnership};
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,8 @@ pub struct PersistedEnvRecord {
     pub env_id: EnvironmentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "EnvironmentProfile::is_default")]
+    pub profile: EnvironmentProfile,
     pub snapshot_id: SnapshotId,
     pub snapshot_digest: SnapshotDigest,
     pub state: EnvironmentState,
@@ -131,6 +134,10 @@ pub struct PersistedEnvRecord {
     pub resources: ResourceProfile,
     #[serde(default)]
     pub declared_services: Vec<DeclaredService>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_config: Option<RustEnvironmentConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_status: Option<RustEnvironmentStatus>,
     pub storage_ownership: StorageOwnership,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunOwnership>,
@@ -149,6 +156,7 @@ impl PersistedEnvRecord {
         EnvironmentSummary {
             env_id: self.env_id.clone(),
             name: self.name.clone(),
+            profile: self.profile,
             snapshot_id: self.snapshot_id.clone(),
             state: self.state.clone(),
             run_generation: self.run_generation,
@@ -159,6 +167,7 @@ impl PersistedEnvRecord {
         EnvironmentDetail {
             env_id: self.env_id.clone(),
             name: self.name.clone(),
+            profile: self.profile,
             snapshot_id: self.snapshot_id.clone(),
             snapshot_digest: self.snapshot_digest.clone(),
             state: self.state.clone(),
@@ -167,6 +176,7 @@ impl PersistedEnvRecord {
             declared_services: self.declared_services.clone(),
             active_shells: 0,
             active_service_streams: 0,
+            rust: self.rust_status.clone().map(Box::new),
         }
     }
 }
@@ -439,12 +449,15 @@ mod tests {
             PersistedEnvRecord {
                 env_id: env_id.clone(),
                 name: Some("persisted".to_string()),
+                profile: EnvironmentProfile::NodeShell,
                 snapshot_id: snap_id,
                 snapshot_digest: snap_digest,
                 state: EnvironmentState::Stopped,
                 run_generation: RunGeneration::NEVER_STARTED,
                 resources: ResourceProfile::default(),
                 declared_services: Vec::new(),
+                rust_config: None,
+                rust_status: None,
                 storage_ownership: StorageOwnership {
                     instance_id: inst.clone(),
                     env_id: env_id.clone(),

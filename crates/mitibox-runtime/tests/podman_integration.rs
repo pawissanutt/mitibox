@@ -222,6 +222,8 @@ async fn two_offline_node_instances_share_port_3000_with_distinct_persistent_wri
                 name: "web".to_string(),
                 internal_port: 3000,
             }],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -237,6 +239,8 @@ async fn two_offline_node_instances_share_port_3000_with_distinct_persistent_wri
                 name: "web".to_string(),
                 internal_port: 3000,
             }],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -535,6 +539,8 @@ fn enforces_cpu_memory_pids_and_complete_writable_disk_budgets_including_persist
                 ..ResourceProfile::default()
             },
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .unwrap();
 
@@ -782,6 +788,8 @@ fn cleans_up_partial_starts_leaving_zero_orphan_containers_or_mounts() {
                 ..ResourceProfile::default()
             },
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .unwrap();
     let env_dir = runtime.private_env_dir_for_tests(&env.env_id).unwrap();
@@ -926,6 +934,8 @@ async fn daemon_restart_with_running_podman_environment_retains_edits_and_preser
                 name: "web".to_string(),
                 internal_port: 3000,
             }],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -1106,6 +1116,8 @@ async fn podman_ambiguous_ownership_and_symlink_storage_block_delete_and_preserv
                 ..ResourceProfile::default()
             },
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -1266,6 +1278,8 @@ async fn podman_interrupted_create_and_delete_cleanup() {
                 ..ResourceProfile::default()
             },
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -1321,6 +1335,9 @@ async fn podman_interrupted_create_and_delete_cleanup() {
             }),
             capacity_reserved: false,
             uncertain_kind: None,
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust_config: None,
+            rust_status: None,
         },
     );
     if let Some(rec) = state.environments.get_mut(&env_del.env_id) {
@@ -1527,6 +1544,8 @@ async fn podman_private_service_streams_same_port_host_decoy_websocket_half_clos
             name: Some("svc-copy-a".to_string()),
             resources: profile.clone(),
             declared_services: services.clone(),
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -1538,6 +1557,8 @@ async fn podman_private_service_streams_same_port_host_decoy_websocket_half_clos
             name: Some("svc-copy-b".to_string()),
             resources: profile,
             declared_services: services,
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -1944,6 +1965,8 @@ async fn podman_pty_server_in_shell_one_disconnect_inspect_in_shell_two_utf8_res
                 name: "web".to_string(),
                 internal_port: 3000,
             }],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -2145,6 +2168,8 @@ async fn podman_pty_contention_cross_env_backpressure_invalidation_no_log_leak_a
             name: Some("pty-a".to_string()),
             resources: profile.clone(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -2156,6 +2181,8 @@ async fn podman_pty_contention_cross_env_backpressure_invalidation_no_log_leak_a
             name: Some("pty-b".to_string()),
             resources: profile,
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()

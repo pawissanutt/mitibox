@@ -7,8 +7,8 @@ use crate::ids::{
 };
 use crate::types::{
     validate_env_name, Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService,
-    EnvironmentDetail, EnvironmentSummary, ResourceProfile, RuntimeHealth, ServiceInfo, ShellMode,
-    ShellSignal, SnapshotFormat, SnapshotMetadata,
+    EnvironmentDetail, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RuntimeHealth,
+    RustEnvironmentConfig, ServiceInfo, ShellMode, ShellSignal, SnapshotFormat, SnapshotMetadata,
 };
 use crate::version::ProtocolVersion;
 
@@ -148,6 +148,10 @@ pub struct CreateEnvironmentRequest {
     pub resources: ResourceProfile,
     #[serde(default)]
     pub declared_services: Vec<DeclaredService>,
+    #[serde(default, skip_serializing_if = "EnvironmentProfile::is_default")]
+    pub profile: EnvironmentProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust: Option<RustEnvironmentConfig>,
 }
 
 impl CreateEnvironmentRequest {
@@ -156,6 +160,27 @@ impl CreateEnvironmentRequest {
             validate_env_name(name)?;
         }
         self.resources.validate()?;
+        match self.profile {
+            EnvironmentProfile::NodeShell => {
+                if self.rust.is_some() {
+                    return Err(ValidationError::OutOfBounds {
+                        field: "rust",
+                        reason: "rust configuration is only valid when profile is 'rust_shell'"
+                            .to_string(),
+                    });
+                }
+            }
+            EnvironmentProfile::RustShell => {
+                let Some(ref cfg) = self.rust else {
+                    return Err(ValidationError::OutOfBounds {
+                        field: "rust",
+                        reason: "rust configuration is required when profile is 'rust_shell'"
+                            .to_string(),
+                    });
+                };
+                cfg.validate()?;
+            }
+        }
         if self.declared_services.len() > max_services as usize {
             return Err(ValidationError::OutOfBounds {
                 field: "declared_services",
@@ -419,7 +444,62 @@ mod tests {
             name: Some("svc-test".to_string()),
             resources: ResourceProfile::default(),
             declared_services: services,
+            profile: EnvironmentProfile::NodeShell,
+            rust: None,
         }
+    }
+
+    #[test]
+    fn create_env_rust_profile_validation_and_v1_backwards_compat() {
+        // Legacy v1.0 JSON without `profile` or `rust` still deserializes as NodeShell.
+        let legacy_json = r#"{
+            "operation_id": "op_legacy_1",
+            "snapshot_id": "snap_0123456789abcdef",
+            "name": "web-a"
+        }"#;
+        let legacy: CreateEnvironmentRequest = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.profile, EnvironmentProfile::NodeShell);
+        assert!(legacy.rust.is_none());
+        assert!(legacy.validate(4).is_ok());
+        // Default fields are omitted from serialization for wire compatibility.
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded.get("profile").is_none());
+        assert!(encoded.get("rust").is_none());
+
+        let rust_cfg = RustEnvironmentConfig {
+            project_id: crate::ids::ProjectId::parse("demo-app").unwrap(),
+            trust_boundary: crate::ids::TrustBoundaryId::parse("local-trusted").unwrap(),
+            dep_bundle_id: Some(
+                crate::ids::RustDepBundleId::parse("rdep_0123456789abcdef").unwrap(),
+            ),
+            toolchain: Some("1.100.1-x86_64-unknown-linux-gnu".to_string()),
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+        };
+
+        // NodeShell rejects `rust`.
+        let mut node_with_rust = sample_create_req(vec![]);
+        node_with_rust.rust = Some(rust_cfg.clone());
+        assert!(node_with_rust.validate(4).is_err());
+
+        // RustShell requires `rust`.
+        let mut rust_missing_cfg = sample_create_req(vec![]);
+        rust_missing_cfg.profile = EnvironmentProfile::RustShell;
+        assert!(rust_missing_cfg.validate(4).is_err());
+
+        // Valid RustShell request passes and serializes profile explicitly.
+        let mut rust_ok = sample_create_req(vec![]);
+        rust_ok.profile = EnvironmentProfile::RustShell;
+        rust_ok.rust = Some(rust_cfg.clone());
+        assert!(rust_ok.validate(4).is_ok());
+        let rust_json = serde_json::to_value(&rust_ok).unwrap();
+        assert_eq!(rust_json["profile"], "rust_shell");
+
+        // Invalid toolchain string fails validation.
+        let mut bad_tc = rust_ok;
+        let mut bad_cfg = rust_cfg;
+        bad_cfg.toolchain = Some("1.100/bad".to_string());
+        bad_tc.rust = Some(bad_cfg);
+        assert!(bad_tc.validate(4).is_err());
     }
 
     #[test]

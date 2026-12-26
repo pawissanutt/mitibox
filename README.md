@@ -6,15 +6,13 @@ MitiBox is a standalone local Linux development environment service, Rust client
 
 ## Workspace Layout
 
-- [`crates/mitibox-protocol`](crates/mitibox-protocol): Versioned wire protocol (`v1.0`), 9-byte binary framing, opaque identifiers, bounded resource profiles, capabilities, and typed errors (zero runtime or Kithyard dependencies).
-- [`crates/mitibox-runtime`](crates/mitibox-runtime): `RuntimeAdapter` trait boundary, bounded `mitibox.snapshot.v1` (`ustar`) archive validator/packer/safe extractor, pure-Rust `mitibox-quotafs` FUSE3 quota daemon, rootless Linux `PodmanRuntime`, container PTY bridge (`shell_attach_v1`), namespace-local `setns`/`SCM_RIGHTS` service connector (`service_stream_v1`), and deterministic in-memory `FakeRuntime`.
-- [`crates/mitibox-daemon`](crates/mitibox-daemon): Local Unix-socket daemon library and `mitiboxd` binary with `0700`/`0600` permissions, `SO_PEERCRED` same-user checks, lockfile-guarded stale-socket recovery, atomic durable lifecycle state (`<state_dir>/daemon/state.json`), host capacity reservation, ownership verification, startup crash reconciliation, multiplexed resumable PTY sessions, multiplexed private service streams, and zero TCP listeners.
-- [`crates/mitibox-client`](crates/mitibox-client): Typed async Rust client (`MitiBoxClient`, `ShellSession`, `ServiceStream`) for local Unix-socket negotiation, lifecycle operations, resumable interactive shells, and private loopback service streams (zero Podman or Kithyard dependencies).
-- [`crates/mitibox-cli`](crates/mitibox-cli): Standalone `mitibox` terminal CLI built over `mitibox-client` exposing snapshots, environment lifecycle, interactive shells, private service inspection/HTTP/WebSocket/raw stdio access, and actionable errors.
 - [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
+- [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
+- [`profiles/rust-shell/`](profiles/rust-shell/): Opt-in reproducible offline Rust OCI profile (`Containerfile` and digest-pinned `build-local-profile.sh`).
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
+- [`examples/offline-rust-app/`](examples/offline-rust-app/): Minimal offline Rust app template and dependency preparation guide.
 - [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`).
 - [`scripts/package-client.sh`](scripts/package-client.sh): Reproducible local packaging script producing versioned `.crate` archives, an offline Cargo directory-source bundle, `fixtures/protocol/v1/`, and `SHA256SUMS` (no external publishing, zero relative path dependencies).
 
@@ -200,6 +198,7 @@ cargo test -p mitibox-daemon --test protocol_fixtures           # Golden v1 fixt
 cargo test -p mitibox-daemon --test lifecycle_recovery          # Durable transitions, capacity, crash reconciliation
 cargo test -p mitibox-daemon --test service_streams             # Private service streams, HTTP/WS, half-close, bounds
 cargo test -p mitibox-daemon --test shell_pty                   # Resumable PTYs, single-writer, replay, backpressure
+cargo test -p mitibox-daemon --test rust_offline_deps           # Opt-in offline Rust policy, lockfile, and reuse reports
 cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, errors
 cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check
 ```
@@ -216,4 +215,8 @@ cargo test -p mitibox-cli --test podman_e2e_journey -- --ignored --test-threads=
 
 # Runtime rootless Podman integration suite (isolation, cgroup v2 + FUSE3 quota, crash recovery, PTYs, netns streams):
 cargo test -p mitibox-runtime --test podman_integration -- --ignored --test-threads=1 --nocapture
+
+# Opt-in offline Rust rootless Podman suite (two fresh envs, git+registry offline build, mutation/lockfile/policy/budgets):
+./profiles/rust-shell/build-local-profile.sh
+cargo test -p mitibox-runtime --test rust_podman_integration -- --ignored --test-threads=1 --nocapture
 ```

@@ -111,6 +111,8 @@ async fn lost_replies_across_lifecycle_and_restart_replay_without_duplication() 
             name: "web".to_string(),
             internal_port: 3000,
         }],
+        profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+        rust: None,
     };
     let created = client.create_environment(create_req.clone()).await.unwrap();
     let env_id = created.environment.env_id.clone();
@@ -240,6 +242,8 @@ async fn client_disconnect_leaves_work_running_stop_invalidates_access_and_resum
                 name: "web".to_string(),
                 internal_port: 3000,
             }],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -399,6 +403,8 @@ async fn concurrent_starts_same_op_different_op_and_tight_capacity() {
             name: Some("env-1".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -410,6 +416,8 @@ async fn concurrent_starts_same_op_different_op_and_tight_capacity() {
             name: Some("env-2".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -504,6 +512,8 @@ async fn capacity_released_only_after_verified_exit_or_cleaned_up_start() {
             name: Some("cap-env".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -611,6 +621,8 @@ async fn interrupted_create_and_delete_reconciliation() {
             name: Some("create-done".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -622,6 +634,8 @@ async fn interrupted_create_and_delete_reconciliation() {
             name: Some("del-present".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -633,6 +647,8 @@ async fn interrupted_create_and_delete_reconciliation() {
             name: Some("del-ambig".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -644,6 +660,8 @@ async fn interrupted_create_and_delete_reconciliation() {
             name: Some("del-gone".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -686,6 +704,9 @@ async fn interrupted_create_and_delete_reconciliation() {
             }),
             capacity_reserved: false,
             uncertain_kind: None,
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust_config: None,
+            rust_status: None,
         },
     );
 
@@ -697,6 +718,8 @@ async fn interrupted_create_and_delete_reconciliation() {
         name: Some("create-done".to_string()),
         resources: small_profile(),
         declared_services: vec![],
+        profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+        rust: None,
     });
     if let Some(rec) = state.environments.get_mut(&env_create_done.env_id) {
         rec.state = EnvironmentState::Creating;
@@ -854,6 +877,8 @@ async fn restart_with_running_env_preserves_unrelated_container_and_handles_inte
             name: Some("running-env".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -865,6 +890,8 @@ async fn restart_with_running_env_preserves_unrelated_container_and_handles_inte
             name: Some("exited-env".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -876,6 +903,8 @@ async fn restart_with_running_env_preserves_unrelated_container_and_handles_inte
             name: Some("starting-running".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -887,6 +916,8 @@ async fn restart_with_running_env_preserves_unrelated_container_and_handles_inte
             name: Some("starting-created".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -898,6 +929,8 @@ async fn restart_with_running_env_preserves_unrelated_container_and_handles_inte
             name: Some("stopping-env".to_string()),
             resources: small_profile(),
             declared_services: vec![],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -1119,6 +1152,8 @@ async fn ambiguous_ownership_variants_block_destructive_ops_preserve_containers_
                 name: Some(format!("amb-{case}")),
                 resources: small_profile(),
                 declared_services: vec![],
+                profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+                rust: None,
             })
             .await
             .unwrap()

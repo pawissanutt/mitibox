@@ -24,17 +24,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
-    EnvironmentId, EnvironmentState, EnvironmentSummary, ErrorCode, NetworkMode, ResourceProfile,
-    RunGeneration, RuntimeHealth, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId,
-    ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
+    EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
+    NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustEnvironmentConfig,
+    RustEnvironmentStatus, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal,
+    SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{
-    RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeServiceTransport, RuntimeShellHandle,
-    StartContainerError,
+    ProvisionedStorage, RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo,
+    RuntimeOpenServiceStream, RuntimeOpenShell, RuntimeServiceStreamHandle,
+    RuntimeServiceTransport, RuntimeShellHandle, StartContainerError,
 };
 use crate::netns::{
     dial_container_loopback, inspect_process_netns, probe_loopback_listening_ports,
@@ -46,12 +48,19 @@ use crate::ownership::{
 };
 use crate::pty::{PodmanPty, RuntimePty, RuntimeSpawnPty};
 use crate::quotafs::{read_proc_starttime, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
+use crate::rust_deps::{
+    initial_rust_environment_status, probe_rust_image_toolchain, verify_rust_dep_bundle,
+    RustDependencyPolicy, VerifiedImageToolchain, CONTAINER_RUSTUP_HOME,
+    CONTAINER_RUST_CARGO_CONFIG_DIR, CONTAINER_RUST_CARGO_HOME, CONTAINER_RUST_DEPS_DIR,
+    CONTAINER_RUST_TARGET_DIR,
+};
 use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot};
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVICE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER_MARKER_FILE: &str = ".mitibox-owner.json";
+const PROFILE_MARKER_FILE: &str = ".mitibox-profile.json";
 const QUOTAFS_META_FILE: &str = "quotafs.meta.json";
 const CPU_PERIOD_MICROS: u64 = 100_000;
 const CONTAINER_HOME_DIR: &str = "/home/mitibox";
@@ -179,6 +188,39 @@ impl WritableBudgetSplit {
     }
 }
 
+/// Opt-in configuration enabling the offline Rust profile alongside the default Node profile.
+#[derive(Debug, Clone)]
+pub struct RustProfileConfig {
+    pub image: PinnedImageRef,
+    pub policy: RustDependencyPolicy,
+}
+
+/// Verified opt-in Rust profile metadata captured during `PodmanRuntime::preflight`.
+#[derive(Debug, Clone)]
+pub struct VerifiedRustProfile {
+    pub image: PinnedImageRef,
+    pub resolved_image_id: String,
+    pub toolchain: VerifiedImageToolchain,
+    pub policy: RustDependencyPolicy,
+}
+
+/// Read-only mounts attached to a Rust-profile container.
+#[derive(Debug, Clone)]
+pub struct RustContainerMounts {
+    pub readonly_deps_dir: PathBuf,
+    pub dot_cargo_dir: PathBuf,
+    pub toolchain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EnvProfileMarker {
+    profile: EnvironmentProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rust: Option<RustEnvironmentConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rust_status: Option<RustEnvironmentStatus>,
+}
+
 /// Configuration for `PodmanRuntime`.
 #[derive(Debug, Clone)]
 pub struct PodmanRuntimeConfig {
@@ -188,6 +230,9 @@ pub struct PodmanRuntimeConfig {
     /// Optional explicit allowlist of approved pinned images. When non-empty, `image` must appear
     /// in this list.
     pub approved_images: Vec<PinnedImageRef>,
+    /// Optional opt-in offline Rust profile configuration. When `None`, `rust_offline_deps_v1`
+    /// is explicitly reported unsupported and the Node/web profile is unchanged.
+    pub rust_profile: Option<RustProfileConfig>,
     /// Optional explicit path to the `mitibox-quotafs` binary.
     pub quotafs_bin: Option<PathBuf>,
     pub limits: DaemonLimits,
@@ -200,6 +245,7 @@ impl PodmanRuntimeConfig {
             state_dir: state_dir.into(),
             image,
             approved_images: Vec::new(),
+            rust_profile: None,
             quotafs_bin: None,
             limits: DaemonLimits::default(),
         }
@@ -214,6 +260,7 @@ pub struct PreflightReport {
     pub cgroup_controllers: Vec<String>,
     pub resolved_image_id: String,
     pub quotafs_bin: PathBuf,
+    pub rust_profile: Option<VerifiedRustProfile>,
 }
 
 /// Result of executing a command inside a running environment (adapter/integration-test helper).
@@ -535,12 +582,32 @@ pub fn build_podman_create_args(
     mnt_dir: &Path,
     resolved_image_id: &str,
 ) -> Vec<String> {
+    build_podman_create_args_with_rust(
+        ownership,
+        resources,
+        split,
+        mnt_dir,
+        resolved_image_id,
+        None,
+    )
+}
+
+/// Build hardened `podman create` args, optionally mounting immutable offline Rust dependencies
+/// and `/.cargo/config.toml` read-only with private writable `CARGO_HOME` and `CARGO_TARGET_DIR`.
+pub fn build_podman_create_args_with_rust(
+    ownership: &RunOwnership,
+    resources: &ResourceProfile,
+    split: WritableBudgetSplit,
+    mnt_dir: &Path,
+    resolved_image_id: &str,
+    rust_mounts: Option<&RustContainerMounts>,
+) -> Vec<String> {
     let cpu_quota = (resources.cpu_millicores as u64) * 100;
     let project_mnt = mnt_dir.join("project");
     let home_mnt = mnt_dir.join("home");
     let data_mnt = mnt_dir.join("data");
 
-    vec![
+    let mut args = vec![
         "create".to_string(),
         "--pull=never".to_string(),
         "--name".to_string(),
@@ -600,6 +667,22 @@ pub fn build_podman_create_args(
             "type=bind,src={},dst={CONTAINER_DATA_DIR},rw=true",
             data_mnt.display()
         ),
+    ];
+
+    if let Some(rust) = rust_mounts {
+        args.push("--mount".to_string());
+        args.push(format!(
+            "type=bind,src={},dst={CONTAINER_RUST_DEPS_DIR},ro=true",
+            rust.readonly_deps_dir.display()
+        ));
+        args.push("--mount".to_string());
+        args.push(format!(
+            "type=bind,src={},dst={CONTAINER_RUST_CARGO_CONFIG_DIR},ro=true",
+            rust.dot_cargo_dir.display()
+        ));
+    }
+
+    args.extend([
         format!("--workdir={CONTAINER_PROJECT_DIR}"),
         "-e".to_string(),
         format!("HOME={CONTAINER_HOME_DIR}"),
@@ -609,8 +692,6 @@ pub fn build_podman_create_args(
         "LOGNAME=mitibox".to_string(),
         "-e".to_string(),
         "SHELL=/bin/sh".to_string(),
-        "-e".to_string(),
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         "-e".to_string(),
         "TERM=xterm-256color".to_string(),
         "-e".to_string(),
@@ -622,16 +703,6 @@ pub fn build_podman_create_args(
         "-e".to_string(),
         format!("MITIBOX_HOME_DIR={CONTAINER_HOME_DIR}"),
         "-e".to_string(),
-        format!("NPM_CONFIG_CACHE={CONTAINER_HOME_DIR}/.npm"),
-        "-e".to_string(),
-        "NPM_CONFIG_OFFLINE=true".to_string(),
-        "-e".to_string(),
-        "NPM_CONFIG_AUDIT=false".to_string(),
-        "-e".to_string(),
-        "NPM_CONFIG_FUND=false".to_string(),
-        "-e".to_string(),
-        "NPM_CONFIG_UPDATE_NOTIFIER=false".to_string(),
-        "-e".to_string(),
         format!("XDG_CACHE_HOME={CONTAINER_HOME_DIR}/.cache"),
         "-e".to_string(),
         format!("XDG_CONFIG_HOME={CONTAINER_HOME_DIR}/.config"),
@@ -639,13 +710,54 @@ pub fn build_podman_create_args(
         format!("XDG_DATA_HOME={CONTAINER_HOME_DIR}/.local/share"),
         "-e".to_string(),
         format!("XDG_STATE_HOME={CONTAINER_HOME_DIR}/.local/state"),
-        "-e".to_string(),
-        "NODE_ENV=development".to_string(),
+    ]);
+
+    if let Some(rust) = rust_mounts {
+        args.extend([
+            "-e".to_string(),
+            "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                .to_string(),
+            "-e".to_string(),
+            format!("RUSTUP_HOME={CONTAINER_RUSTUP_HOME}"),
+            "-e".to_string(),
+            format!("RUSTUP_TOOLCHAIN={}", rust.toolchain),
+            "-e".to_string(),
+            format!("CARGO_HOME={CONTAINER_RUST_CARGO_HOME}"),
+            "-e".to_string(),
+            format!("CARGO_TARGET_DIR={CONTAINER_RUST_TARGET_DIR}"),
+            "-e".to_string(),
+            "CARGO_NET_OFFLINE=true".to_string(),
+            "-e".to_string(),
+            "MITIBOX_PROFILE=rust_shell".to_string(),
+            "-e".to_string(),
+            format!("MITIBOX_RUST_DEPS_DIR={CONTAINER_RUST_DEPS_DIR}"),
+        ]);
+    } else {
+        args.extend([
+            "-e".to_string(),
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+            "-e".to_string(),
+            format!("NPM_CONFIG_CACHE={CONTAINER_HOME_DIR}/.npm"),
+            "-e".to_string(),
+            "NPM_CONFIG_OFFLINE=true".to_string(),
+            "-e".to_string(),
+            "NPM_CONFIG_AUDIT=false".to_string(),
+            "-e".to_string(),
+            "NPM_CONFIG_FUND=false".to_string(),
+            "-e".to_string(),
+            "NPM_CONFIG_UPDATE_NOTIFIER=false".to_string(),
+            "-e".to_string(),
+            "NODE_ENV=development".to_string(),
+        ]);
+    }
+
+    args.extend([
         resolved_image_id.to_string(),
         "/bin/sh".to_string(),
         "-c".to_string(),
         CONTAINER_KEEPALIVE_CMD.to_string(),
-    ]
+    ]);
+    args
 }
 
 fn normalize_container_name(raw: &str) -> String {
@@ -1034,12 +1146,14 @@ struct ActiveContainer {
 struct StandaloneEnvRecord {
     env_id: EnvironmentId,
     name: Option<String>,
+    profile: EnvironmentProfile,
     snapshot_id: SnapshotId,
     snapshot_digest: SnapshotDigest,
     state: EnvironmentState,
     run_generation: RunGeneration,
     resources: ResourceProfile,
     declared_services: Vec<DeclaredService>,
+    rust_status: Option<RustEnvironmentStatus>,
     storage_ownership: StorageOwnership,
     active_run: Option<RunOwnership>,
 }
@@ -1049,6 +1163,7 @@ impl StandaloneEnvRecord {
         EnvironmentSummary {
             env_id: self.env_id.clone(),
             name: self.name.clone(),
+            profile: self.profile,
             snapshot_id: self.snapshot_id.clone(),
             state: self.state.clone(),
             run_generation: self.run_generation,
@@ -1059,6 +1174,7 @@ impl StandaloneEnvRecord {
         EnvironmentDetail {
             env_id: self.env_id.clone(),
             name: self.name.clone(),
+            profile: self.profile,
             snapshot_id: self.snapshot_id.clone(),
             snapshot_digest: self.snapshot_digest.clone(),
             state: self.state.clone(),
@@ -1067,6 +1183,7 @@ impl StandaloneEnvRecord {
             declared_services: self.declared_services.clone(),
             active_shells: 0,
             active_service_streams: 0,
+            rust: self.rust_status.clone().map(Box::new),
         }
     }
 }
@@ -1194,6 +1311,29 @@ impl PodmanRuntime {
 
         let resolved_image_id = resolve_local_pinned_image(&config.podman_bin, &config.image)?;
 
+        let rust_profile = if let Some(ref rust_cfg) = config.rust_profile {
+            if !config.approved_images.is_empty()
+                && !config.approved_images.contains(&rust_cfg.image)
+            {
+                return Err(runtime_err(format!(
+                    "Rust profile image '{}' is not in the configured approved image allowlist",
+                    rust_cfg.image.as_str()
+                )));
+            }
+            ensure_private_dir(&config.state_dir.join("rust-deps"))?;
+            ensure_private_dir(&config.state_dir.join("rust-deps").join("bundles"))?;
+            let rust_image_id = resolve_local_pinned_image(&config.podman_bin, &rust_cfg.image)?;
+            let toolchain = probe_rust_image_toolchain(&config.podman_bin, &rust_image_id)?;
+            Some(VerifiedRustProfile {
+                image: rust_cfg.image.clone(),
+                resolved_image_id: rust_image_id,
+                toolchain,
+                policy: rust_cfg.policy.clone(),
+            })
+        } else {
+            None
+        };
+
         // Probe real unprivileged FUSE mount inside `podman unshare`.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1236,6 +1376,7 @@ impl PodmanRuntime {
             cgroup_controllers: validated_info.cgroup_controllers,
             resolved_image_id,
             quotafs_bin,
+            rust_profile,
         })
     }
 
@@ -1243,18 +1384,21 @@ impl PodmanRuntime {
         &self.preflight
     }
 
-    fn supported_capabilities() -> BTreeSet<Capability> {
+    fn supported_capabilities(&self) -> BTreeSet<Capability> {
         let mut set = BTreeSet::new();
         set.insert(Capability::LifecycleV1);
         set.insert(Capability::SnapshotImportV1);
         set.insert(Capability::ServiceStreamV1);
         set.insert(Capability::ShellAttachV1);
         set.insert(Capability::StreamCancellationV1);
+        if self.preflight.rust_profile.is_some() {
+            set.insert(Capability::RustOfflineDepsV1);
+        }
         set
     }
 
     fn capability_set(&self) -> CapabilitySet {
-        let supported = Self::supported_capabilities();
+        let supported = self.supported_capabilities();
         let mut unsupported = Vec::new();
         for &cap in Capability::ALL {
             if !supported.contains(&cap) {
@@ -1264,6 +1408,9 @@ impl PodmanRuntime {
                     }
                     Capability::ServiceStreamV1 => {
                         "internal loopback service stream forwarding is not enabled in this runtime build"
+                    }
+                    Capability::RustOfflineDepsV1 => {
+                        "offline Rust profile is opt-in; configure --rust-image <repo>@sha256:<digest>"
                     }
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
@@ -1743,7 +1890,7 @@ impl RuntimeAdapter for PodmanRuntime {
         &self,
         ownership: &StorageOwnership,
         req: &RuntimeCreateEnv,
-    ) -> Result<SnapshotMetadata, ApiError> {
+    ) -> Result<ProvisionedStorage, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
         req.resources.validate()?;
         if req.resources.network != NetworkMode::Offline {
@@ -1751,6 +1898,26 @@ impl RuntimeAdapter for PodmanRuntime {
                 ErrorCode::InvalidRequest,
                 "only offline network mode is supported",
             ));
+        }
+        match req.profile {
+            EnvironmentProfile::NodeShell => {
+                if req.rust.is_some() {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "rust configuration is only valid for profile 'rust_shell'",
+                    ));
+                }
+            }
+            EnvironmentProfile::RustShell => {
+                self.require_capability(Capability::RustOfflineDepsV1)?;
+                let Some(ref rust_cfg) = req.rust else {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "rust configuration is required for profile 'rust_shell'",
+                    ));
+                };
+                rust_cfg.validate()?;
+            }
         }
 
         let split = WritableBudgetSplit::from_total_mib(req.resources.writable_disk_mib)?;
@@ -1799,6 +1966,7 @@ impl RuntimeAdapter for PodmanRuntime {
                 .map_err(|e| runtime_err(format!("failed to set storage permissions: {e}")))
         };
 
+        let mut rust_status: Option<RustEnvironmentStatus> = None;
         let stage_res = (|| -> Result<(), ApiError> {
             create_dir_mode(&staging_dir, 0o700)?;
             let backing = staging_dir.join("backing");
@@ -1817,6 +1985,52 @@ impl RuntimeAdapter for PodmanRuntime {
                 &self.config.limits.snapshot,
                 &backing.join("project"),
             )?;
+
+            if req.profile == EnvironmentProfile::RustShell {
+                let rust_profile = self.preflight.rust_profile.as_ref().ok_or_else(|| {
+                    ApiError::unsupported_capability(
+                        Capability::RustOfflineDepsV1,
+                        "offline Rust profile is not configured",
+                    )
+                })?;
+                let rust_cfg = req.rust.as_ref().expect("validated rust config");
+                let lock_path = backing.join("project").join("Cargo.lock");
+                let lock_bytes = read_file_nofollow(&lock_path).map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "project snapshot is missing Cargo.lock; offline Rust builds require a locked dependency graph",
+                    )
+                    .with_detail("reason", "missing_offline_rust_inputs")
+                    .with_detail("network_mode", "offline")
+                })?;
+                let lock_str = std::str::from_utf8(&lock_bytes).map_err(|_| {
+                    ApiError::new(ErrorCode::InvalidRequest, "Cargo.lock is not valid UTF-8")
+                })?;
+                let verified = verify_rust_dep_bundle(
+                    &self.config.state_dir,
+                    &rust_profile.policy,
+                    rust_profile.image.digest(),
+                    &rust_profile.toolchain,
+                    rust_cfg,
+                    lock_str,
+                )?;
+                let status = initial_rust_environment_status(verified.reuse_report);
+                create_dir_mode(&backing.join("home").join(".cargo"), 0o700)?;
+                create_dir_mode(&backing.join("data").join("cargo-target"), 0o700)?;
+                let profile_marker = EnvProfileMarker {
+                    profile: EnvironmentProfile::RustShell,
+                    rust: Some(rust_cfg.clone()),
+                    rust_status: Some(status.clone()),
+                };
+                let profile_bytes = serde_json::to_vec(&profile_marker).map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        format!("failed to encode environment profile marker: {e}"),
+                    )
+                })?;
+                write_atomic_private(&staging_dir.join(PROFILE_MARKER_FILE), &profile_bytes)?;
+                rust_status = Some(status);
+            }
 
             let marker_bytes = serde_json::to_vec(ownership).map_err(|e| {
                 ApiError::new(
@@ -1839,7 +2053,10 @@ impl RuntimeAdapter for PodmanRuntime {
             return Err(err);
         }
 
-        Ok(snapshot)
+        Ok(ProvisionedStorage {
+            snapshot,
+            rust_status,
+        })
     }
 
     fn inspect_environment_storage(
@@ -2017,6 +2234,114 @@ impl RuntimeAdapter for PodmanRuntime {
         let mnt_dir = env_dir.join("mnt");
         let pid_file = env_dir.join(QUOTAFS_META_FILE);
 
+        // Read optional private profile marker (outside `backing/`, unreadable by container).
+        let profile_marker_path = env_dir.join(PROFILE_MARKER_FILE);
+        let (target_image_id, rust_mounts) = match fs::symlink_metadata(&profile_marker_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(StartContainerError::FailedCleanedUp(
+                        ApiError::new(
+                            ErrorCode::Conflict,
+                            "environment profile marker is invalid",
+                        )
+                        .with_detail("ownership_status", "ambiguous"),
+                    ));
+                }
+                let bytes = match read_file_nofollow(&profile_marker_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return Err(StartContainerError::FailedCleanedUp(runtime_err(format!(
+                            "failed to read environment profile marker: {e}"
+                        ))));
+                    }
+                };
+                let marker: EnvProfileMarker = match serde_json::from_slice(&bytes) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                            ErrorCode::Conflict,
+                            format!("environment profile marker is malformed: {e}"),
+                        )));
+                    }
+                };
+                if marker.profile == EnvironmentProfile::RustShell {
+                    let rust_profile = match self.preflight.rust_profile.as_ref() {
+                        Some(rp) => rp,
+                        None => {
+                            return Err(StartContainerError::FailedCleanedUp(
+                                ApiError::unsupported_capability(
+                                    Capability::RustOfflineDepsV1,
+                                    "offline Rust profile is not configured on this runtime",
+                                ),
+                            ));
+                        }
+                    };
+                    let rust_cfg = match marker.rust.as_ref() {
+                        Some(c) => c,
+                        None => {
+                            return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                                ErrorCode::Conflict,
+                                "Rust environment profile marker is missing rust config",
+                            )));
+                        }
+                    };
+                    let lock_bytes = match read_file_nofollow(
+                        &backing_dir.join("project").join("Cargo.lock"),
+                    ) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            return Err(StartContainerError::FailedCleanedUp(
+                                ApiError::new(
+                                    ErrorCode::InvalidRequest,
+                                    "environment is missing Cargo.lock; offline Rust builds require a locked dependency graph",
+                                )
+                                .with_detail("reason", "missing_offline_rust_inputs")
+                                .with_detail("network_mode", "offline"),
+                            ));
+                        }
+                    };
+                    let lock_str = match std::str::from_utf8(&lock_bytes) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                                ErrorCode::InvalidRequest,
+                                "Cargo.lock is not valid UTF-8",
+                            )));
+                        }
+                    };
+                    let verified = match verify_rust_dep_bundle(
+                        &self.config.state_dir,
+                        &rust_profile.policy,
+                        rust_profile.image.digest(),
+                        &rust_profile.toolchain,
+                        rust_cfg,
+                        lock_str,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
+                    };
+                    (
+                        rust_profile.resolved_image_id.as_str(),
+                        Some(RustContainerMounts {
+                            readonly_deps_dir: verified.readonly_dir,
+                            dot_cargo_dir: verified.dot_cargo_dir,
+                            toolchain: verified.manifest.toolchain.toolchain,
+                        }),
+                    )
+                } else {
+                    (self.preflight.resolved_image_id.as_str(), None)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (self.preflight.resolved_image_id.as_str(), None)
+            }
+            Err(e) => {
+                return Err(StartContainerError::FailedCleanedUp(runtime_err(format!(
+                    "failed to inspect environment profile marker: {e}"
+                ))));
+            }
+        };
+
         if let Err(e) = spawn_quotafs_persistent(
             &self.config.podman_bin,
             &self.preflight.quotafs_bin,
@@ -2036,12 +2361,13 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
 
-        let create_args = build_podman_create_args(
+        let create_args = build_podman_create_args_with_rust(
             ownership,
             resources,
             split,
             &mnt_dir,
-            &self.preflight.resolved_image_id,
+            target_image_id,
+            rust_mounts.as_ref(),
         );
         let create_out = match Command::new(&self.config.podman_bin)
             .args(&create_args)
@@ -2377,16 +2703,18 @@ impl RuntimeAdapter for PodmanRuntime {
             storage_token: StorageToken::generate(),
             owner_uid: current_euid(),
         };
-        let snapshot = self.provision_environment_storage(&storage_ownership, &req)?;
+        let provisioned = self.provision_environment_storage(&storage_ownership, &req)?;
         let record = StandaloneEnvRecord {
             env_id: env_id.clone(),
             name: req.name,
-            snapshot_id: snapshot.snapshot_id,
-            snapshot_digest: snapshot.digest,
+            profile: req.profile,
+            snapshot_id: provisioned.snapshot.snapshot_id,
+            snapshot_digest: provisioned.snapshot.digest,
             state: EnvironmentState::Stopped,
             run_generation: RunGeneration::NEVER_STARTED,
             resources: req.resources,
             declared_services: req.declared_services,
+            rust_status: provisioned.rust_status,
             storage_ownership,
             active_run: None,
         };
@@ -2994,6 +3322,63 @@ mod tests {
             assert!(
                 !args.iter().any(|a| a.contains(forbidden_substr)),
                 "found forbidden token '{forbidden_substr}' in {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_podman_create_args_with_rust_mounts_deps_ro_and_preserves_isolation() {
+        let env_id = EnvironmentId::parse("env_0123456789abcdef").unwrap();
+        let inst_id = RuntimeInstanceId::generate();
+        let ownership =
+            RunOwnership::new(inst_id, env_id, RunGeneration::new(1), 1000);
+        let resources = ResourceProfile {
+            cpu_millicores: 500,
+            memory_mib: 256,
+            pids_max: 64,
+            writable_disk_mib: 256,
+            ..ResourceProfile::default()
+        };
+        let split = WritableBudgetSplit::from_total_mib(256).unwrap();
+        let mnt = Path::new("/state/envs/env_0123456789abcdef/mnt");
+        let rust_mounts = RustContainerMounts {
+            readonly_deps_dir: PathBuf::from("/state/rust-deps/bundles/rdep_0123/readonly"),
+            dot_cargo_dir: PathBuf::from("/state/rust-deps/bundles/rdep_0123/readonly/dot-cargo"),
+            toolchain: "1.100.1-x86_64-unknown-linux-gnu".to_string(),
+        };
+        let args = build_podman_create_args_with_rust(
+            &ownership,
+            &resources,
+            split,
+            mnt,
+            "rustimg123",
+            Some(&rust_mounts),
+        );
+
+        for required in [
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "type=bind,src=/state/rust-deps/bundles/rdep_0123/readonly,dst=/mitibox/rust/deps,ro=true",
+            "type=bind,src=/state/rust-deps/bundles/rdep_0123/readonly/dot-cargo,dst=/.cargo,ro=true",
+            "RUSTUP_HOME=/usr/local/rustup",
+            "RUSTUP_TOOLCHAIN=1.100.1-x86_64-unknown-linux-gnu",
+            "CARGO_HOME=/home/mitibox/.cargo",
+            "CARGO_TARGET_DIR=/data/cargo-target",
+            "CARGO_NET_OFFLINE=true",
+            "MITIBOX_PROFILE=rust_shell",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "missing '{required}' in {args:?}"
+            );
+        }
+        for forbidden in ["NPM_CONFIG_OFFLINE=true", "NODE_ENV=development", "--privileged"] {
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "unexpected '{forbidden}' in rust args {args:?}"
             );
         }
     }

@@ -141,6 +141,8 @@ async fn fixture_client_compatibility_and_no_podman_handles_leaked() {
                 name: "web".to_string(),
                 internal_port: 3000,
             }],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap();
@@ -451,6 +453,8 @@ async fn fixture_duplicate_requests_idempotent_replay_and_conflict() {
             name: "web".to_string(),
             internal_port: 3000,
         }],
+        profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+        rust: None,
     };
     let created_first = client.create_environment(create_req.clone()).await.unwrap();
     assert!(!created_first.replayed);

@@ -1,0 +1,46 @@
+# Reproducible offline Rust shell profile for MitiBox.
+#
+# Built strictly offline from a digest-pinned Rust base image via `./build-local-profile.sh`
+# (`--pull=never --network=none --no-cache --format=oci --timestamp=0`).
+# Excludes host credentials, mutable Cargo config, Git hooks, and host home directories.
+
+ARG BASE_IMAGE=docker.io/library/rust@sha256:0571742fdbe2bffe2064dbbcad9475471b77777589ea7d45f06a54670c96faa0
+FROM ${BASE_IMAGE}
+
+RUN rm -rf \
+        /usr/local/cargo/credentials \
+        /usr/local/cargo/credentials.toml \
+        /usr/local/cargo/config \
+        /usr/local/cargo/config.toml \
+        /root/.cargo \
+        /home/mitibox/.cargo \
+    && chmod -R go-w /usr/local/cargo /usr/local/rustup \
+    && chmod 0755 /usr/local/cargo /usr/local/rustup \
+    && (id -u mitibox >/dev/null 2>&1 || (groupadd -g 1000 mitibox && useradd --no-log-init -u 1000 -g 1000 -d /home/mitibox -s /bin/sh -M mitibox)) \
+    && rm -f /var/log/lastlog /var/log/faillog \
+    && mkdir -p /workspace /home/mitibox /data /mitibox/rust/deps /.cargo \
+    && chown 1000:1000 /workspace /home/mitibox /data \
+    && chmod 0755 /workspace \
+    && chmod 0700 /home/mitibox /data \
+    && chown 0:0 /mitibox /mitibox/rust /mitibox/rust/deps /.cargo \
+    && chmod 0555 /mitibox /mitibox/rust /mitibox/rust/deps /.cargo
+
+ENV HOME=/home/mitibox \
+    USER=mitibox \
+    LOGNAME=mitibox \
+    SHELL=/bin/sh \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    TMPDIR=/tmp \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/home/mitibox/.cargo \
+    CARGO_TARGET_DIR=/data/cargo-target \
+    CARGO_NET_OFFLINE=true \
+    MITIBOX_PROFILE=rust_shell \
+    MITIBOX_PROJECT_DIR=/workspace \
+    MITIBOX_DATA_DIR=/data \
+    MITIBOX_HOME_DIR=/home/mitibox \
+    MITIBOX_RUST_DEPS_DIR=/mitibox/rust/deps
+
+USER 1000:1000
+WORKDIR /workspace
+CMD ["/bin/sh"]

@@ -308,6 +308,8 @@ async fn create_and_start_env(
                     internal_port: 3001,
                 },
             ],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()
@@ -349,6 +351,8 @@ async fn service_registration_bounds_and_invalid_upstream_rejected() {
             name: Some("too-many".to_string()),
             resources: ResourceProfile::default(),
             declared_services: too_many,
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap_err();
@@ -371,6 +375,8 @@ async fn service_registration_bounds_and_invalid_upstream_rejected() {
                     internal_port: 3000,
                 },
             ],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap_err();
@@ -393,6 +399,8 @@ async fn service_registration_bounds_and_invalid_upstream_rejected() {
                     internal_port: 3001,
                 },
             ],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap_err();
@@ -487,6 +495,8 @@ async fn service_inspection_and_distinct_unavailable_vs_not_listening_errors() {
                     internal_port: decoy_port,
                 },
             ],
+            profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+            rust: None,
         })
         .await
         .unwrap()

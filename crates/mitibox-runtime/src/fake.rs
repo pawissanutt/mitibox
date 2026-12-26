@@ -1,27 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
-    EnvironmentId, EnvironmentState, EnvironmentSummary, ErrorCode, ResourceProfile, RunGeneration,
-    RuntimeHealth, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal,
-    SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
+    EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
+    ResourceProfile, RunGeneration, RuntimeHealth, RustEnvironmentStatus, ServiceInfo,
+    ServiceStatus, ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId,
+    SnapshotMetadata, UnsupportedCapability,
 };
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{
-    RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeServiceTransport, RuntimeShellHandle,
-    StartContainerError,
+    ProvisionedStorage, RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo,
+    RuntimeOpenServiceStream, RuntimeOpenShell, RuntimeServiceStreamHandle,
+    RuntimeServiceTransport, RuntimeShellHandle, StartContainerError,
 };
 use crate::ownership::{
     generate_random_hex_16, ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId,
     StorageInspection, StorageOwnership, StorageToken,
 };
 use crate::pty::{RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
-use crate::snapshot::validate_ustar_snapshot;
+use crate::rust_deps::{
+    initial_rust_environment_status, verify_rust_dep_bundle, RustDependencyPolicy,
+    VerifiedImageToolchain,
+};
+use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind};
 
 /// Handler invoked by `FakeRuntime` when a client connects to a simulated internal service port.
 pub type FakeServiceHandler = Arc<dyn Fn(UnixStream) + Send + Sync>;
@@ -47,6 +53,15 @@ pub enum FakeStopFault {
 type StartHook = Arc<dyn Fn(&RunOwnership) -> Result<(), StartContainerError> + Send + Sync>;
 type StopHook = Arc<dyn Fn(&RunOwnership) -> Result<(), ApiError> + Send + Sync>;
 
+/// Optional opt-in offline Rust verification settings for `FakeRuntime`.
+#[derive(Debug, Clone)]
+pub struct FakeRustConfig {
+    pub state_dir: PathBuf,
+    pub image_digest: String,
+    pub toolchain: VerifiedImageToolchain,
+    pub policy: RustDependencyPolicy,
+}
+
 /// Configuration for the in-memory `FakeRuntime`.
 #[derive(Debug, Clone)]
 pub struct FakeRuntimeConfig {
@@ -57,6 +72,7 @@ pub struct FakeRuntimeConfig {
     /// Any capability in `Capability::ALL` absent from this set is reported as explicitly
     /// unsupported with a clear reason.
     pub supported_capabilities: BTreeSet<Capability>,
+    pub rust: Option<FakeRustConfig>,
 }
 
 impl Default for FakeRuntimeConfig {
@@ -70,6 +86,7 @@ impl Default for FakeRuntimeConfig {
             summary: "in-memory fake runtime ready (Podman not required)".to_string(),
             limits: DaemonLimits::default(),
             supported_capabilities: supported,
+            rust: None,
         }
     }
 }
@@ -90,6 +107,16 @@ impl FakeRuntimeConfig {
         cfg.supported_capabilities.insert(Capability::ShellAttachV1);
         cfg
     }
+
+    /// Configuration enabling opt-in `Capability::RustOfflineDepsV1` backed by real bundle
+    /// verification without Podman.
+    pub fn with_rust_offline_deps(rust: FakeRustConfig) -> Self {
+        let mut cfg = Self::default();
+        cfg.supported_capabilities
+            .insert(Capability::RustOfflineDepsV1);
+        cfg.rust = Some(rust);
+        cfg
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,12 +134,14 @@ struct FakeEnvRecord {
     /// Private backend-only handle. Tests assert this value NEVER appears on the wire.
     _private_backend_handle: String,
     name: Option<String>,
+    profile: EnvironmentProfile,
     snapshot_id: SnapshotId,
     snapshot_digest: SnapshotDigest,
     state: EnvironmentState,
     run_generation: RunGeneration,
     resources: ResourceProfile,
     declared_services: Vec<DeclaredService>,
+    rust_status: Option<RustEnvironmentStatus>,
 }
 
 impl FakeEnvRecord {
@@ -120,6 +149,7 @@ impl FakeEnvRecord {
         EnvironmentSummary {
             env_id: self.env_id.clone(),
             name: self.name.clone(),
+            profile: self.profile,
             snapshot_id: self.snapshot_id.clone(),
             state: self.state.clone(),
             run_generation: self.run_generation,
@@ -130,6 +160,7 @@ impl FakeEnvRecord {
         EnvironmentDetail {
             env_id: self.env_id.clone(),
             name: self.name.clone(),
+            profile: self.profile,
             snapshot_id: self.snapshot_id.clone(),
             snapshot_digest: self.snapshot_digest.clone(),
             state: self.state.clone(),
@@ -138,6 +169,7 @@ impl FakeEnvRecord {
             declared_services: self.declared_services.clone(),
             active_shells: 0,
             active_service_streams: 0,
+            rust: self.rust_status.clone().map(Box::new),
         }
     }
 }
@@ -148,6 +180,7 @@ struct FakeState {
     container_seq: u64,
     snapshots: BTreeMap<SnapshotId, SnapshotMetadata>,
     snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
+    snapshot_lockfiles: BTreeMap<SnapshotId, String>,
     environments: BTreeMap<EnvironmentId, FakeEnvRecord>,
     storage: BTreeMap<EnvironmentId, FakeStorage>,
     containers: BTreeMap<String, ObservedContainer>,
@@ -220,6 +253,9 @@ impl FakeRuntime {
                     }
                     Capability::ServiceStreamV1 => {
                         "fake runtime does not provide container network namespace loopback streams"
+                    }
+                    Capability::RustOfflineDepsV1 => {
+                        "offline Rust profile is not enabled in fake runtime config"
                     }
                     Capability::LifecycleV1 => "lifecycle disabled in fake runtime config",
                     Capability::SnapshotImportV1 => {
@@ -1005,11 +1041,25 @@ impl RuntimeAdapter for FakeRuntime {
             return Ok(state.snapshots[existing_id].clone());
         }
 
+        let lockfile_opt = validated.entries.iter().find_map(|entry| {
+            if entry.path == "Cargo.lock" {
+                if let SnapshotEntryKind::File { size } = entry.kind {
+                    let end = entry.data_offset.checked_add(usize::try_from(size).ok()?)?;
+                    let raw = req.archive_bytes.get(entry.data_offset..end)?;
+                    return std::str::from_utf8(raw).ok().map(ToOwned::to_owned);
+                }
+            }
+            None
+        });
+
         let snapshot_id = derive_opaque_snapshot_id(&validated.digest);
         let meta = validated.to_metadata(snapshot_id.clone());
         state
             .snapshots_by_digest
             .insert(validated.digest.clone(), snapshot_id.clone());
+        if let Some(lockfile) = lockfile_opt {
+            state.snapshot_lockfiles.insert(snapshot_id.clone(), lockfile);
+        }
         state.snapshots.insert(snapshot_id, meta.clone());
         Ok(meta)
     }
@@ -1023,7 +1073,7 @@ impl RuntimeAdapter for FakeRuntime {
         &self,
         ownership: &StorageOwnership,
         req: &RuntimeCreateEnv,
-    ) -> Result<SnapshotMetadata, ApiError> {
+    ) -> Result<ProvisionedStorage, ApiError> {
         self.require_ready()?;
         self.require_capability(Capability::LifecycleV1)?;
         req.resources.validate()?;
@@ -1050,6 +1100,54 @@ impl RuntimeAdapter for FakeRuntime {
             .with_detail("ownership_status", "ambiguous"));
         }
 
+        let rust_status = match req.profile {
+            EnvironmentProfile::NodeShell => {
+                if req.rust.is_some() {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "rust configuration is only valid for profile 'rust_shell'",
+                    ));
+                }
+                None
+            }
+            EnvironmentProfile::RustShell => {
+                self.require_capability(Capability::RustOfflineDepsV1)?;
+                let rust_fake = self.config.rust.as_ref().ok_or_else(|| {
+                    ApiError::unsupported_capability(
+                        Capability::RustOfflineDepsV1,
+                        "offline Rust profile is not configured on fake runtime",
+                    )
+                })?;
+                let rust_cfg = req.rust.as_ref().ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "rust configuration is required for profile 'rust_shell'",
+                    )
+                })?;
+                rust_cfg.validate()?;
+                let lockfile = state
+                    .snapshot_lockfiles
+                    .get(&req.snapshot_id)
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            "project snapshot is missing Cargo.lock; offline Rust builds require a locked dependency graph",
+                        )
+                        .with_detail("reason", "missing_offline_rust_inputs")
+                        .with_detail("network_mode", "offline")
+                    })?;
+                let verified = verify_rust_dep_bundle(
+                    &rust_fake.state_dir,
+                    &rust_fake.policy,
+                    &rust_fake.image_digest,
+                    &rust_fake.toolchain,
+                    rust_cfg,
+                    lockfile,
+                )?;
+                Some(initial_rust_environment_status(verified.reuse_report))
+            }
+        };
+
         state.next_seq += 1;
         let mut files = BTreeMap::new();
         files.insert(
@@ -1066,7 +1164,10 @@ impl RuntimeAdapter for FakeRuntime {
                 ambiguous_reason: None,
             },
         );
-        Ok(snapshot)
+        Ok(ProvisionedStorage {
+            snapshot,
+            rust_status,
+        })
     }
 
     fn inspect_environment_storage(
@@ -1416,12 +1517,14 @@ impl RuntimeAdapter for FakeRuntime {
             // nothing leaks over the wire.
             _private_backend_handle: format!("podman-internal-secret-handle-{seq:08x}"),
             name: req.name,
+            profile: req.profile,
             snapshot_id: snapshot.snapshot_id.clone(),
             snapshot_digest: snapshot.digest,
             state: EnvironmentState::Stopped,
             run_generation: RunGeneration::NEVER_STARTED,
             resources: req.resources,
             declared_services: req.declared_services,
+            rust_status: None,
         };
         let detail = record.to_detail();
         state.storage.insert(
@@ -1845,6 +1948,8 @@ mod tests {
                     name: "web".to_string(),
                     internal_port: 3000,
                 }],
+                profile: EnvironmentProfile::NodeShell,
+                rust: None,
             })
             .unwrap();
         assert_eq!(env.run_generation, RunGeneration::NEVER_STARTED);

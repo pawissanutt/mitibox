@@ -4,7 +4,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorCode, ValidationError};
-use crate::ids::{EnvironmentId, RunGeneration, SnapshotDigest, SnapshotId};
+use crate::ids::{
+    EnvironmentId, ProjectId, RunGeneration, RustDepBundleId, SnapshotDigest, SnapshotId,
+    TrustBoundaryId,
+};
 use crate::version::ProtocolVersion;
 
 /// Discrete feature capabilities negotiated during `Hello`.
@@ -25,6 +28,8 @@ pub enum Capability {
     ServiceStreamV1,
     /// Explicit cancellation of in-flight operations and streams.
     StreamCancellationV1,
+    /// Opt-in offline Rust profile with pinned toolchain and immutable vendored Cargo dependencies.
+    RustOfflineDepsV1,
 }
 
 impl Capability {
@@ -34,6 +39,7 @@ impl Capability {
         Capability::ShellAttachV1,
         Capability::ServiceStreamV1,
         Capability::StreamCancellationV1,
+        Capability::RustOfflineDepsV1,
     ];
 }
 
@@ -45,9 +51,142 @@ impl fmt::Display for Capability {
             Self::ShellAttachV1 => "shell_attach_v1",
             Self::ServiceStreamV1 => "service_stream_v1",
             Self::StreamCancellationV1 => "stream_cancellation_v1",
+            Self::RustOfflineDepsV1 => "rust_offline_deps_v1",
         };
         f.write_str(s)
     }
+}
+
+/// Environment container profile selected at creation time.
+///
+/// `NodeShell` remains the default so existing web clients and fixtures are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentProfile {
+    #[default]
+    NodeShell,
+    RustShell,
+}
+
+impl EnvironmentProfile {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::NodeShell)
+    }
+}
+
+fn validate_rust_ident_field(field: &'static str, value: &str) -> Result<(), ValidationError> {
+    if value.is_empty() || value.len() > 128 {
+        return Err(ValidationError::OutOfBounds {
+            field,
+            reason: "length must be 1..=128 bytes".to_string(),
+        });
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ValidationError::OutOfBounds {
+            field,
+            reason: "must contain only ASCII [A-Za-z0-9._-]".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Request configuration for an opt-in offline Rust environment.
+///
+/// Project and trust-boundary scoping are verified strictly outside the guest against host policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustEnvironmentConfig {
+    pub project_id: ProjectId,
+    pub trust_boundary: TrustBoundaryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_bundle_id: Option<RustDepBundleId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl RustEnvironmentConfig {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(ref tc) = self.toolchain {
+            validate_rust_ident_field("rust.toolchain", tc)?;
+        }
+        if let Some(ref target) = self.target {
+            validate_rust_ident_field("rust.target", target)?;
+        }
+        Ok(())
+    }
+}
+
+/// Consistent internal container paths exposed to every Rust environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustInternalPaths {
+    pub workspace_dir: String,
+    pub cargo_home: String,
+    pub target_dir: String,
+    pub deps_dir: String,
+    pub cargo_config_path: String,
+    pub rustup_home: String,
+}
+
+/// Dependency-reuse metrics reported strictly separately from compiler cache hits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustDependencyReuseReport {
+    pub bundle_id: RustDepBundleId,
+    pub project_id: ProjectId,
+    pub trust_boundary: TrustBoundaryId,
+    pub lockfile_sha256: SnapshotDigest,
+    pub toolchain: String,
+    pub target: String,
+    pub total_vendored_crates: u32,
+    pub registry_crates: u32,
+    pub git_crates: u32,
+    pub reused_crates: u32,
+    pub fetched_crates: u32,
+    pub unpacked_in_guest: u32,
+    pub immutable_store_bytes: u64,
+    pub immutable_mount_verified: bool,
+}
+
+/// Compiler-cache metrics reported strictly separately from dependency reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCompilerReuseReport {
+    pub enabled: bool,
+    pub hits: u32,
+    pub misses: u32,
+    pub bypasses: u32,
+    pub compiled_fresh: u32,
+    pub target_fresh: u32,
+}
+
+impl RustCompilerReuseReport {
+    /// Disabled compiler-cache report used when only immutable dependency reuse is enabled.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            hits: 0,
+            misses: 0,
+            bypasses: 0,
+            compiled_fresh: 0,
+            target_fresh: 0,
+        }
+    }
+}
+
+/// Combined Rust environment diagnostics keeping dependency reuse and compiler hits distinct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustEnvironmentStatus {
+    pub profile: EnvironmentProfile,
+    pub dependency_reuse: RustDependencyReuseReport,
+    pub compiler_cache: RustCompilerReuseReport,
+    pub internal_paths: RustInternalPaths,
 }
 
 /// Explanation for a capability that is explicitly unavailable on the current daemon/runtime.
@@ -285,6 +424,8 @@ pub struct EnvironmentSummary {
     pub env_id: EnvironmentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "EnvironmentProfile::is_default")]
+    pub profile: EnvironmentProfile,
     pub snapshot_id: SnapshotId,
     pub state: EnvironmentState,
     pub run_generation: RunGeneration,
@@ -297,6 +438,8 @@ pub struct EnvironmentDetail {
     pub env_id: EnvironmentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "EnvironmentProfile::is_default")]
+    pub profile: EnvironmentProfile,
     pub snapshot_id: SnapshotId,
     pub snapshot_digest: SnapshotDigest,
     pub state: EnvironmentState,
@@ -305,6 +448,8 @@ pub struct EnvironmentDetail {
     pub declared_services: Vec<DeclaredService>,
     pub active_shells: u16,
     pub active_service_streams: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust: Option<Box<RustEnvironmentStatus>>,
 }
 
 /// Supported bounded snapshot archive formats.

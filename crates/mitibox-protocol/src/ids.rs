@@ -134,6 +134,103 @@ define_prefixed_hex_id!(
     "Opaque internal service stream identifier (`svc_<16..=64 lowercase hex>`)."
 );
 
+define_prefixed_hex_id!(
+    RustDepBundleId,
+    "rdep_",
+    16,
+    64,
+    "Content-addressed immutable Rust dependency bundle identifier (`rdep_<16..=64 lowercase hex>`)."
+);
+
+fn validate_scope_id(value: &str, kind: &'static str) -> Result<(), ValidationError> {
+    if value.is_empty() || value.len() > 64 {
+        return Err(ValidationError::InvalidId {
+            kind,
+            reason: "length must be 1..=64 bytes".to_string(),
+        });
+    }
+    if value == "." || value == ".." {
+        return Err(ValidationError::InvalidId {
+            kind,
+            reason: "must not be '.' or '..'".to_string(),
+        });
+    }
+    let bytes = value.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(ValidationError::InvalidId {
+            kind,
+            reason: "must start with lowercase ASCII letter or digit [a-z0-9]".to_string(),
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ValidationError::InvalidId {
+            kind,
+            reason: "must contain only lowercase ASCII [a-z0-9._-]".to_string(),
+        });
+    }
+    Ok(())
+}
+
+macro_rules! define_scope_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn parse(value: impl Into<String>) -> Result<Self, ValidationError> {
+                let s = value.into();
+                validate_scope_id(&s, stringify!($name))?;
+                Ok(Self(s))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ValidationError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                Self::parse(raw).map_err(de::Error::custom)
+            }
+        }
+    };
+}
+
+define_scope_id!(
+    ProjectId,
+    "Authorized project identifier scoping private Rust dependency bundles (`[a-z0-9][a-z0-9._-]{0,63}`)."
+);
+
+define_scope_id!(
+    TrustBoundaryId,
+    "Host-determined trust boundary identifier scoping private Rust dependency bundles (`[a-z0-9][a-z0-9._-]{0,63}`)."
+);
+
 /// Strictly monotonic run generation counter for an environment.
 ///
 /// - `0` indicates the environment has never been started.
@@ -280,5 +377,39 @@ mod tests {
         let g1 = g0.next().unwrap();
         assert_eq!(g1.value(), 1);
         assert!(g1.is_started());
+    }
+
+    #[test]
+    fn validates_rust_dep_bundle_and_scope_ids() {
+        assert!(RustDepBundleId::parse("rdep_0123456789abcdef").is_ok());
+        assert!(RustDepBundleId::parse("rdep_0123456789abcdef0123456789abcdef").is_ok());
+        assert!(RustDepBundleId::parse("rdep_short").is_err());
+        assert!(RustDepBundleId::parse("rdep_0123456789ABCDEF").is_err());
+        assert!(RustDepBundleId::parse("snap_0123456789abcdef").is_err());
+
+        for valid in ["demo-app", "a", "proj_1.0", "0boundary", "local-trusted"] {
+            assert!(ProjectId::parse(valid).is_ok(), "project {valid}");
+            assert!(TrustBoundaryId::parse(valid).is_ok(), "boundary {valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "-dash",
+            "Upper",
+            "a/b",
+            "a b",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(ProjectId::parse(invalid).is_err(), "project {invalid:?}");
+            assert!(
+                TrustBoundaryId::parse(invalid).is_err(),
+                "boundary {invalid:?}"
+            );
+        }
+        assert!(ProjectId::parse("a".repeat(65)).is_err());
+        assert!(TrustBoundaryId::parse("a".repeat(65)).is_err());
     }
 }

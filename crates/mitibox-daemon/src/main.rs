@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use clap::Parser;
 use mitibox_daemon::{default_socket_path, DaemonConfig, HostCapacityLimits, MitiBoxDaemon};
+use mitibox_protocol::{ProjectId, TrustBoundaryId};
 use mitibox_runtime::{
     FakeRuntime, PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, RuntimeAdapter,
+    RustDependencyPolicy, RustProfileConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -35,6 +37,18 @@ struct Cli {
     /// Path to the mitibox-quotafs helper binary (optional; auto-discovered next to mitiboxd).
     #[arg(long, env = "MITIBOX_QUOTAFS_BIN")]
     quotafs_bin: Option<PathBuf>,
+
+    /// Opt-in digest-pinned offline Rust profile image (<repo>@sha256:<64 hex>).
+    #[arg(long, env = "MITIBOX_RUST_IMAGE")]
+    rust_image: Option<String>,
+
+    /// Host-enforced trust boundary scoping private Rust dependency bundles.
+    #[arg(long, env = "MITIBOX_RUST_TRUST_BOUNDARY", default_value = "local-trusted")]
+    rust_trust_boundary: String,
+
+    /// Authorized project ID allowed to consume this daemon's Rust dependency store (repeatable).
+    #[arg(long = "rust-allow-project")]
+    rust_allow_projects: Vec<String>,
 
     /// Maximum concurrently reserved environments on this host.
     #[arg(long)]
@@ -119,6 +133,37 @@ async fn main() -> ExitCode {
         };
         let mut cfg = PodmanRuntimeConfig::new(&state_dir, pinned_image);
         cfg.quotafs_bin = cli.quotafs_bin;
+        if let Some(raw_rust_image) = cli.rust_image {
+            let rust_image = match PinnedImageRef::parse(raw_rust_image) {
+                Ok(img) => img,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let boundary = match TrustBoundaryId::parse(cli.rust_trust_boundary) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("error: invalid --rust-trust-boundary: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let mut allowed_projects = Vec::with_capacity(cli.rust_allow_projects.len());
+            for raw_proj in cli.rust_allow_projects {
+                match ProjectId::parse(raw_proj) {
+                    Ok(p) => allowed_projects.push(p),
+                    Err(err) => {
+                        eprintln!("error: invalid --rust-allow-project: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let policy = RustDependencyPolicy::with_allowed_projects(boundary, allowed_projects);
+            cfg.rust_profile = Some(RustProfileConfig {
+                image: rust_image,
+                policy,
+            });
+        }
         match PodmanRuntime::new(cfg) {
             Ok(rt) => (Arc::new(rt), "rootless-podman", Some(state_dir)),
             Err(err) => {
