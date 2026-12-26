@@ -302,9 +302,15 @@ name = "mitibox-runtime"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
+ "mitibox-client",
+ "mitibox-daemon",
  "mitibox-protocol",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

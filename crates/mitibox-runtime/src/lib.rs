@@ -5,6 +5,8 @@
 
 pub mod adapter;
 pub mod fake;
+pub mod podman;
+pub mod quotafs;
 pub mod snapshot;
 
 pub use adapter::{
@@ -12,7 +14,11 @@ pub use adapter::{
     RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle,
 };
 pub use fake::{FakeRuntime, FakeRuntimeConfig};
+pub use podman::{
+    build_podman_create_args, ExecOutput, PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig,
+    PreflightReport, StartFaultStage, WritableBudgetSplit,
+};
 pub use snapshot::{
-    compute_snapshot_digest, pack_directory_snapshot, validate_ustar_snapshot, SnapshotEntryKind,
-    UstarBuilder, ValidatedEntry, ValidatedSnapshot,
+    compute_snapshot_digest, extract_validated_ustar_snapshot, pack_directory_snapshot,
+    validate_ustar_snapshot, SnapshotEntryKind, UstarBuilder, ValidatedEntry, ValidatedSnapshot,
 };

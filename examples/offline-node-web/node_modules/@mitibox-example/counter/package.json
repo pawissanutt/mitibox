@@ -1,0 +1,5 @@
+{
+  "name": "@mitibox-example/counter",
+  "version": "1.0.0",
+  "main": "index.js"
+}

@@ -83,6 +83,18 @@ enum EnvAction {
         /// Declare an internal service port as `<name>:<port>` (repeatable).
         #[arg(long = "service")]
         services: Vec<String>,
+        /// CPU budget in millicores (100..=16000).
+        #[arg(long)]
+        cpu_millicores: Option<u32>,
+        /// Memory ceiling in MiB (64..=32768).
+        #[arg(long)]
+        memory_mib: Option<u32>,
+        /// Maximum processes/threads (16..=4096).
+        #[arg(long)]
+        pids_max: Option<u32>,
+        /// Total writable disk budget including persistent data in MiB (64..=65536).
+        #[arg(long)]
+        writable_disk_mib: Option<u32>,
         #[arg(long)]
         op_id: Option<String>,
     },
@@ -308,6 +320,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                 snapshot,
                 name,
                 services,
+                cpu_millicores,
+                memory_mib,
+                pids_max,
+                writable_disk_mib,
                 op_id,
             } => {
                 let snapshot_id = SnapshotId::parse(snapshot).map_err(|e| e.to_string())?;
@@ -316,12 +332,25 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .iter()
                     .map(|s| parse_service_spec(s))
                     .collect::<Result<Vec<_>, _>>()?;
+                let mut resources = ResourceProfile::default();
+                if let Some(v) = cpu_millicores {
+                    resources.cpu_millicores = v;
+                }
+                if let Some(v) = memory_mib {
+                    resources.memory_mib = v;
+                }
+                if let Some(v) = pids_max {
+                    resources.pids_max = v;
+                }
+                if let Some(v) = writable_disk_mib {
+                    resources.writable_disk_mib = v;
+                }
                 let resp = client
                     .create_environment(CreateEnvironmentRequest {
                         operation_id,
                         snapshot_id,
                         name,
-                        resources: ResourceProfile::default(),
+                        resources,
                         declared_services,
                     })
                     .await

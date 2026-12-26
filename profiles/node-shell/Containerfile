@@ -1,0 +1,28 @@
+# Reproducible shell + Node web profile template for MitiBox.
+#
+# Build with an exact pinned upstream digest (replace the placeholder digest with the output of
+# `podman inspect --format '{{.Digest}}' docker.io/library/node:22-bookworm-slim` or `skopeo inspect`).
+# For 100% offline builds without registry access, use `./build-local-profile.sh` instead.
+
+ARG BASE_IMAGE=docker.io/library/node@sha256:0000000000000000000000000000000000000000000000000000000000000000
+FROM ${BASE_IMAGE}
+
+RUN mkdir -p /workspace /home/mitibox /data \
+    && (id -u mitibox >/dev/null 2>&1 || (groupadd -g 1000 mitibox && useradd -u 1000 -g 1000 -d /home/mitibox -s /bin/sh -M mitibox)) \
+    && chown 1000:1000 /workspace /home/mitibox /data
+
+ENV HOME=/home/mitibox \
+    USER=mitibox \
+    LOGNAME=mitibox \
+    SHELL=/bin/sh \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    TMPDIR=/tmp \
+    NPM_CONFIG_OFFLINE=true \
+    NPM_CONFIG_CACHE=/home/mitibox/.npm \
+    NPM_CONFIG_AUDIT=false \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_UPDATE_NOTIFIER=false
+
+USER 1000:1000
+WORKDIR /workspace
+CMD ["/bin/sh"]

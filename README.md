@@ -5,11 +5,14 @@ MitiBox is a standalone local development service for Linux. Its target test is 
 ## Workspace Layout
 
 - [`crates/mitibox-protocol`](crates/mitibox-protocol): Versioned wire protocol (`v1.0`), 9-byte binary framing, opaque identifiers, resource profiles, capabilities, and typed errors (zero runtime or Kithyard dependencies).
-- [`crates/mitibox-runtime`](crates/mitibox-runtime): `RuntimeAdapter` trait boundary, bounded `mitibox.snapshot.v1` (`ustar`) archive validator/packer, and deterministic in-memory `FakeRuntime` (no Podman required).
+- [`crates/mitibox-runtime`](crates/mitibox-runtime): `RuntimeAdapter` trait boundary, bounded `mitibox.snapshot.v1` (`ustar`) archive validator/packer/safe extractor, pure-Rust `mitibox-quotafs` FUSE3 quota daemon, rootless Linux `PodmanRuntime`, and deterministic in-memory `FakeRuntime`.
 - [`crates/mitibox-daemon`](crates/mitibox-daemon): Local Unix-socket daemon library and `mitiboxd` binary with `0700`/`0600` permissions, `SO_PEERCRED` same-user checks, lockfile-guarded stale-socket recovery, and zero TCP listeners.
 - [`crates/mitibox-client`](crates/mitibox-client): Typed async Rust client (`MitiBoxClient`) for local Unix-socket negotiation and operations.
-- [`crates/mitibox-cli`](crates/mitibox-cli): Minimal standalone `mitibox` CLI built over `mitibox-client`.
+- [`crates/mitibox-cli`](crates/mitibox-cli): Minimal standalone `mitibox` CLI built over `mitibox-client` (with optional resource budget flags on `env create`).
 - [`docs/api-v1.md`](docs/api-v1.md): Full versioned API specification, stream semantics, snapshot format, and downstream client contract pinning guide.
+- [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman runtime, Linux storage quota architecture, minimum supported setup, and live verification guide.
+- [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
+- [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js web app example and offline dependency prep instructions.
 - [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Golden JSON fixtures for client compatibility, version mismatch, malformed inputs, and duplicate requests.
 
 ## Build & Focused Test Commands
@@ -43,7 +46,27 @@ cargo test -p mitibox-daemon --test protocol_fixtures
 
 # End-to-end minimal CLI smoke test against mitibox-daemon + FakeRuntime
 cargo test -p mitibox-cli --test cli_smoke
+
+# Build the offline reproducible Node + shell profile and run live rootless Podman integration tests
+./profiles/node-shell/build-local-profile.sh
+cargo test -p mitibox-runtime --test podman_integration -- --ignored --test-threads=1 --nocapture
 ```
+
+## Running Locally (Rootless Podman)
+
+Build the workspace and offline profile image, then pass the exact pinned `@sha256:` reference:
+
+```bash
+PINNED="$(./profiles/node-shell/build-local-profile.sh | awk '/pinned:/ {print $2}')"
+cargo build --workspace
+./target/debug/mitiboxd \
+  --image "$PINNED" \
+  --state-dir "$HOME/.local/share/mitibox" \
+  --socket "$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock"
+```
+
+See [docs/runtime-podman.md](docs/runtime-podman.md) for preflight requirements and the Linux
+writable storage budget design.
 
 ## Running Locally (Fake Runtime)
 

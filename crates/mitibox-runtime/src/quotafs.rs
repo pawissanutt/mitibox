@@ -1,0 +1,2305 @@
+//! Pure-Rust quota-enforcing FUSE3 passthrough filesystem (`mitibox-quotafs`).
+//!
+//! Runs inside `podman unshare` so unprivileged Linux user namespaces (>= 4.18) can enforce a
+//! combined persistent writable byte budget across `project`, `home`, and `data` on any backing
+//! filesystem (ext4, xfs, btrfs, tmpfs) without root privileges, host XFS project quotas, or
+//! `/etc/fuse.conf` edits.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs;
+use std::io::{self, Write};
+use std::mem;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Fixed metadata charge per directory entry (file, directory, or symlink) so an environment
+/// cannot exhaust host inodes/blocks using millions of zero-byte entries.
+pub const ENTRY_OVERHEAD_BYTES: u64 = 4096;
+
+const FUSE_KERNEL_VERSION: u32 = 7;
+const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
+const FUSE_ROOT_ID: u64 = 1;
+const FUSE_MAX_WRITE: u32 = 128 * 1024;
+const FUSE_READ_BUF_SIZE: usize = 256 * 1024;
+
+// FUSE opcodes (from /usr/include/linux/fuse.h)
+const FUSE_LOOKUP: u32 = 1;
+const FUSE_FORGET: u32 = 2;
+const FUSE_GETATTR: u32 = 3;
+const FUSE_SETATTR: u32 = 4;
+const FUSE_READLINK: u32 = 5;
+const FUSE_SYMLINK: u32 = 6;
+const FUSE_MKNOD: u32 = 8;
+const FUSE_MKDIR: u32 = 9;
+const FUSE_UNLINK: u32 = 10;
+const FUSE_RMDIR: u32 = 11;
+const FUSE_RENAME: u32 = 12;
+const FUSE_LINK: u32 = 13;
+const FUSE_OPEN: u32 = 14;
+const FUSE_READ: u32 = 15;
+const FUSE_WRITE: u32 = 16;
+const FUSE_STATFS: u32 = 17;
+const FUSE_RELEASE: u32 = 18;
+const FUSE_FSYNC: u32 = 20;
+const FUSE_SETXATTR: u32 = 21;
+const FUSE_GETXATTR: u32 = 22;
+const FUSE_LISTXATTR: u32 = 23;
+const FUSE_REMOVEXATTR: u32 = 24;
+const FUSE_FLUSH: u32 = 25;
+const FUSE_INIT: u32 = 26;
+const FUSE_OPENDIR: u32 = 27;
+const FUSE_READDIR: u32 = 28;
+const FUSE_RELEASEDIR: u32 = 29;
+const FUSE_FSYNCDIR: u32 = 30;
+const FUSE_ACCESS: u32 = 34;
+const FUSE_CREATE: u32 = 35;
+const FUSE_INTERRUPT: u32 = 36;
+const FUSE_DESTROY: u32 = 38;
+const FUSE_IOCTL: u32 = 39;
+const FUSE_BATCH_FORGET: u32 = 42;
+const FUSE_FALLOCATE: u32 = 43;
+const FUSE_READDIRPLUS: u32 = 44;
+const FUSE_RENAME2: u32 = 45;
+const FUSE_LSEEK: u32 = 46;
+const FUSE_COPY_FILE_RANGE: u32 = 47;
+const FUSE_SYNCFS: u32 = 50;
+const FUSE_TMPFILE: u32 = 51;
+const FUSE_STATX: u32 = 52;
+
+// FUSE INIT flags
+const FUSE_ATOMIC_O_TRUNC: u32 = 1 << 3;
+const FUSE_BIG_WRITES: u32 = 1 << 5;
+const FUSE_DONT_MASK: u32 = 1 << 6;
+
+// FUSE SETATTR valid bitmask
+const FATTR_MODE: u32 = 1 << 0;
+const FATTR_UID: u32 = 1 << 1;
+const FATTR_GID: u32 = 1 << 2;
+const FATTR_SIZE: u32 = 1 << 3;
+const FATTR_ATIME: u32 = 1 << 4;
+const FATTR_MTIME: u32 = 1 << 5;
+const FATTR_FH: u32 = 1 << 6;
+const FATTR_ATIME_NOW: u32 = 1 << 7;
+const FATTR_MTIME_NOW: u32 = 1 << 8;
+
+const FUSE_ATTR_VALID_SECS: u64 = 0;
+const FUSE_ENTRY_VALID_SECS: u64 = 0;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InodeUsage {
+    size: u64,
+    nlink: u64,
+    open_count: u64,
+    is_regular: bool,
+}
+
+/// Pure-Rust byte quota accounting tracker enforcing a single persistent disk budget.
+///
+/// Tracks open-unlinked files so an attacker/process cannot bypass the disk cap by holding an
+/// open fd to an unlinked file while continuing to write.
+#[derive(Debug)]
+pub struct QuotaTracker {
+    budget_bytes: u64,
+    used_bytes: u64,
+    inodes: HashMap<u64, InodeUsage>,
+}
+
+impl QuotaTracker {
+    pub fn new(budget_bytes: u64) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            inodes: HashMap::new(),
+        }
+    }
+
+    pub fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.budget_bytes.saturating_sub(self.used_bytes)
+    }
+
+    /// Recursively scan `backing_root` without following symlinks and account all existing
+    /// persisted entries and regular file sizes against `budget_bytes`.
+    pub fn scan_backing_dir(backing_root: &Path, budget_bytes: u64) -> io::Result<Self> {
+        let mut tracker = Self::new(budget_bytes);
+        let mut seen_regular_inodes = BTreeSet::new();
+        scan_dir_recursive(backing_root, &mut tracker, &mut seen_regular_inodes)?;
+        Ok(tracker)
+    }
+
+    /// Check whether creating one new directory entry (+ optional payload bytes) fits in budget.
+    pub fn try_reserve_entry(&self, extra_bytes: u64) -> Result<(), i32> {
+        let needed = self
+            .used_bytes
+            .checked_add(ENTRY_OVERHEAD_BYTES)
+            .and_then(|v| v.checked_add(extra_bytes))
+            .ok_or(libc::ENOSPC)?;
+        if needed > self.budget_bytes {
+            return Err(libc::ENOSPC);
+        }
+        Ok(())
+    }
+
+    /// Record a newly created inode (regular file, directory, symlink, or FIFO).
+    pub fn register_new_inode(&mut self, ino: u64, size: u64, is_regular: bool, open: bool) {
+        self.used_bytes = self
+            .used_bytes
+            .saturating_add(ENTRY_OVERHEAD_BYTES)
+            .saturating_add(if is_regular { size } else { 0 });
+        self.inodes.insert(
+            ino,
+            InodeUsage {
+                size: if is_regular { size } else { 0 },
+                nlink: 1,
+                open_count: if open { 1 } else { 0 },
+                is_regular,
+            },
+        );
+    }
+
+    /// Ensure an inode discovered on lookup/open is tracked and increment its open reference count.
+    pub fn on_open(&mut self, ino: u64, size: u64, nlink: u64, is_regular: bool) {
+        let entry = self.inodes.entry(ino).or_insert(InodeUsage {
+            size: if is_regular { size } else { 0 },
+            nlink: nlink.max(1),
+            open_count: 0,
+            is_regular,
+        });
+        entry.open_count = entry.open_count.saturating_add(1);
+    }
+
+    /// Decrement open reference count; reclaim bytes only if the inode is also unlinked.
+    pub fn on_release(&mut self, ino: u64) {
+        let mut reclaim = None;
+        if let Some(entry) = self.inodes.get_mut(&ino) {
+            entry.open_count = entry.open_count.saturating_sub(1);
+            if entry.nlink == 0 && entry.open_count == 0 {
+                reclaim = Some(if entry.is_regular {
+                    entry.size
+                } else {
+                    0
+                });
+            }
+        }
+        if let Some(size) = reclaim {
+            self.inodes.remove(&ino);
+            self.used_bytes = self.used_bytes.saturating_sub(size);
+        }
+    }
+
+    /// Decrement link count on unlink/overwrite. Always releases the directory-entry overhead
+    /// immediately; releases regular file payload bytes only when both `nlink == 0` and
+    /// `open_count == 0`.
+    pub fn on_unlink(&mut self, ino: u64, fallback_size: u64, is_regular: bool) {
+        self.used_bytes = self.used_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES);
+        let mut reclaim = None;
+        if let Some(entry) = self.inodes.get_mut(&ino) {
+            entry.nlink = entry.nlink.saturating_sub(1);
+            if entry.nlink == 0 && entry.open_count == 0 {
+                reclaim = Some(if entry.is_regular {
+                    entry.size
+                } else {
+                    0
+                });
+            }
+        } else if is_regular {
+            reclaim = Some(fallback_size);
+        }
+        if let Some(size) = reclaim {
+            self.inodes.remove(&ino);
+            self.used_bytes = self.used_bytes.saturating_sub(size);
+        }
+    }
+
+    /// Release overhead for a removed empty directory.
+    pub fn on_rmdir(&mut self, ino: u64) {
+        self.inodes.remove(&ino);
+        self.used_bytes = self.used_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES);
+    }
+
+    /// Charge overhead for a new hardlink to an existing inode.
+    pub fn on_link(&mut self, ino: u64, current_size: u64, nlink_before: u64) -> Result<(), i32> {
+        self.try_reserve_entry(0)?;
+        self.used_bytes = self.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+        let entry = self.inodes.entry(ino).or_insert(InodeUsage {
+            size: current_size,
+            nlink: nlink_before,
+            open_count: 0,
+            is_regular: true,
+        });
+        entry.nlink = entry.nlink.saturating_add(1);
+        Ok(())
+    }
+
+    /// Compute how many bytes of a write at `(offset, requested_len)` fit inside the budget.
+    ///
+    /// Overwrites wholly inside `current_size` are always allowed even when the quota is full.
+    /// When a growing write partially fits, returns the truncated length (POSIX short write).
+    /// When zero growth fits, returns `Err(ENOSPC)`.
+    pub fn allowed_write_len(
+        &self,
+        _ino: u64,
+        current_size: u64,
+        offset: u64,
+        requested_len: usize,
+    ) -> Result<usize, i32> {
+        if requested_len == 0 {
+            return Ok(0);
+        }
+        let new_end = offset
+            .checked_add(requested_len as u64)
+            .ok_or(libc::EFBIG)?;
+        if new_end <= current_size {
+            return Ok(requested_len);
+        }
+        let delta = new_end - current_size;
+        let remaining = self.remaining_bytes();
+        if delta <= remaining {
+            return Ok(requested_len);
+        }
+        if remaining == 0 {
+            return Err(libc::ENOSPC);
+        }
+        let max_end = current_size.saturating_add(remaining);
+        if max_end <= offset {
+            return Err(libc::ENOSPC);
+        }
+        let allowed = max_end - offset;
+        Ok(allowed.min(requested_len as u64) as usize)
+    }
+
+    /// Check whether resizing a regular file from `old_size` to `new_size` fits inside the budget.
+    pub fn check_resize(&self, old_size: u64, new_size: u64) -> Result<(), i32> {
+        if new_size <= old_size {
+            return Ok(());
+        }
+        let delta = new_size - old_size;
+        if delta > self.remaining_bytes() {
+            return Err(libc::ENOSPC);
+        }
+        Ok(())
+    }
+
+    /// Update accounting after a regular file's size changed from `old_size` to `new_size`.
+    pub fn commit_size_change(&mut self, ino: u64, old_size: u64, new_size: u64) {
+        if new_size > old_size {
+            self.used_bytes = self.used_bytes.saturating_add(new_size - old_size);
+        } else if old_size > new_size {
+            self.used_bytes = self.used_bytes.saturating_sub(old_size - new_size);
+        }
+        if let Some(entry) = self.inodes.get_mut(&ino) {
+            entry.size = new_size;
+        } else {
+            self.inodes.insert(
+                ino,
+                InodeUsage {
+                    size: new_size,
+                    nlink: 1,
+                    open_count: 0,
+                    is_regular: true,
+                },
+            );
+        }
+    }
+}
+
+fn scan_dir_recursive(
+    dir: &Path,
+    tracker: &mut QuotaTracker,
+    seen_regular: &mut BTreeSet<u64>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
+        let ino = meta.ino();
+        tracker.used_bytes = tracker.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+        if ft.is_dir() {
+            tracker.inodes.insert(
+                ino,
+                InodeUsage {
+                    size: 0,
+                    nlink: meta.nlink(),
+                    open_count: 0,
+                    is_regular: false,
+                },
+            );
+            scan_dir_recursive(&path, tracker, seen_regular)?;
+        } else if ft.is_file() {
+            let size = meta.len();
+            if seen_regular.insert(ino) {
+                tracker.used_bytes = tracker.used_bytes.saturating_add(size);
+            }
+            tracker.inodes.insert(
+                ino,
+                InodeUsage {
+                    size,
+                    nlink: meta.nlink(),
+                    open_count: 0,
+                    is_regular: true,
+                },
+            );
+        } else {
+            tracker.inodes.insert(
+                ino,
+                InodeUsage {
+                    size: 0,
+                    nlink: meta.nlink(),
+                    open_count: 0,
+                    is_regular: false,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+// --- Linux FUSE 7.x ABI structs (verified against /usr/include/linux/fuse.h) ---
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseInHeader {
+    len: u32,
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    gid: u32,
+    pid: u32,
+    total_extlen: u16,
+    padding: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseOutHeader {
+    len: u32,
+    error: i32,
+    unique: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseAttr {
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    atime: u64,
+    mtime: u64,
+    ctime: u64,
+    atimensec: u32,
+    mtimensec: u32,
+    ctimensec: u32,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    rdev: u32,
+    blksize: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseEntryOut {
+    nodeid: u64,
+    generation: u64,
+    entry_valid: u64,
+    attr_valid: u64,
+    entry_valid_nsec: u32,
+    attr_valid_nsec: u32,
+    attr: FuseAttr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseAttrOut {
+    attr_valid: u64,
+    attr_valid_nsec: u32,
+    dummy: u32,
+    attr: FuseAttr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseInitIn {
+    major: u32,
+    minor: u32,
+    max_readahead: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseInitOut {
+    major: u32,
+    minor: u32,
+    max_readahead: u32,
+    flags: u32,
+    max_background: u16,
+    congestion_threshold: u16,
+    max_write: u32,
+    time_gran: u32,
+    max_pages: u16,
+    map_alignment: u16,
+    flags2: u32,
+    max_stack_depth: u32,
+    request_timeout: u16,
+    unused: [u16; 11],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseOpenIn {
+    flags: u32,
+    open_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseCreateIn {
+    flags: u32,
+    mode: u32,
+    umask: u32,
+    open_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseOpenOut {
+    fh: u64,
+    open_flags: u32,
+    backing_id: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseReadIn {
+    fh: u64,
+    offset: u64,
+    size: u32,
+    read_flags: u32,
+    lock_owner: u64,
+    flags: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseWriteIn {
+    fh: u64,
+    offset: u64,
+    size: u32,
+    write_flags: u32,
+    lock_owner: u64,
+    flags: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseWriteOut {
+    size: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseSetattrIn {
+    valid: u32,
+    padding: u32,
+    fh: u64,
+    size: u64,
+    lock_owner: u64,
+    atime: u64,
+    mtime: u64,
+    ctime: u64,
+    atimensec: u32,
+    mtimensec: u32,
+    ctimensec: u32,
+    mode: u32,
+    unused4: u32,
+    uid: u32,
+    gid: u32,
+    unused5: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseReleaseIn {
+    fh: u64,
+    flags: u32,
+    release_flags: u32,
+    lock_owner: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseFsyncIn {
+    fh: u64,
+    fsync_flags: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseMkdirIn {
+    mode: u32,
+    umask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseMknodIn {
+    mode: u32,
+    rdev: u32,
+    umask: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseRenameIn {
+    newdir: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseRename2In {
+    newdir: u64,
+    flags: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseLinkIn {
+    oldnodeid: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseFallocateIn {
+    fh: u64,
+    offset: u64,
+    length: u64,
+    mode: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseLseekIn {
+    fh: u64,
+    offset: u64,
+    whence: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseLseekOut {
+    offset: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseKstatfs {
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    bsize: u32,
+    namelen: u32,
+    frsize: u32,
+    padding: u32,
+    spare: [u32; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseForgetIn {
+    nlookup: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseBatchForgetIn {
+    count: u32,
+    dummy: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseForgetOne {
+    nodeid: u64,
+    nlookup: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FuseDirent {
+    ino: u64,
+    off: u64,
+    namelen: u32,
+    dtype: u32,
+}
+
+fn read_struct<T: Copy>(bytes: &[u8]) -> Result<T, i32> {
+    let size = mem::size_of::<T>();
+    if bytes.len() < size {
+        return Err(libc::EINVAL);
+    }
+    let mut val = mem::MaybeUninit::<T>::uninit();
+    // SAFETY: `bytes.len() >= size` and `T` is a plain `#[repr(C)]` Copy struct.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), val.as_mut_ptr() as *mut u8, size);
+        Ok(val.assume_init())
+    }
+}
+
+fn as_bytes<T: Copy>(val: &T) -> &[u8] {
+    // SAFETY: `T` is a plain `#[repr(C)]` Copy struct with no padding references.
+    unsafe { std::slice::from_raw_parts((val as *const T) as *const u8, mem::size_of::<T>()) }
+}
+
+fn validate_single_name(raw: &[u8]) -> Result<CString, i32> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..end];
+    if slice.is_empty() || slice == b"." || slice == b".." || slice.contains(&b'/') {
+        return Err(libc::EINVAL);
+    }
+    CString::new(slice).map_err(|_| libc::EINVAL)
+}
+
+fn parse_cstr_slice(raw: &[u8]) -> Result<(CString, usize), i32> {
+    let pos = raw.iter().position(|&b| b == 0).ok_or(libc::EINVAL)?;
+    let cstr = CString::new(&raw[..pos]).map_err(|_| libc::EINVAL)?;
+    Ok((cstr, pos + 1))
+}
+
+fn stat_to_fuse_attr(st: &libc::stat) -> FuseAttr {
+    FuseAttr {
+        ino: st.st_ino,
+        size: st.st_size.max(0) as u64,
+        blocks: st.st_blocks.max(0) as u64,
+        atime: st.st_atime.max(0) as u64,
+        mtime: st.st_mtime.max(0) as u64,
+        ctime: st.st_ctime.max(0) as u64,
+        atimensec: st.st_atime_nsec.max(0) as u32,
+        mtimensec: st.st_mtime_nsec.max(0) as u32,
+        ctimensec: st.st_ctime_nsec.max(0) as u32,
+        mode: st.st_mode,
+        nlink: st.st_nlink as u32,
+        uid: st.st_uid,
+        gid: st.st_gid,
+        rdev: st.st_rdev as u32,
+        blksize: st.st_blksize.max(4096) as u32,
+        flags: 0,
+    }
+}
+
+fn fstat_fd(fd: RawFd) -> Result<libc::stat, i32> {
+    let mut st = mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` is a valid open descriptor (including `O_PATH`) and `st` is valid memory.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn fstatat_nofollow(dir_fd: RawFd, name: &CStr) -> Result<libc::stat, i32> {
+    let mut st = mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: valid dir fd and NUL-terminated `name`.
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: `fstatat` succeeded.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn last_errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+}
+
+fn open_proc_fd_path(fd: RawFd) -> CString {
+    CString::new(format!("/proc/self/fd/{fd}")).expect("numeric fd path has no NUL")
+}
+
+fn is_regular_mode(mode: u32) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFREG
+}
+
+fn is_dir_mode(mode: u32) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFDIR
+}
+
+struct NodeEntry {
+    path_fd: RawFd,
+    backing_ino: u64,
+    nlookup: u64,
+    generation: u64,
+}
+
+struct OpenFile {
+    fd: RawFd,
+    backing_ino: u64,
+    is_regular: bool,
+}
+
+struct CachedDirEntry {
+    ino: u64,
+    dtype: u32,
+    name: Vec<u8>,
+}
+
+/// Probe whether the current user namespace can mount and unmount a `fuse.mitibox` filesystem.
+pub fn probe_fuse_mount(probe_dir: &Path) -> Result<(), String> {
+    let mnt_cstr = CString::new(probe_dir.as_os_str().as_bytes())
+        .map_err(|_| "probe mountpoint contains NUL byte".to_string())?;
+    // SAFETY: opening `/dev/fuse` with O_RDWR | O_CLOEXEC.
+    let fuse_fd = unsafe { libc::open(c"/dev/fuse".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fuse_fd < 0 {
+        return Err(format!("failed to open /dev/fuse: {}", io::Error::last_os_error()));
+    }
+    let opts = format!(
+        "fd={fuse_fd},rootmode=040000,user_id=0,group_id=0,allow_other,default_permissions"
+    );
+    let opts_cstr = CString::new(opts).expect("options contain no NUL");
+    // SAFETY: valid C strings and open `/dev/fuse` descriptor.
+    let rc = unsafe {
+        libc::mount(
+            c"mitibox-quotafs".as_ptr(),
+            mnt_cstr.as_ptr(),
+            c"fuse.mitibox".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            opts_cstr.as_ptr() as *const libc::c_void,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: valid open fd.
+        unsafe {
+            libc::close(fuse_fd);
+        }
+        return Err(format!(
+            "unprivileged FUSE mount probe failed (requires Linux >= 4.18 userns FUSE support and /dev/fuse): {err}"
+        ));
+    }
+    // SAFETY: immediately detach probe mount and close fd.
+    unsafe {
+        libc::umount2(mnt_cstr.as_ptr(), libc::MNT_DETACH);
+        libc::close(fuse_fd);
+    }
+    Ok(())
+}
+
+/// Mount `backing_dir` at `mountpoint` enforcing `budget_bytes`, emit `READY\n` on stdout,
+/// and serve FUSE requests until EOF on stdin, `SIGTERM`/`SIGINT`, or kernel unmount.
+pub fn run_quotafs(backing_dir: &Path, mountpoint: &Path, budget_bytes: u64) -> Result<(), String> {
+    if budget_bytes == 0 {
+        return Err("budget_bytes must be > 0".to_string());
+    }
+    let backing_cstr = CString::new(backing_dir.as_os_str().as_bytes())
+        .map_err(|_| "backing directory contains NUL byte".to_string())?;
+    let mnt_cstr = CString::new(mountpoint.as_os_str().as_bytes())
+        .map_err(|_| "mountpoint contains NUL byte".to_string())?;
+
+    let quota = QuotaTracker::scan_backing_dir(backing_dir, budget_bytes)
+        .map_err(|e| format!("failed to scan backing directory {}: {e}", backing_dir.display()))?;
+
+    // SAFETY: opening backing root with O_PATH | O_DIRECTORY | O_CLOEXEC.
+    let root_fd = unsafe {
+        libc::open(
+            backing_cstr.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "failed to open backing directory {}: {}",
+            backing_dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let root_st = fstat_fd(root_fd).map_err(|errno| {
+        unsafe {
+            libc::close(root_fd);
+        }
+        format!("failed to stat backing root: errno {errno}")
+    })?;
+
+    // SAFETY: install async-signal-safe shutdown handlers.
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_shutdown_signal as *const () as libc::sighandler_t);
+    }
+
+    // SAFETY: open `/dev/fuse`.
+    let fuse_fd = unsafe { libc::open(c"/dev/fuse".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fuse_fd < 0 {
+        unsafe {
+            libc::close(root_fd);
+        }
+        return Err(format!("failed to open /dev/fuse: {}", io::Error::last_os_error()));
+    }
+
+    let opts = format!(
+        "fd={fuse_fd},rootmode=040000,user_id=0,group_id=0,allow_other,default_permissions"
+    );
+    let opts_cstr = CString::new(opts).expect("mount options contain no NUL");
+    // SAFETY: valid C strings and open `/dev/fuse` fd.
+    let rc = unsafe {
+        libc::mount(
+            c"mitibox-quotafs".as_ptr(),
+            mnt_cstr.as_ptr(),
+            c"fuse.mitibox".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            opts_cstr.as_ptr() as *const libc::c_void,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fuse_fd);
+            libc::close(root_fd);
+        }
+        return Err(format!("failed to mount fuse.mitibox at {}: {err}", mountpoint.display()));
+    }
+
+    let mut server = QuotaFsServer::new(fuse_fd, root_fd, root_st.st_ino, quota);
+
+    // Signal readiness to parent daemon only after mount(2) succeeded.
+    {
+        let mut stdout = io::stdout().lock();
+        if let Err(err) = stdout.write_all(b"READY\n").and_then(|_| stdout.flush()) {
+            server.cleanup_and_unmount(&mnt_cstr);
+            return Err(format!("failed to write READY signal: {err}"));
+        }
+    }
+
+    server.serve_loop();
+    server.cleanup_and_unmount(&mnt_cstr);
+    Ok(())
+}
+
+struct QuotaFsServer {
+    fuse_fd: RawFd,
+    nodes: HashMap<u64, NodeEntry>,
+    ino_to_nodeid: HashMap<u64, u64>,
+    next_nodeid: u64,
+    next_generation: u64,
+    files: HashMap<u64, OpenFile>,
+    dirs: HashMap<u64, Vec<CachedDirEntry>>,
+    next_fh: u64,
+    quota: QuotaTracker,
+    dont_mask: bool,
+    cleaned_up: bool,
+}
+
+impl QuotaFsServer {
+    fn new(fuse_fd: RawFd, root_fd: RawFd, root_ino: u64, quota: QuotaTracker) -> Self {
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            FUSE_ROOT_ID,
+            NodeEntry {
+                path_fd: root_fd,
+                backing_ino: root_ino,
+                nlookup: 1,
+                generation: 1,
+            },
+        );
+        let mut ino_to_nodeid = HashMap::new();
+        ino_to_nodeid.insert(root_ino, FUSE_ROOT_ID);
+        Self {
+            fuse_fd,
+            nodes,
+            ino_to_nodeid,
+            next_nodeid: FUSE_ROOT_ID + 1,
+            next_generation: 2,
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            next_fh: 1,
+            quota,
+            dont_mask: false,
+            cleaned_up: false,
+        }
+    }
+
+    fn serve_loop(&mut self) {
+        let mut buf = vec![0u8; FUSE_READ_BUF_SIZE];
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.fuse_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+        ];
+
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            // SAFETY: valid pollfd array of length 2.
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 250) };
+            if ready < 0 {
+                let errno = last_errno();
+                if errno == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            if pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                break;
+            }
+            if pfds[1].revents & libc::POLLIN != 0 {
+                let mut drain = [0u8; 64];
+                // SAFETY: reading from stdin to detect EOF (parent closed pipe).
+                let n = unsafe {
+                    libc::read(
+                        libc::STDIN_FILENO,
+                        drain.as_mut_ptr() as *mut libc::c_void,
+                        drain.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+            if pfds[0].revents & libc::POLLIN != 0 {
+                // SAFETY: reading one FUSE request from `/dev/fuse`.
+                let n = unsafe {
+                    libc::read(
+                        self.fuse_fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let errno = last_errno();
+                    if errno == libc::EINTR || errno == libc::ENOENT {
+                        continue;
+                    }
+                    if errno == libc::ENODEV {
+                        break;
+                    }
+                    break;
+                }
+                let n = n as usize;
+                if n < mem::size_of::<FuseInHeader>() {
+                    continue;
+                }
+                self.dispatch(&buf[..n]);
+            }
+        }
+    }
+
+    fn cleanup_and_unmount(&mut self, mnt_cstr: &CStr) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        for (_, open_file) in self.files.drain() {
+            // SAFETY: closing owned backing file descriptor.
+            unsafe {
+                libc::close(open_file.fd);
+            }
+        }
+        self.dirs.clear();
+        for (_, node) in self.nodes.drain() {
+            // SAFETY: closing owned O_PATH descriptor.
+            unsafe {
+                libc::close(node.path_fd);
+            }
+        }
+        // SAFETY: lazily detach mountpoint and close `/dev/fuse`.
+        unsafe {
+            libc::umount2(mnt_cstr.as_ptr(), libc::MNT_DETACH);
+            libc::close(self.fuse_fd);
+        }
+    }
+
+    fn reply_bytes(&self, unique: u64, error: i32, payload: &[u8]) {
+        let total_len = mem::size_of::<FuseOutHeader>() + payload.len();
+        let header = FuseOutHeader {
+            len: total_len as u32,
+            error,
+            unique,
+        };
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(as_bytes(&header));
+        out.extend_from_slice(payload);
+        // SAFETY: writing one complete FUSE response message to `/dev/fuse`.
+        // ENOENT occurs if the kernel interrupted the request before reply.
+        unsafe {
+            libc::write(
+                self.fuse_fd,
+                out.as_ptr() as *const libc::c_void,
+                out.len(),
+            );
+        }
+    }
+
+    fn reply_ok(&self, unique: u64, payload: &[u8]) {
+        self.reply_bytes(unique, 0, payload);
+    }
+
+    fn reply_err(&self, unique: u64, errno: i32) {
+        let err = if errno > 0 { -errno } else { errno };
+        self.reply_bytes(unique, err, &[]);
+    }
+
+    fn node_fd(&self, nodeid: u64) -> Result<RawFd, i32> {
+        self.nodes
+            .get(&nodeid)
+            .map(|n| n.path_fd)
+            .ok_or(libc::ENOENT)
+    }
+
+    fn register_or_lookup_child(&mut self, parent_fd: RawFd, name: &CStr) -> Result<FuseEntryOut, i32> {
+        // SAFETY: open child with O_PATH | O_NOFOLLOW | O_CLOEXEC.
+        let child_fd = unsafe {
+            libc::openat(
+                parent_fd,
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_fd < 0 {
+            return Err(last_errno());
+        }
+        let st = match fstat_fd(child_fd) {
+            Ok(s) => s,
+            Err(errno) => {
+                unsafe {
+                    libc::close(child_fd);
+                }
+                return Err(errno);
+            }
+        };
+
+        let (nodeid, generation) = if let Some(&existing_id) = self.ino_to_nodeid.get(&st.st_ino) {
+            // Keep existing nodeid and bump lookup count; close duplicate path_fd.
+            unsafe {
+                libc::close(child_fd);
+            }
+            let node = self.nodes.get_mut(&existing_id).expect("node exists");
+            node.nlookup = node.nlookup.saturating_add(1);
+            (existing_id, node.generation)
+        } else {
+            let nodeid = self.next_nodeid;
+            self.next_nodeid += 1;
+            let generation = self.next_generation;
+            self.next_generation += 1;
+            self.ino_to_nodeid.insert(st.st_ino, nodeid);
+            self.nodes.insert(
+                nodeid,
+                NodeEntry {
+                    path_fd: child_fd,
+                    backing_ino: st.st_ino,
+                    nlookup: 1,
+                    generation,
+                },
+            );
+            (nodeid, generation)
+        };
+
+        Ok(FuseEntryOut {
+            nodeid,
+            generation,
+            entry_valid: FUSE_ENTRY_VALID_SECS,
+            attr_valid: FUSE_ATTR_VALID_SECS,
+            entry_valid_nsec: 0,
+            attr_valid_nsec: 0,
+            attr: stat_to_fuse_attr(&st),
+        })
+    }
+
+    fn forget_node(&mut self, nodeid: u64, nlookup: u64) {
+        if nodeid == FUSE_ROOT_ID {
+            return;
+        }
+        let remove = if let Some(node) = self.nodes.get_mut(&nodeid) {
+            node.nlookup = node.nlookup.saturating_sub(nlookup);
+            node.nlookup == 0
+        } else {
+            false
+        };
+        if remove {
+            if let Some(node) = self.nodes.remove(&nodeid) {
+                self.ino_to_nodeid.remove(&node.backing_ino);
+                // SAFETY: closing dropped node's O_PATH fd.
+                unsafe {
+                    libc::close(node.path_fd);
+                }
+            }
+        }
+    }
+
+    fn sanitize_open_flags(raw: u32) -> libc::c_int {
+        let mut flags = (raw as libc::c_int) & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
+        // Strip O_APPEND, O_DIRECT, and O_TRUNC: kernel computes append offsets and we handle
+        // O_TRUNC explicitly so QuotaTracker always stays exact.
+        flags &= !(libc::O_APPEND | libc::O_DIRECT | libc::O_TRUNC);
+        flags |= libc::O_CLOEXEC;
+        flags
+    }
+
+    fn sanitize_mode(&self, mode: u32, umask: u32) -> libc::mode_t {
+        let mut cleaned = mode & !0o6000; // Strip setuid/setgid.
+        if !self.dont_mask {
+            cleaned &= !umask;
+        }
+        cleaned as libc::mode_t
+    }
+
+    fn dispatch(&mut self, packet: &[u8]) {
+        let Ok(hdr) = read_struct::<FuseInHeader>(packet) else {
+            return;
+        };
+        let body = &packet[mem::size_of::<FuseInHeader>()..];
+        let u = hdr.unique;
+
+        match hdr.opcode {
+            FUSE_INIT => self.op_init(u, body),
+            FUSE_DESTROY => self.reply_ok(u, &[]),
+            FUSE_INTERRUPT => {} // Single-threaded synchronous loop completes quickly.
+            FUSE_FORGET => {
+                if let Ok(req) = read_struct::<FuseForgetIn>(body) {
+                    self.forget_node(hdr.nodeid, req.nlookup);
+                }
+            }
+            FUSE_BATCH_FORGET => {
+                if let Ok(req) = read_struct::<FuseBatchForgetIn>(body) {
+                    let mut off = mem::size_of::<FuseBatchForgetIn>();
+                    for _ in 0..req.count {
+                        if off + mem::size_of::<FuseForgetOne>() > body.len() {
+                            break;
+                        }
+                        if let Ok(item) = read_struct::<FuseForgetOne>(&body[off..]) {
+                            self.forget_node(item.nodeid, item.nlookup);
+                        }
+                        off += mem::size_of::<FuseForgetOne>();
+                    }
+                }
+            }
+            FUSE_LOOKUP => self.op_lookup(u, hdr.nodeid, body),
+            FUSE_GETATTR => self.op_getattr(u, hdr.nodeid),
+            FUSE_SETATTR => self.op_setattr(u, hdr.nodeid, body),
+            FUSE_READLINK => self.op_readlink(u, hdr.nodeid),
+            FUSE_SYMLINK => self.op_symlink(u, hdr.nodeid, body),
+            FUSE_MKNOD => self.op_mknod(u, hdr.nodeid, body),
+            FUSE_MKDIR => self.op_mkdir(u, hdr.nodeid, body),
+            FUSE_UNLINK => self.op_unlink(u, hdr.nodeid, body),
+            FUSE_RMDIR => self.op_rmdir(u, hdr.nodeid, body),
+            FUSE_RENAME => self.op_rename(u, hdr.nodeid, body, false),
+            FUSE_RENAME2 => self.op_rename(u, hdr.nodeid, body, true),
+            FUSE_LINK => self.op_link(u, hdr.nodeid, body),
+            FUSE_OPEN => self.op_open(u, hdr.nodeid, body),
+            FUSE_CREATE => self.op_create(u, hdr.nodeid, body),
+            FUSE_READ => self.op_read(u, body),
+            FUSE_WRITE => self.op_write(u, body),
+            FUSE_FLUSH => self.reply_ok(u, &[]),
+            FUSE_FSYNC | FUSE_FSYNCDIR => self.op_fsync(u, body),
+            FUSE_RELEASE => self.op_release(u, body),
+            FUSE_OPENDIR => self.op_opendir(u, hdr.nodeid),
+            FUSE_READDIR => self.op_readdir(u, body),
+            FUSE_RELEASEDIR => self.op_releasedir(u, body),
+            FUSE_STATFS => self.op_statfs(u),
+            FUSE_FALLOCATE => self.op_fallocate(u, body),
+            FUSE_LSEEK => self.op_lseek(u, body),
+            FUSE_SYNCFS => self.reply_ok(u, &[]),
+            FUSE_SETXATTR | FUSE_GETXATTR | FUSE_LISTXATTR | FUSE_REMOVEXATTR => {
+                self.reply_err(u, libc::EOPNOTSUPP);
+            }
+            FUSE_ACCESS | FUSE_READDIRPLUS | FUSE_IOCTL | FUSE_COPY_FILE_RANGE | FUSE_TMPFILE
+            | FUSE_STATX => {
+                self.reply_err(u, libc::ENOSYS);
+            }
+            _ => self.reply_err(u, libc::ENOSYS),
+        }
+    }
+
+    fn op_init(&mut self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseInitIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let wanted = FUSE_BIG_WRITES | FUSE_ATOMIC_O_TRUNC | FUSE_DONT_MASK;
+        let flags = req.flags & wanted;
+        self.dont_mask = (flags & FUSE_DONT_MASK) != 0;
+        let out = FuseInitOut {
+            major: FUSE_KERNEL_VERSION,
+            minor: req.minor.min(FUSE_KERNEL_MINOR_VERSION),
+            max_readahead: req.max_readahead,
+            flags,
+            max_background: 0,
+            congestion_threshold: 0,
+            max_write: FUSE_MAX_WRITE,
+            time_gran: 1,
+            max_pages: (FUSE_MAX_WRITE / 4096) as u16,
+            map_alignment: 0,
+            flags2: 0,
+            max_stack_depth: 0,
+            request_timeout: 0,
+            unused: [0; 11],
+        };
+        self.reply_ok(unique, as_bytes(&out));
+    }
+
+    fn op_lookup(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(body) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        match self.register_or_lookup_child(parent_fd, &name) {
+            Ok(entry) => self.reply_ok(unique, as_bytes(&entry)),
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_getattr(&self, unique: u64, nodeid: u64) {
+        let fd = match self.node_fd(nodeid) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        match fstat_fd(fd) {
+            Ok(st) => {
+                let out = FuseAttrOut {
+                    attr_valid: FUSE_ATTR_VALID_SECS,
+                    attr_valid_nsec: 0,
+                    dummy: 0,
+                    attr: stat_to_fuse_attr(&st),
+                };
+                self.reply_ok(unique, as_bytes(&out));
+            }
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_setattr(&mut self, unique: u64, nodeid: u64, body: &[u8]) {
+        let req = match read_struct::<FuseSetattrIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let path_fd = match self.node_fd(nodeid) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let proc_path = open_proc_fd_path(path_fd);
+
+        let before = match fstat_fd(path_fd) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+
+        if req.valid & FATTR_MODE != 0 {
+            let mode = (req.mode & !0o6000) as libc::mode_t;
+            // SAFETY: chmod on `/proc/self/fd/<path_fd>` works for O_PATH fds.
+            let rc = unsafe { libc::chmod(proc_path.as_ptr(), mode) };
+            if rc != 0 {
+                return self.reply_err(unique, last_errno());
+            }
+        }
+
+        if req.valid & (FATTR_UID | FATTR_GID) != 0 {
+            let uid = if req.valid & FATTR_UID != 0 {
+                req.uid
+            } else {
+                u32::MAX
+            };
+            let gid = if req.valid & FATTR_GID != 0 {
+                req.gid
+            } else {
+                u32::MAX
+            };
+            // SAFETY: lchown/chown on `/proc/self/fd/<path_fd>`.
+            let rc = unsafe { libc::chown(proc_path.as_ptr(), uid, gid) };
+            if rc != 0 {
+                return self.reply_err(unique, last_errno());
+            }
+        }
+
+        if req.valid & FATTR_SIZE != 0 {
+            if !is_regular_mode(before.st_mode) {
+                return self.reply_err(unique, libc::EINVAL);
+            }
+            let old_size = before.st_size.max(0) as u64;
+            if let Err(e) = self.quota.check_resize(old_size, req.size) {
+                return self.reply_err(unique, e);
+            }
+            let new_len = match i64::try_from(req.size) {
+                Ok(n) => n,
+                Err(_) => return self.reply_err(unique, libc::EFBIG),
+            };
+            let rc = if req.valid & FATTR_FH != 0 {
+                if let Some(open_file) = self.files.get(&req.fh) {
+                    // SAFETY: valid open writable file descriptor.
+                    unsafe { libc::ftruncate(open_file.fd, new_len) }
+                } else {
+                    // SAFETY: truncate via `/proc/self/fd/<path_fd>`.
+                    unsafe { libc::truncate(proc_path.as_ptr(), new_len) }
+                }
+            } else {
+                // SAFETY: truncate via `/proc/self/fd/<path_fd>`.
+                unsafe { libc::truncate(proc_path.as_ptr(), new_len) }
+            };
+            if rc != 0 {
+                return self.reply_err(unique, last_errno());
+            }
+            self.quota.commit_size_change(before.st_ino, old_size, req.size);
+        }
+
+        if req.valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW) != 0 {
+            let atime = if req.valid & FATTR_ATIME_NOW != 0 {
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                }
+            } else if req.valid & FATTR_ATIME != 0 {
+                libc::timespec {
+                    tv_sec: req.atime as libc::time_t,
+                    tv_nsec: req.atimensec as libc::c_long,
+                }
+            } else {
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                }
+            };
+            let mtime = if req.valid & FATTR_MTIME_NOW != 0 {
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                }
+            } else if req.valid & FATTR_MTIME != 0 {
+                libc::timespec {
+                    tv_sec: req.mtime as libc::time_t,
+                    tv_nsec: req.mtimensec as libc::c_long,
+                }
+            } else {
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                }
+            };
+            let times = [atime, mtime];
+            // SAFETY: valid timespec pair and `/proc/self/fd/<path_fd>`.
+            let rc = unsafe { libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0) };
+            if rc != 0 {
+                return self.reply_err(unique, last_errno());
+            }
+        }
+
+        match fstat_fd(path_fd) {
+            Ok(st) => {
+                let out = FuseAttrOut {
+                    attr_valid: FUSE_ATTR_VALID_SECS,
+                    attr_valid_nsec: 0,
+                    dummy: 0,
+                    attr: stat_to_fuse_attr(&st),
+                };
+                self.reply_ok(unique, as_bytes(&out));
+            }
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_readlink(&self, unique: u64, nodeid: u64) {
+        let fd = match self.node_fd(nodeid) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: `readlinkat(fd, "", ...)` is documented Linux behavior for O_PATH symlink fds.
+        let n = unsafe {
+            libc::readlinkat(
+                fd,
+                c"".as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        self.reply_ok(unique, &buf[..n as usize]);
+    }
+
+    fn op_symlink(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let (name_raw, next) = match parse_cstr_slice(body) {
+            Ok(p) => p,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(name_raw.as_bytes()) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let (target, _) = match parse_cstr_slice(&body[next..]) {
+            Ok(p) => p,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        if let Err(e) = self.quota.try_reserve_entry(0) {
+            return self.reply_err(unique, e);
+        }
+        // SAFETY: valid parent fd and C strings.
+        let rc = unsafe { libc::symlinkat(target.as_ptr(), parent_fd, name.as_ptr()) };
+        if rc != 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        match self.register_or_lookup_child(parent_fd, &name) {
+            Ok(entry) => {
+                self.quota.register_new_inode(entry.attr.ino, 0, false, false);
+                self.reply_ok(unique, as_bytes(&entry));
+            }
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_mknod(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let req = match read_struct::<FuseMknodIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let ftype = req.mode & libc::S_IFMT;
+        if ftype == libc::S_IFBLK || ftype == libc::S_IFCHR {
+            return self.reply_err(unique, libc::EPERM);
+        }
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(&body[mem::size_of::<FuseMknodIn>()..]) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        if let Err(e) = self.quota.try_reserve_entry(0) {
+            return self.reply_err(unique, e);
+        }
+        let mode = self.sanitize_mode(req.mode, req.umask);
+        // SAFETY: valid parent fd and name; block/char devices rejected above.
+        let rc = unsafe { libc::mknodat(parent_fd, name.as_ptr(), mode, req.rdev as libc::dev_t) };
+        if rc != 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        match self.register_or_lookup_child(parent_fd, &name) {
+            Ok(entry) => {
+                self.quota.register_new_inode(
+                    entry.attr.ino,
+                    entry.attr.size,
+                    is_regular_mode(entry.attr.mode),
+                    false,
+                );
+                self.reply_ok(unique, as_bytes(&entry));
+            }
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_mkdir(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let req = match read_struct::<FuseMkdirIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(&body[mem::size_of::<FuseMkdirIn>()..]) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        if let Err(e) = self.quota.try_reserve_entry(0) {
+            return self.reply_err(unique, e);
+        }
+        let mode = self.sanitize_mode(req.mode, req.umask);
+        // SAFETY: valid parent fd and name.
+        let rc = unsafe { libc::mkdirat(parent_fd, name.as_ptr(), mode) };
+        if rc != 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        match self.register_or_lookup_child(parent_fd, &name) {
+            Ok(entry) => {
+                self.quota.register_new_inode(entry.attr.ino, 0, false, false);
+                self.reply_ok(unique, as_bytes(&entry));
+            }
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_unlink(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(body) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let before = match fstatat_nofollow(parent_fd, &name) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        // SAFETY: valid parent fd and name.
+        let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) };
+        if rc != 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        self.quota.on_unlink(
+            before.st_ino,
+            before.st_size.max(0) as u64,
+            is_regular_mode(before.st_mode),
+        );
+        self.reply_ok(unique, &[]);
+    }
+
+    fn op_rmdir(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(body) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let before = match fstatat_nofollow(parent_fd, &name) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        // SAFETY: valid parent fd and name with AT_REMOVEDIR.
+        let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        self.quota.on_rmdir(before.st_ino);
+        self.reply_ok(unique, &[]);
+    }
+
+    fn op_rename(&mut self, unique: u64, old_parent_id: u64, body: &[u8], is_v2: bool) {
+        let (new_parent_id, flags, names_offset) = if is_v2 {
+            let Ok(req) = read_struct::<FuseRename2In>(body) else {
+                return self.reply_err(unique, libc::EINVAL);
+            };
+            (req.newdir, req.flags, mem::size_of::<FuseRename2In>())
+        } else {
+            let Ok(req) = read_struct::<FuseRenameIn>(body) else {
+                return self.reply_err(unique, libc::EINVAL);
+            };
+            (req.newdir, 0, mem::size_of::<FuseRenameIn>())
+        };
+        // Only standard rename and RENAME_NOREPLACE are supported.
+        const RENAME_NOREPLACE: u32 = 1;
+        if flags & !RENAME_NOREPLACE != 0 {
+            return self.reply_err(unique, libc::EINVAL);
+        }
+
+        let old_parent_fd = match self.node_fd(old_parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let new_parent_fd = match self.node_fd(new_parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let (old_raw, next) = match parse_cstr_slice(&body[names_offset..]) {
+            Ok(p) => p,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let old_name = match validate_single_name(old_raw.as_bytes()) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let (new_raw, _) = match parse_cstr_slice(&body[names_offset + next..]) {
+            Ok(p) => p,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let new_name = match validate_single_name(new_raw.as_bytes()) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+
+        let src_st = match fstatat_nofollow(old_parent_fd, &old_name) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let dst_st = fstatat_nofollow(new_parent_fd, &new_name).ok();
+
+        let rc = if flags == 0 {
+            // SAFETY: valid directory fds and names.
+            unsafe {
+                libc::renameat(
+                    old_parent_fd,
+                    old_name.as_ptr(),
+                    new_parent_fd,
+                    new_name.as_ptr(),
+                )
+            }
+        } else {
+            // SAFETY: valid directory fds, names, and RENAME_NOREPLACE flag.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    old_parent_fd,
+                    old_name.as_ptr(),
+                    new_parent_fd,
+                    new_name.as_ptr(),
+                    flags,
+                ) as libc::c_int
+            }
+        };
+        if rc != 0 {
+            return self.reply_err(unique, last_errno());
+        }
+
+        if let Some(replaced) = dst_st {
+            if replaced.st_ino != src_st.st_ino {
+                if is_dir_mode(replaced.st_mode) {
+                    self.quota.on_rmdir(replaced.st_ino);
+                } else {
+                    self.quota.on_unlink(
+                        replaced.st_ino,
+                        replaced.st_size.max(0) as u64,
+                        is_regular_mode(replaced.st_mode),
+                    );
+                }
+            }
+        }
+        self.reply_ok(unique, &[]);
+    }
+
+    fn op_link(&mut self, unique: u64, new_parent_id: u64, body: &[u8]) {
+        let req = match read_struct::<FuseLinkIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let old_fd = match self.node_fd(req.oldnodeid) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let new_parent_fd = match self.node_fd(new_parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(&body[mem::size_of::<FuseLinkIn>()..]) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let st = match fstat_fd(old_fd) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        if is_dir_mode(st.st_mode) {
+            return self.reply_err(unique, libc::EPERM);
+        }
+        if let Err(e) = self.quota.on_link(st.st_ino, st.st_size.max(0) as u64, st.st_nlink) {
+            return self.reply_err(unique, e);
+        }
+        let proc_path = open_proc_fd_path(old_fd);
+        // SAFETY: linkat with AT_SYMLINK_FOLLOW on `/proc/self/fd/<fd>` creates a hardlink to the inode.
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                proc_path.as_ptr(),
+                new_parent_fd,
+                name.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        };
+        if rc != 0 {
+            self.quota.on_unlink(st.st_ino, 0, false);
+            return self.reply_err(unique, last_errno());
+        }
+        match self.register_or_lookup_child(new_parent_fd, &name) {
+            Ok(entry) => self.reply_ok(unique, as_bytes(&entry)),
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn op_open(&mut self, unique: u64, nodeid: u64, body: &[u8]) {
+        let req = match read_struct::<FuseOpenIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let path_fd = match self.node_fd(nodeid) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let wants_trunc = (req.flags as libc::c_int) & libc::O_TRUNC != 0;
+        let flags = Self::sanitize_open_flags(req.flags);
+        let proc_path = open_proc_fd_path(path_fd);
+        // SAFETY: opening backing file through `/proc/self/fd/<path_fd>`.
+        let fd = unsafe { libc::open(proc_path.as_ptr(), flags) };
+        if fd < 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        let st = match fstat_fd(fd) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    libc::close(fd);
+                }
+                return self.reply_err(unique, e);
+            }
+        };
+        let is_reg = is_regular_mode(st.st_mode);
+        let mut size = st.st_size.max(0) as u64;
+        if wants_trunc && is_reg {
+            // SAFETY: truncate opened file to 0 bytes and update quota ledger.
+            let rc = unsafe { libc::ftruncate(fd, 0) };
+            if rc != 0 {
+                let e = last_errno();
+                unsafe {
+                    libc::close(fd);
+                }
+                return self.reply_err(unique, e);
+            }
+            self.quota.commit_size_change(st.st_ino, size, 0);
+            size = 0;
+        }
+        self.quota.on_open(st.st_ino, size, st.st_nlink, is_reg);
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.files.insert(
+            fh,
+            OpenFile {
+                fd,
+                backing_ino: st.st_ino,
+                is_regular: is_reg,
+            },
+        );
+        let out = FuseOpenOut {
+            fh,
+            open_flags: 0,
+            backing_id: 0,
+        };
+        self.reply_ok(unique, as_bytes(&out));
+    }
+
+    fn op_create(&mut self, unique: u64, parent_id: u64, body: &[u8]) {
+        let req = match read_struct::<FuseCreateIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let parent_fd = match self.node_fd(parent_id) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let name = match validate_single_name(&body[mem::size_of::<FuseCreateIn>()..]) {
+            Ok(n) => n,
+            Err(e) => return self.reply_err(unique, e),
+        };
+
+        let existing = fstatat_nofollow(parent_fd, &name).ok();
+        if existing.is_none() {
+            if let Err(e) = self.quota.try_reserve_entry(0) {
+                return self.reply_err(unique, e);
+            }
+        }
+
+        let mut flags = Self::sanitize_open_flags(req.flags);
+        flags |= libc::O_CREAT;
+        if (req.flags as libc::c_int) & libc::O_EXCL != 0 {
+            flags |= libc::O_EXCL;
+        }
+        let mode = self.sanitize_mode(req.mode, req.umask);
+        let wants_trunc = (req.flags as libc::c_int) & libc::O_TRUNC != 0;
+
+        // SAFETY: valid parent fd, name, sanitized flags and mode.
+        let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags, mode as libc::c_uint) };
+        if fd < 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        let st = match fstat_fd(fd) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    libc::close(fd);
+                }
+                return self.reply_err(unique, e);
+            }
+        };
+        let entry = match self.register_or_lookup_child(parent_fd, &name) {
+            Ok(e) => e,
+            Err(e) => {
+                unsafe {
+                    libc::close(fd);
+                }
+                return self.reply_err(unique, e);
+            }
+        };
+
+        let is_reg = is_regular_mode(st.st_mode);
+        let mut size = st.st_size.max(0) as u64;
+        if existing.is_none() {
+            self.quota.register_new_inode(st.st_ino, size, is_reg, true);
+        } else {
+            if wants_trunc && is_reg {
+                // SAFETY: truncate existing file to 0 bytes.
+                let rc = unsafe { libc::ftruncate(fd, 0) };
+                if rc == 0 {
+                    self.quota.commit_size_change(st.st_ino, size, 0);
+                    size = 0;
+                }
+            }
+            self.quota.on_open(st.st_ino, size, st.st_nlink, is_reg);
+        }
+
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.files.insert(
+            fh,
+            OpenFile {
+                fd,
+                backing_ino: st.st_ino,
+                is_regular: is_reg,
+            },
+        );
+        let open_out = FuseOpenOut {
+            fh,
+            open_flags: 0,
+            backing_id: 0,
+        };
+        let mut entry_adj = entry;
+        entry_adj.attr.size = size;
+        let mut payload = Vec::with_capacity(mem::size_of::<FuseEntryOut>() + mem::size_of::<FuseOpenOut>());
+        payload.extend_from_slice(as_bytes(&entry_adj));
+        payload.extend_from_slice(as_bytes(&open_out));
+        self.reply_ok(unique, &payload);
+    }
+
+    fn op_read(&self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseReadIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let Some(open_file) = self.files.get(&req.fh) else {
+            return self.reply_err(unique, libc::EBADF);
+        };
+        let size = (req.size as usize).min(FUSE_READ_BUF_SIZE);
+        let mut buf = vec![0u8; size];
+        let offset = match i64::try_from(req.offset) {
+            Ok(o) => o,
+            Err(_) => return self.reply_err(unique, libc::EINVAL),
+        };
+        // SAFETY: valid open fd and buffer.
+        let n = unsafe {
+            libc::pread(
+                open_file.fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                offset,
+            )
+        };
+        if n < 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        self.reply_ok(unique, &buf[..n as usize]);
+    }
+
+    fn op_write(&mut self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseWriteIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let data_start = mem::size_of::<FuseWriteIn>();
+        let req_len = req.size as usize;
+        if body.len() < data_start + req_len {
+            return self.reply_err(unique, libc::EINVAL);
+        }
+        let Some(open_file) = self.files.get(&req.fh) else {
+            return self.reply_err(unique, libc::EBADF);
+        };
+        let fd = open_file.fd;
+        let ino = open_file.backing_ino;
+        let is_reg = open_file.is_regular;
+
+        let allowed = if is_reg {
+            let st = match fstat_fd(fd) {
+                Ok(s) => s,
+                Err(e) => return self.reply_err(unique, e),
+            };
+            let current_size = st.st_size.max(0) as u64;
+            let len = match self
+                .quota
+                .allowed_write_len(ino, current_size, req.offset, req_len)
+            {
+                Ok(l) => l,
+                Err(e) => return self.reply_err(unique, e),
+            };
+            (len, Some(current_size))
+        } else {
+            (req_len, None)
+        };
+
+        let offset = match i64::try_from(req.offset) {
+            Ok(o) => o,
+            Err(_) => return self.reply_err(unique, libc::EFBIG),
+        };
+        let slice = &body[data_start..data_start + allowed.0];
+        // SAFETY: valid open fd and slice.
+        let n = unsafe {
+            libc::pwrite(
+                fd,
+                slice.as_ptr() as *const libc::c_void,
+                slice.len(),
+                offset,
+            )
+        };
+        if n < 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        let written = n as u64;
+        if let Some(old_size) = allowed.1 {
+            let new_size = old_size.max(req.offset.saturating_add(written));
+            if new_size != old_size {
+                self.quota.commit_size_change(ino, old_size, new_size);
+            }
+        }
+        let out = FuseWriteOut {
+            size: written as u32,
+            padding: 0,
+        };
+        self.reply_ok(unique, as_bytes(&out));
+    }
+
+    fn op_fsync(&self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseFsyncIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        if let Some(open_file) = self.files.get(&req.fh) {
+            let datasync = req.fsync_flags & 1 != 0;
+            // SAFETY: valid open fd.
+            let rc = unsafe {
+                if datasync {
+                    libc::fdatasync(open_file.fd)
+                } else {
+                    libc::fsync(open_file.fd)
+                }
+            };
+            if rc != 0 {
+                return self.reply_err(unique, last_errno());
+            }
+        }
+        self.reply_ok(unique, &[]);
+    }
+
+    fn op_release(&mut self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseReleaseIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        if let Some(open_file) = self.files.remove(&req.fh) {
+            // SAFETY: closing owned backing file descriptor.
+            unsafe {
+                libc::close(open_file.fd);
+            }
+            self.quota.on_release(open_file.backing_ino);
+        }
+        self.reply_ok(unique, &[]);
+    }
+
+    fn read_dir_entries(path_fd: RawFd) -> Result<Vec<CachedDirEntry>, i32> {
+        // SAFETY: open a real directory descriptor from O_PATH fd for fdopendir.
+        let dir_fd = unsafe {
+            libc::open(
+                open_proc_fd_path(path_fd).as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: `fdopendir` takes ownership of `dir_fd` on success.
+        let dirp = unsafe { libc::fdopendir(dir_fd) };
+        if dirp.is_null() {
+            let e = last_errno();
+            unsafe {
+                libc::close(dir_fd);
+            }
+            return Err(e);
+        }
+        let mut entries = Vec::new();
+        loop {
+            // Clear errno before readdir to distinguish EOF from error.
+            // SAFETY: `dirp` is a valid DIR* stream.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `ent` is non-null and points to a valid dirent.
+            let (ino, dtype, name) = unsafe {
+                let c_name = CStr::from_ptr((*ent).d_name.as_ptr());
+                ((*ent).d_ino, (*ent).d_type as u32, c_name.to_bytes().to_vec())
+            };
+            entries.push(CachedDirEntry { ino, dtype, name });
+        }
+        // SAFETY: closes `dirp` and its underlying `dir_fd`.
+        unsafe {
+            libc::closedir(dirp);
+        }
+        Ok(entries)
+    }
+
+    fn op_opendir(&mut self, unique: u64, nodeid: u64) {
+        let path_fd = match self.node_fd(nodeid) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let entries = match Self::read_dir_entries(path_fd) {
+            Ok(e) => e,
+            Err(err) => return self.reply_err(unique, err),
+        };
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.dirs.insert(fh, entries);
+        let out = FuseOpenOut {
+            fh,
+            open_flags: 0,
+            backing_id: 0,
+        };
+        self.reply_ok(unique, as_bytes(&out));
+    }
+
+    fn op_readdir(&self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseReadIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let Some(entries) = self.dirs.get(&req.fh) else {
+            return self.reply_err(unique, libc::EBADF);
+        };
+        let max_size = req.size as usize;
+        let mut out = Vec::new();
+        let start = req.offset as usize;
+        for (idx, ent) in entries.iter().enumerate().skip(start) {
+            let hdr_size = mem::size_of::<FuseDirent>();
+            let raw_size = hdr_size + ent.name.len();
+            let aligned_size = (raw_size + 7) & !7;
+            if out.len() + aligned_size > max_size {
+                break;
+            }
+            let dirent = FuseDirent {
+                ino: ent.ino,
+                off: (idx + 1) as u64,
+                namelen: ent.name.len() as u32,
+                dtype: ent.dtype,
+            };
+            out.extend_from_slice(as_bytes(&dirent));
+            out.extend_from_slice(&ent.name);
+            out.resize(out.len() + (aligned_size - raw_size), 0);
+        }
+        self.reply_ok(unique, &out);
+    }
+
+    fn op_releasedir(&mut self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseReleaseIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        self.dirs.remove(&req.fh);
+        self.reply_ok(unique, &[]);
+    }
+
+    fn op_statfs(&self, unique: u64) {
+        let block = ENTRY_OVERHEAD_BYTES;
+        let blocks = self.quota.budget_bytes() / block;
+        let avail = self.quota.remaining_bytes() / block;
+        let st = FuseKstatfs {
+            blocks,
+            bfree: avail,
+            bavail: avail,
+            files: blocks,
+            ffree: avail,
+            bsize: block as u32,
+            namelen: 255,
+            frsize: block as u32,
+            padding: 0,
+            spare: [0; 6],
+        };
+        self.reply_ok(unique, as_bytes(&st));
+    }
+
+    fn op_fallocate(&mut self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseFallocateIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        // Only standard preallocation (mode 0) is supported.
+        if req.mode != 0 {
+            return self.reply_err(unique, libc::EOPNOTSUPP);
+        }
+        let Some(open_file) = self.files.get(&req.fh) else {
+            return self.reply_err(unique, libc::EBADF);
+        };
+        let st = match fstat_fd(open_file.fd) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let old_size = st.st_size.max(0) as u64;
+        let target_end = match req.offset.checked_add(req.length) {
+            Some(v) => v,
+            None => return self.reply_err(unique, libc::EFBIG),
+        };
+        let new_size = old_size.max(target_end);
+        if let Err(e) = self.quota.check_resize(old_size, new_size) {
+            return self.reply_err(unique, e);
+        }
+        // SAFETY: valid open fd and non-negative offset/length.
+        let rc = unsafe {
+            libc::posix_fallocate(open_file.fd, req.offset as libc::off_t, req.length as libc::off_t)
+        };
+        if rc != 0 {
+            return self.reply_err(unique, rc);
+        }
+        self.quota.commit_size_change(open_file.backing_ino, old_size, new_size);
+        self.reply_ok(unique, &[]);
+    }
+
+    fn op_lseek(&self, unique: u64, body: &[u8]) {
+        let req = match read_struct::<FuseLseekIn>(body) {
+            Ok(r) => r,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let Some(open_file) = self.files.get(&req.fh) else {
+            return self.reply_err(unique, libc::EBADF);
+        };
+        let offset = match i64::try_from(req.offset) {
+            Ok(o) => o,
+            Err(_) => return self.reply_err(unique, libc::EINVAL),
+        };
+        // SAFETY: valid open fd.
+        let rc = unsafe { libc::lseek(open_file.fd, offset, req.whence as libc::c_int) };
+        if rc < 0 {
+            return self.reply_err(unique, last_errno());
+        }
+        let out = FuseLseekOut { offset: rc as u64 };
+        self.reply_ok(unique, as_bytes(&out));
+    }
+}
+
+/// Convenience helper for converting a `&Path` to a validated UTF-8 or OS string in tests/CLI.
+pub fn path_is_safe_absolute(path: &Path) -> bool {
+    path.is_absolute() && !OsStr::as_bytes(path.as_os_str()).contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_tracker_enforces_exact_cap_short_writes_and_overwrites() {
+        let budget = ENTRY_OVERHEAD_BYTES + 100;
+        let mut q = QuotaTracker::new(budget);
+        q.try_reserve_entry(0).unwrap();
+        q.register_new_inode(10, 0, true, true);
+        assert_eq!(q.remaining_bytes(), 100);
+
+        // Fit 60 bytes cleanly.
+        assert_eq!(q.allowed_write_len(10, 0, 0, 60).unwrap(), 60);
+        q.commit_size_change(10, 0, 60);
+        assert_eq!(q.remaining_bytes(), 40);
+
+        // Growing by 70 bytes truncates to exact remaining 40 bytes (POSIX short write).
+        assert_eq!(q.allowed_write_len(10, 60, 60, 70).unwrap(), 40);
+        q.commit_size_change(10, 60, 100);
+        assert_eq!(q.remaining_bytes(), 0);
+
+        // Any further growth fails with ENOSPC.
+        assert_eq!(q.allowed_write_len(10, 100, 100, 1), Err(libc::ENOSPC));
+        assert_eq!(q.check_resize(100, 101), Err(libc::ENOSPC));
+
+        // Overwriting wholly inside existing file size succeeds even at 100% full.
+        assert_eq!(q.allowed_write_len(10, 100, 20, 50).unwrap(), 50);
+
+        // Shrinking releases quota for new writes.
+        q.commit_size_change(10, 100, 25);
+        assert_eq!(q.remaining_bytes(), 75);
+        assert_eq!(q.allowed_write_len(10, 25, 25, 75).unwrap(), 75);
+    }
+
+    #[test]
+    fn open_unlinked_file_holds_quota_until_release() {
+        let mut q = QuotaTracker::new(ENTRY_OVERHEAD_BYTES * 2 + 1000);
+        q.register_new_inode(42, 600, true, true);
+        assert_eq!(q.used_bytes(), ENTRY_OVERHEAD_BYTES + 600);
+
+        // Unlink releases directory entry overhead but retains payload while still open.
+        q.on_unlink(42, 600, true);
+        assert_eq!(q.used_bytes(), 600);
+
+        // Releasing final open handle reclaims payload bytes.
+        q.on_release(42);
+        assert_eq!(q.used_bytes(), 0);
+    }
+
+    #[test]
+    fn scan_backing_dir_deduplicates_hardlinks_and_ignores_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("big.bin");
+        fs::write(&outside_file, vec![b'x'; 50_000]).unwrap();
+
+        let f1 = dir.path().join("a.txt");
+        fs::write(&f1, b"hello").unwrap();
+        fs::hard_link(&f1, dir.path().join("b.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, dir.path().join("link")).unwrap();
+
+        let q = QuotaTracker::scan_backing_dir(dir.path(), 1024 * 1024).unwrap();
+        // 3 entries (a.txt, b.txt, link) * ENTRY_OVERHEAD_BYTES + 5 bytes once (not 50_000).
+        assert_eq!(q.used_bytes(), 3 * ENTRY_OVERHEAD_BYTES + 5);
+    }
+
+    #[test]
+    fn fuse_struct_sizes_match_linux_abi() {
+        assert_eq!(mem::size_of::<FuseInHeader>(), 40);
+        assert_eq!(mem::size_of::<FuseOutHeader>(), 16);
+        assert_eq!(mem::size_of::<FuseAttr>(), 88);
+        assert_eq!(mem::size_of::<FuseEntryOut>(), 128);
+        assert_eq!(mem::size_of::<FuseAttrOut>(), 104);
+        assert_eq!(mem::size_of::<FuseInitOut>(), 64);
+        assert_eq!(mem::size_of::<FuseOpenOut>(), 16);
+        assert_eq!(mem::size_of::<FuseWriteOut>(), 8);
+        assert_eq!(mem::size_of::<FuseSetattrIn>(), 88);
+        assert_eq!(mem::size_of::<FuseKstatfs>(), 80);
+        assert_eq!(mem::size_of::<FuseDirent>(), 24);
+    }
+}

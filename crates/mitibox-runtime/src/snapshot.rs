@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path};
 
 use mitibox_protocol::{
     ApiError, ErrorCode, SnapshotDigest, SnapshotFormat, SnapshotLimits, SnapshotMetadata,
@@ -24,6 +25,8 @@ pub struct ValidatedEntry {
     pub path: String,
     pub mode: u32,
     pub kind: SnapshotEntryKind,
+    /// Byte offset of file payload inside the validated archive buffer (0 for non-files).
+    pub data_offset: usize,
 }
 
 /// Result of validating a bounded `mitibox.snapshot.v1` archive.
@@ -88,6 +91,7 @@ pub fn validate_ustar_snapshot(
     let mut entries = Vec::new();
     let mut seen_paths = BTreeSet::new();
     let mut file_paths = BTreeSet::new();
+    let mut dir_paths = BTreeSet::new();
     let mut total_file_bytes = 0u64;
     let mut saw_end_marker = false;
 
@@ -144,9 +148,11 @@ pub fn validate_ustar_snapshot(
             )));
         }
 
-        // Prevent a file/symlink from shadowing a directory ancestor of a later entry, or vice versa.
-        for ancestor in ancestor_paths(&normalized_path) {
-            if file_paths.contains(&ancestor) {
+        // Prevent a file/symlink from shadowing a directory ancestor of a later entry,
+        // or colliding with an implicit/explicit directory created by an earlier entry.
+        let ancestors = ancestor_paths(&normalized_path);
+        for ancestor in &ancestors {
+            if file_paths.contains(ancestor) {
                 return Err(snapshot_err(format!(
                     "path '{normalized_path}' conflicts with non-directory ancestor '{ancestor}'"
                 )));
@@ -155,6 +161,11 @@ pub fn validate_ustar_snapshot(
 
         let kind = match typeflag {
             b'0' | 0 => {
+                if dir_paths.contains(&normalized_path) {
+                    return Err(snapshot_err(format!(
+                        "file path '{normalized_path}' conflicts with existing directory path"
+                    )));
+                }
                 file_paths.insert(normalized_path.clone());
                 total_file_bytes = total_file_bytes
                     .checked_add(size)
@@ -167,6 +178,12 @@ pub fn validate_ustar_snapshot(
                         "directory entry '{normalized_path}' must have size 0, got {size}"
                     )));
                 }
+                if file_paths.contains(&normalized_path) {
+                    return Err(snapshot_err(format!(
+                        "directory path '{normalized_path}' conflicts with existing non-directory path"
+                    )));
+                }
+                dir_paths.insert(normalized_path.clone());
                 SnapshotEntryKind::Directory
             }
             b'2' => {
@@ -178,6 +195,11 @@ pub fn validate_ustar_snapshot(
                 if size != 0 {
                     return Err(snapshot_err(format!(
                         "symlink entry '{normalized_path}' must have size 0, got {size}"
+                    )));
+                }
+                if dir_paths.contains(&normalized_path) {
+                    return Err(snapshot_err(format!(
+                        "symlink path '{normalized_path}' conflicts with existing directory path"
                     )));
                 }
                 let linkname = extract_tar_string(&block[157..257])?;
@@ -203,10 +225,20 @@ pub fn validate_ustar_snapshot(
             }
         };
 
+        for ancestor in ancestors {
+            dir_paths.insert(ancestor);
+        }
+
+        let data_offset = offset + TAR_BLOCK_SIZE;
         entries.push(ValidatedEntry {
             path: normalized_path,
             mode: mode & 0o0777,
             kind,
+            data_offset: if matches!(typeflag, b'0' | 0) {
+                data_offset
+            } else {
+                0
+            },
         });
 
         if entries.len() as u32 > limits.max_entry_count {
@@ -216,7 +248,7 @@ pub fn validate_ustar_snapshot(
             )));
         }
 
-        offset += TAR_BLOCK_SIZE;
+        offset = data_offset;
         let padded_size = size
             .checked_add((TAR_BLOCK_SIZE - 1) as u64)
             .map(|n| (n / TAR_BLOCK_SIZE as u64) * TAR_BLOCK_SIZE as u64)
@@ -614,6 +646,183 @@ fn pack_dir_recursive(
     Ok(())
 }
 
+/// Safely extract a validated `mitibox.snapshot.v1` archive into an empty directory.
+///
+/// Re-validates the archive and digest before touching the filesystem, never invokes external
+/// `tar`, refuses symlinks as intermediate directory components, creates files with `O_NOFOLLOW`
+/// and `O_EXCL` (`create_new`), and strips special permission bits.
+pub fn extract_validated_ustar_snapshot(
+    archive: &[u8],
+    expected_digest: &SnapshotDigest,
+    limits: &SnapshotLimits,
+    dest_dir: &Path,
+) -> Result<ValidatedSnapshot, ApiError> {
+    let validated = validate_ustar_snapshot(archive, Some(expected_digest), limits)?;
+
+    let dest_meta = fs::symlink_metadata(dest_dir).map_err(|e| {
+        snapshot_err(format!(
+            "extraction destination '{}' cannot be stat'd: {e}",
+            dest_dir.display()
+        ))
+    })?;
+    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+        return Err(snapshot_err(
+            "extraction destination must be a real directory, not a symlink or file",
+        ));
+    }
+    if fs::read_dir(dest_dir)
+        .map_err(|e| snapshot_err(format!("failed to inspect extraction destination: {e}")))?
+        .next()
+        .is_some()
+    {
+        return Err(snapshot_err(
+            "extraction destination directory must be empty",
+        ));
+    }
+
+    for entry in &validated.entries {
+        let components = split_validated_components(&entry.path)?;
+        let (parent_components, leaf) = components.split_at(components.len() - 1);
+        let parent_dir = ensure_safe_subdirs(dest_dir, parent_components)?;
+        let full_path = parent_dir.join(leaf[0]);
+
+        match &entry.kind {
+            SnapshotEntryKind::Directory => {
+                match fs::symlink_metadata(&full_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(snapshot_err(format!(
+                                "cannot create directory '{}': conflicting non-directory exists",
+                                entry.path
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        fs::DirBuilder::new()
+                            .mode(0o755)
+                            .create(&full_path)
+                            .map_err(|e| {
+                                snapshot_err(format!(
+                                    "failed to create directory '{}': {e}",
+                                    entry.path
+                                ))
+                            })?;
+                    }
+                    Err(e) => {
+                        return Err(snapshot_err(format!(
+                            "failed to stat directory '{}': {e}",
+                            entry.path
+                        )));
+                    }
+                }
+                let dir_mode = (entry.mode & 0o0777) | 0o0700;
+                fs::set_permissions(&full_path, fs::Permissions::from_mode(dir_mode)).map_err(
+                    |e| {
+                        snapshot_err(format!(
+                            "failed to set permissions on directory '{}': {e}",
+                            entry.path
+                        ))
+                    },
+                )?;
+            }
+            SnapshotEntryKind::File { size } => {
+                let size_usize = usize::try_from(*size)
+                    .map_err(|_| snapshot_err("file entry size exceeds platform bounds"))?;
+                let end = entry
+                    .data_offset
+                    .checked_add(size_usize)
+                    .filter(|&e| e <= archive.len())
+                    .ok_or_else(|| snapshot_err("file entry payload offset out of range"))?;
+                let file_mode = (entry.mode & 0o0777) | 0o0600;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(file_mode)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&full_path)
+                    .map_err(|e| {
+                        snapshot_err(format!("failed to create file '{}': {e}", entry.path))
+                    })?;
+                file.write_all(&archive[entry.data_offset..end])
+                    .map_err(|e| {
+                        snapshot_err(format!("failed to write file '{}': {e}", entry.path))
+                    })?;
+                // Apply exact sanitized mode regardless of process umask.
+                fs::set_permissions(&full_path, fs::Permissions::from_mode(file_mode)).map_err(
+                    |e| {
+                        snapshot_err(format!(
+                            "failed to set permissions on file '{}': {e}",
+                            entry.path
+                        ))
+                    },
+                )?;
+            }
+            SnapshotEntryKind::RelativeSymlink { target } => {
+                std::os::unix::fs::symlink(target, &full_path).map_err(|e| {
+                    snapshot_err(format!("failed to create symlink '{}': {e}", entry.path))
+                })?;
+            }
+        }
+    }
+
+    Ok(validated)
+}
+
+fn split_validated_components(rel: &str) -> Result<Vec<&str>, ApiError> {
+    let mut parts = Vec::new();
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(s) => {
+                let text = s
+                    .to_str()
+                    .ok_or_else(|| snapshot_err("non-UTF-8 snapshot entry component"))?;
+                parts.push(text);
+            }
+            _ => {
+                return Err(snapshot_err(format!(
+                    "non-normal path component in validated entry '{rel}'"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(snapshot_err("validated snapshot entry has empty path"));
+    }
+    Ok(parts)
+}
+
+fn ensure_safe_subdirs(dest_dir: &Path, components: &[&str]) -> Result<std::path::PathBuf, ApiError> {
+    let mut cur = dest_dir.to_path_buf();
+    for seg in components {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(snapshot_err(format!(
+                        "intermediate path component '{seg}' is not a real directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(&cur)
+                    .map_err(|e| {
+                        snapshot_err(format!(
+                            "failed to create intermediate directory '{seg}': {e}"
+                        ))
+                    })?;
+            }
+            Err(e) => {
+                return Err(snapshot_err(format!(
+                    "failed to stat intermediate directory '{seg}': {e}"
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
 impl ValidatedSnapshot {
     pub fn to_metadata(&self, snapshot_id: mitibox_protocol::SnapshotId) -> SnapshotMetadata {
         SnapshotMetadata {
@@ -719,5 +928,80 @@ mod tests {
         assert_eq!(validated.entry_count, 2);
         assert_eq!(validated.entries[0].path, "app");
         assert_eq!(validated.entries[1].path, "app/index.js");
+    }
+
+    #[test]
+    fn rejects_file_or_symlink_colliding_with_earlier_ancestor_dir() {
+        let mut b = UstarBuilder::new();
+        b.add_file("a/b", 0o644, b"nested").unwrap();
+        b.add_file("a", 0o644, b"collision").unwrap();
+        let err =
+            validate_ustar_snapshot(&b.finish(), None, &SnapshotLimits::default()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SnapshotInvalid);
+        assert!(err.message.contains("conflicts with existing directory"));
+
+        let mut b2 = UstarBuilder::new();
+        b2.add_file("a/b", 0o644, b"nested").unwrap();
+        b2.add_symlink("a", "other").unwrap();
+        let err2 =
+            validate_ustar_snapshot(&b2.finish(), None, &SnapshotLimits::default()).unwrap_err();
+        assert_eq!(err2.code, ErrorCode::SnapshotInvalid);
+        assert!(err2.message.contains("conflicts with existing directory"));
+    }
+
+    #[test]
+    fn extracts_validated_snapshot_safely_with_relative_symlink() {
+        let mut b = UstarBuilder::new();
+        b.add_file("scripts/run.sh", 0o755, b"#!/bin/sh\necho ok\n")
+            .unwrap();
+        b.add_symlink("scripts/current.sh", "run.sh").unwrap();
+        b.add_dir("empty_dir", 0o750).unwrap();
+        let archive = b.finish();
+        let digest = compute_snapshot_digest(&archive);
+
+        let dest = tempfile::tempdir().unwrap();
+        let validated = extract_validated_ustar_snapshot(
+            &archive,
+            &digest,
+            &SnapshotLimits::default(),
+            dest.path(),
+        )
+        .unwrap();
+        assert_eq!(validated.entry_count, 3);
+        let run_path = dest.path().join("scripts/run.sh");
+        assert_eq!(fs::read(&run_path).unwrap(), b"#!/bin/sh\necho ok\n");
+        let run_mode = fs::symlink_metadata(&run_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(run_mode, 0o755);
+
+        let link_path = dest.path().join("scripts/current.sh");
+        assert!(fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&link_path).unwrap().to_str().unwrap(),
+            "run.sh"
+        );
+        assert!(dest.path().join("empty_dir").is_dir());
+
+        // Extracting into a non-empty directory must be rejected.
+        let err = extract_validated_ustar_snapshot(
+            &archive,
+            &digest,
+            &SnapshotLimits::default(),
+            dest.path(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SnapshotInvalid);
+
+        // Extracting an archive with wrong digest must be rejected without writing.
+        let dest2 = tempfile::tempdir().unwrap();
+        let bad_digest = SnapshotDigest::parse(format!("sha256:{}", "f".repeat(64))).unwrap();
+        let err2 = extract_validated_ustar_snapshot(
+            &archive,
+            &bad_digest,
+            &SnapshotLimits::default(),
+            dest2.path(),
+        )
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::SnapshotInvalid);
+        assert!(fs::read_dir(dest2.path()).unwrap().next().is_none());
     }
 }

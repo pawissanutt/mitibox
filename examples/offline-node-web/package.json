@@ -1,0 +1,13 @@
+{
+  "name": "mitibox-offline-node-web-example",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-contained offline Node.js web service example for MitiBox.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@mitibox-example/counter": "file:vendor/counter"
+  }
+}

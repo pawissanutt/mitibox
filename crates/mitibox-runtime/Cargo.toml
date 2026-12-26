@@ -6,10 +6,20 @@ rust-version.workspace = true
 license.workspace = true
 description = "Runtime adapter boundary, bounded snapshot archive validation, and in-memory fake runtime for MitiBox."
 
+[[bin]]
+name = "mitibox-quotafs"
+path = "src/bin/mitibox-quotafs.rs"
+
 [dependencies]
 hex.workspace = true
+libc.workspace = true
 mitibox-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+mitibox-client.workspace = true
+mitibox-daemon.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
