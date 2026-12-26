@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mitibox_runtime::quotafs::{probe_fuse_mount, run_quotafs};
+use mitibox_runtime::quotafs::{probe_fuse_mount, run_quotafs_with_options, QuotaFsOptions};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -10,6 +10,8 @@ fn main() -> ExitCode {
     let mut backing: Option<PathBuf> = None;
     let mut mountpoint: Option<PathBuf> = None;
     let mut budget_bytes: Option<u64> = None;
+    let mut persist = false;
+    let mut pid_file: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -17,6 +19,18 @@ fn main() -> ExitCode {
             "--probe" => {
                 probe = true;
                 i += 1;
+            }
+            "--persist" => {
+                persist = true;
+                i += 1;
+            }
+            "--pid-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --pid-file requires a path");
+                    return ExitCode::from(2);
+                };
+                pid_file = Some(PathBuf::from(v));
+                i += 2;
             }
             "--probe-dir" => {
                 let Some(v) = args.get(i + 1) else {
@@ -72,12 +86,13 @@ fn main() -> ExitCode {
     } else {
         let (Some(b), Some(m), Some(budget)) = (backing, mountpoint, budget_bytes) else {
             eprintln!(
-                "usage: mitibox-quotafs --backing <dir> --mountpoint <dir> --budget-bytes <bytes>\n\
+                "usage: mitibox-quotafs --backing <dir> --mountpoint <dir> --budget-bytes <bytes> [--persist] [--pid-file <path>]\n\
                  \x20      mitibox-quotafs --probe --probe-dir <dir>"
             );
             return ExitCode::from(2);
         };
-        run_quotafs(&b, &m, budget)
+        let opts = QuotaFsOptions { persist, pid_file };
+        run_quotafs_with_options(&b, &m, budget, &opts)
     };
 
     match result {

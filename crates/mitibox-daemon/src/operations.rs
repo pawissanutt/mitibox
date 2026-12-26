@@ -1,6 +1,15 @@
 use std::collections::{HashMap, VecDeque};
 
 use mitibox_protocol::{ApiError, ErrorCode, OperationId, Response};
+use serde::{Deserialize, Serialize};
+
+/// Persisted entry inside `state.json` representing a completed mutating operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedOperationRecord {
+    pub operation_id: OperationId,
+    pub fingerprint: String,
+    pub response: Response,
+}
 
 #[derive(Debug, Clone)]
 struct JournalEntry {
@@ -8,11 +17,11 @@ struct JournalEntry {
     response: Response,
 }
 
-/// Bounded in-memory idempotency journal mapping `OperationId -> (fingerprint, Response)`.
+/// Bounded durable idempotency journal mapping `OperationId -> (fingerprint, Response)`.
 ///
 /// - Identical `OperationId` + identical fingerprint returns the cached response marked `replayed = true`.
 /// - Identical `OperationId` + different fingerprint returns `ErrorCode::DuplicateOperationConflict`.
-/// - Evicts the oldest completed entry once `max_entries` is exceeded to keep daemon memory bounded.
+/// - Evicts the oldest completed entry once `max_entries` is exceeded to keep state bounded.
 #[derive(Debug)]
 pub struct OperationJournal {
     max_entries: usize,
@@ -27,6 +36,29 @@ impl OperationJournal {
             order: VecDeque::new(),
             entries: HashMap::new(),
         }
+    }
+
+    /// Reconstruct a bounded journal from persisted records in completion order.
+    pub fn from_persisted(max_entries: usize, records: Vec<PersistedOperationRecord>) -> Self {
+        let mut journal = Self::new(max_entries);
+        for rec in records {
+            journal.record(rec.operation_id, rec.fingerprint, rec.response);
+        }
+        journal
+    }
+
+    /// Export completed operations in FIFO order for atomic persistence.
+    pub fn to_persisted(&self) -> Vec<PersistedOperationRecord> {
+        self.order
+            .iter()
+            .filter_map(|op_id| {
+                self.entries.get(op_id).map(|entry| PersistedOperationRecord {
+                    operation_id: op_id.clone(),
+                    fingerprint: entry.fingerprint.clone(),
+                    response: entry.response.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Check whether `op_id` has already completed.
@@ -76,7 +108,8 @@ impl OperationJournal {
     }
 }
 
-fn mark_replayed(response: Response) -> Response {
+/// Mark a cached `Response` as replayed for idempotent retries.
+pub fn mark_replayed(response: Response) -> Response {
     match response {
         Response::ImportSnapshot(mut r) => {
             r.replayed = true;

@@ -3,27 +3,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
-use mitibox_protocol::messages::{
-    ImportSnapshotUploadReady, LifecycleMutationResponse, ResponseOutcome,
-};
+use mitibox_protocol::messages::{ImportSnapshotUploadReady, ResponseOutcome};
 use mitibox_protocol::{
-    negotiate_version, ApiError, CancelOperationResponse, Capability, CreateEnvironmentResponse,
-    DaemonStatus, DeleteEnvironmentResponse, EnvironmentState, ErrorCode, Frame, FrameLimits,
-    FrameType, ImportSnapshotRequest, ImportSnapshotResponse, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerHello, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES,
+    negotiate_version, ApiError, CancelOperationResponse, Capability, EnvironmentId, ErrorCode,
+    Frame, FrameLimits, FrameType, ImportSnapshotRequest, Request, RequestEnvelope, Response,
+    ResponseEnvelope, RunGeneration, ServerHello, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES,
     MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
 };
 use mitibox_runtime::{
-    RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeOpenServiceStream,
+    RuntimeAdapter, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
     RuntimeOpenShell,
 };
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::operations::OperationJournal;
-use crate::socket::{current_euid, verify_peer_uid, PrivateUnixSocket, SocketError};
+use crate::access::AccessLease;
+use crate::capacity::{CapacityUsage, HostCapacityLimits};
+use crate::lifecycle::{DaemonError, LifecycleManager};
+use crate::socket::{current_euid, verify_peer_uid, PrivateUnixSocket};
 
 /// Configuration for `MitiBoxDaemon`.
 #[derive(Debug, Clone)]
@@ -33,6 +32,11 @@ pub struct DaemonConfig {
     pub max_connections: usize,
     pub handshake_timeout: Duration,
     pub max_operation_journal_entries: usize,
+    /// Optional private `0700` state directory for durable daemon state.
+    /// Defaults to `runtime.state_dir()` when `None` (or ephemeral in-memory mode if both are `None`).
+    pub state_dir: Option<PathBuf>,
+    /// Bounded host-level capacity reservation limits across running/uncertain environments.
+    pub host_capacity: HostCapacityLimits,
     /// Expected Unix UID of connecting clients. Defaults to the daemon's own effective UID.
     pub expected_uid: Option<u32>,
 }
@@ -45,6 +49,8 @@ impl DaemonConfig {
             max_connections: 64,
             handshake_timeout: Duration::from_secs(5),
             max_operation_journal_entries: 4_096,
+            state_dir: None,
+            host_capacity: HostCapacityLimits::default(),
             expected_uid: None,
         }
     }
@@ -53,6 +59,7 @@ impl DaemonConfig {
 /// Handle to a running local MitiBox daemon instance.
 pub struct DaemonHandle {
     socket_path: PathBuf,
+    lifecycle: Arc<LifecycleManager>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: JoinHandle<()>,
 }
@@ -62,19 +69,41 @@ impl DaemonHandle {
         &self.socket_path
     }
 
-    /// Signal graceful shutdown and wait for the accept loop to stop and clean up the socket.
+    pub fn instance_id(&self) -> &RuntimeInstanceId {
+        self.lifecycle.instance_id()
+    }
+
+    pub async fn reserved_capacity(&self) -> CapacityUsage {
+        self.lifecycle.reserved_capacity().await
+    }
+
+    pub async fn reconciliation_warnings(&self) -> Vec<String> {
+        self.lifecycle.reconciliation_warnings().await
+    }
+
+    pub fn subscribe_generation_access(
+        &self,
+        env_id: &EnvironmentId,
+        generation: RunGeneration,
+    ) -> Option<AccessLease> {
+        self.lifecycle.subscribe_generation_access(env_id, generation)
+    }
+
+    /// Signal graceful shutdown, drain active connection handlers, and release the socket and
+    /// state-directory lockfile.
+    ///
+    /// Running environments intentionally survive daemon shutdown.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.join_handle.await;
+        drop(self.lifecycle);
     }
 }
 
 struct SharedState {
-    daemon_version: String,
     expected_uid: u32,
     handshake_timeout: Duration,
-    runtime: Arc<dyn RuntimeAdapter>,
-    operations: Mutex<OperationJournal>,
+    lifecycle: Arc<LifecycleManager>,
     connection_permits: Arc<Semaphore>,
 }
 
@@ -82,30 +111,46 @@ struct SharedState {
 pub struct MitiBoxDaemon;
 
 impl MitiBoxDaemon {
-    /// Bind the private Unix socket and start accepting same-user local clients.
+    /// Lock durable state, bind the private Unix socket, reconcile runtime ownership, and start
+    /// accepting same-user local clients.
     ///
     /// Never opens a TCP listener.
     pub async fn start(
         config: DaemonConfig,
         runtime: Arc<dyn RuntimeAdapter>,
-    ) -> Result<DaemonHandle, SocketError> {
+    ) -> Result<DaemonHandle, DaemonError> {
+        let effective_state_dir = config
+            .state_dir
+            .clone()
+            .or_else(|| runtime.state_dir().map(PathBuf::from));
+        let daemon_version = config.daemon_version.clone();
+        let lifecycle = Arc::new(LifecycleManager::open(
+            daemon_version,
+            effective_state_dir.as_deref(),
+            config.host_capacity,
+            config.max_operation_journal_entries,
+            runtime,
+        )?);
+
         let socket = PrivateUnixSocket::bind(&config.socket_path)?;
         let socket_path = socket.path().to_path_buf();
         let expected_uid = config.expected_uid.unwrap_or_else(current_euid);
 
+        lifecycle.reconcile_on_startup().await?;
+
         let shared = Arc::new(SharedState {
-            daemon_version: config.daemon_version,
             expected_uid,
             handshake_timeout: config.handshake_timeout,
-            runtime,
-            operations: Mutex::new(OperationJournal::new(config.max_operation_journal_entries)),
+            lifecycle: lifecycle.clone(),
             connection_permits: Arc::new(Semaphore::new(config.max_connections.max(1))),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let join_handle = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
+                while connections.try_join_next().is_some() {}
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -116,14 +161,14 @@ impl MitiBoxDaemon {
                         match accepted {
                             Ok((stream, _addr)) => {
                                 let Ok(permit) = shared.connection_permits.clone().try_acquire_owned() else {
-                                    // Drop connection immediately when max concurrent connections reached.
                                     drop(stream);
                                     continue;
                                 };
                                 let state = shared.clone();
-                                tokio::spawn(async move {
+                                let conn_shutdown = shutdown_rx.clone();
+                                connections.spawn(async move {
                                     let _permit = permit;
-                                    handle_connection(stream, state).await;
+                                    handle_connection(stream, state, conn_shutdown).await;
                                 });
                             }
                             Err(_) => {
@@ -133,19 +178,24 @@ impl MitiBoxDaemon {
                     }
                 }
             }
-            // Dropping `socket` here removes the bound socket file (after inode check) and lockfile.
             drop(socket);
+            while connections.join_next().await.is_some() {}
         });
 
         Ok(DaemonHandle {
             socket_path,
+            lifecycle,
             shutdown_tx,
             join_handle,
         })
     }
 }
 
-async fn handle_connection(mut stream: UnixStream, state: Arc<SharedState>) {
+async fn handle_connection(
+    mut stream: UnixStream,
+    state: Arc<SharedState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     // 1. Kernel-authenticated same-user peer check (SO_PEERCRED) BEFORE reading any bytes.
     let Ok(cred) = stream.peer_cred() else {
         return;
@@ -156,7 +206,8 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<SharedState>) {
 
     let frame_limits = FrameLimits {
         max_payload_bytes: state
-            .runtime
+            .lifecycle
+            .runtime()
             .info()
             .limits
             .max_frame_payload_bytes
@@ -164,26 +215,27 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<SharedState>) {
     };
 
     // 2. Enforce handshake-first within `handshake_timeout`.
-    let hello_frame = match timeout(
-        state.handshake_timeout,
-        read_frame(&mut stream, frame_limits),
-    )
-    .await
-    {
-        Ok(Ok(Some(frame))) => frame,
-        Ok(Ok(None)) => return,
-        Ok(Err(err)) => {
-            let _ = send_error(&mut stream, 0, err.to_api_error()).await;
-            return;
-        }
-        Err(_) => {
-            let _ = send_error(
-                &mut stream,
-                0,
-                ApiError::new(ErrorCode::Timeout, "handshake timed out"),
-            )
-            .await;
-            return;
+    let hello_frame = tokio::select! {
+        _ = shutdown_rx.changed() => return,
+        res = timeout(
+            state.handshake_timeout,
+            read_frame(&mut stream, frame_limits),
+        ) => match res {
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                let _ = send_error(&mut stream, 0, err.to_api_error()).await;
+                return;
+            }
+            Err(_) => {
+                let _ = send_error(
+                    &mut stream,
+                    0,
+                    ApiError::new(ErrorCode::Timeout, "handshake timed out"),
+                )
+                .await;
+                return;
+            }
         }
     };
 
@@ -206,7 +258,7 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<SharedState>) {
                         return;
                     }
                 };
-            let rt_info = state.runtime.info();
+            let rt_info = state.lifecycle.runtime().info();
             for req_cap in &hello.required_capabilities {
                 if !rt_info.capabilities.supports(*req_cap) {
                     let reason = rt_info
@@ -222,10 +274,17 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<SharedState>) {
                     return;
                 }
             }
+            let status = match state.lifecycle.status().await {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = send_error(&mut stream, hello_env.request_id, err).await;
+                    return;
+                }
+            };
             let server_hello = ServerHello {
                 negotiated_version: negotiated,
                 server_version: PROTOCOL_VERSION,
-                daemon_version: state.daemon_version.clone(),
+                daemon_version: status.daemon_version,
                 runtime: rt_info.health,
                 capabilities: rt_info.capabilities,
                 limits: rt_info.limits,
@@ -254,12 +313,18 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<SharedState>) {
     // 3. Process post-handshake RPCs and streams sequentially on this connection.
     let mut next_stream_id: u32 = 1;
     loop {
-        let frame = match read_frame(&mut stream, frame_limits).await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
-            Err(err) => {
-                let _ = send_error(&mut stream, 0, err.to_api_error()).await;
-                return;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let frame = tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            res = read_frame(&mut stream, frame_limits) => match res {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return,
+                Err(err) => {
+                    let _ = send_error(&mut stream, 0, err.to_api_error()).await;
+                    return;
+                }
             }
         };
 
@@ -353,7 +418,7 @@ async fn handle_import_snapshot(
     next_stream_id: &mut u32,
     frame_limits: FrameLimits,
 ) -> Result<(), ()> {
-    let rt_info = state.runtime.info();
+    let rt_info = state.lifecycle.runtime().info();
     if !rt_info.capabilities.supports(Capability::SnapshotImportV1) {
         let reason = rt_info
             .capabilities
@@ -369,19 +434,19 @@ async fn handle_import_snapshot(
         return Ok(());
     }
 
-    // Check idempotency journal before opening an upload stream.
+    match state
+        .lifecycle
+        .check_duplicate_before_upload(&req.operation_id, &fingerprint)
+        .await
     {
-        let journal = state.operations.lock().await;
-        match journal.check(&req.operation_id, &fingerprint) {
-            Ok(Some(replayed)) => {
-                send_ok(stream, request_id, replayed).await?;
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(err) => {
-                send_error(stream, request_id, err).await?;
-                return Ok(());
-            }
+        Ok(Some(replayed)) => {
+            send_ok(stream, request_id, replayed).await?;
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(err) => {
+            send_error(stream, request_id, err).await?;
+            return Ok(());
         }
     }
 
@@ -490,7 +555,6 @@ async fn handle_import_snapshot(
                 }
                 archive_bytes.extend_from_slice(&frame.payload);
 
-                // Replenish stream flow-control credit when half consumed.
                 if window_remaining <= (initial_window_bytes as u64 / 2)
                     && (archive_bytes.len() as u64) < req.declared_bytes
                 {
@@ -503,9 +567,7 @@ async fn handle_import_snapshot(
                     }
                 }
             }
-            FrameType::StreamHalfClose => {
-                break;
-            }
+            FrameType::StreamHalfClose => break,
             FrameType::StreamReset => {
                 send_error(
                     stream,
@@ -552,188 +614,112 @@ async fn handle_import_snapshot(
         return Ok(());
     }
 
+    let lifecycle = state.lifecycle.clone();
     let op_id = req.operation_id;
-    let res = state.runtime.import_snapshot(RuntimeImportSnapshot {
-        format: req.format,
-        declared_digest: req.declared_digest,
-        archive_bytes,
-    });
+    let res = tokio::spawn(async move {
+        lifecycle
+            .import_snapshot(
+                op_id,
+                fingerprint,
+                RuntimeImportSnapshot {
+                    format: req.format,
+                    declared_digest: req.declared_digest,
+                    archive_bytes,
+                },
+            )
+            .await
+    })
+    .await
+    .map_err(|_| ())?;
 
     match res {
-        Ok(snapshot) => {
-            let response = Response::ImportSnapshot(ImportSnapshotResponse {
-                snapshot,
-                replayed: false,
-            });
-            state
-                .operations
-                .lock()
-                .await
-                .record(op_id, fingerprint, response.clone());
-            send_ok(stream, request_id, response).await?;
-        }
-        Err(err) => {
-            send_error(stream, request_id, err.with_operation_id(op_id)).await?;
-        }
+        Ok(response) => send_ok(stream, request_id, response).await?,
+        Err(err) => send_error(stream, request_id, err).await?,
     }
     Ok(())
 }
 
 async fn dispatch_request(state: &SharedState, request: Request) -> Result<Response, ApiError> {
     let fingerprint = request.canonical_fingerprint();
-
-    // Check idempotency journal for mutating operations.
-    if let Some(op_id) = request.operation_id() {
-        let journal = state.operations.lock().await;
-        if let Some(replayed) = journal.check(op_id, &fingerprint)? {
-            return Ok(replayed);
-        }
-    }
+    let lifecycle = state.lifecycle.clone();
 
     match request {
         Request::Hello(_) => Err(ApiError::new(
             ErrorCode::InvalidRequest,
             "handshake already completed on this connection",
         )),
-        Request::Status => {
-            let rt_info = state.runtime.info();
-            let envs = if rt_info.capabilities.supports(Capability::LifecycleV1) {
-                state.runtime.list_environments()?
-            } else {
-                Vec::new()
-            };
-            let running_count = envs
-                .iter()
-                .filter(|e| e.state == EnvironmentState::Running)
-                .count() as u32;
-            Ok(Response::Status(DaemonStatus {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_version: state.daemon_version.clone(),
-                runtime: rt_info.health,
-                capabilities: rt_info.capabilities,
-                limits: rt_info.limits,
-                environment_count: envs.len() as u32,
-                running_environment_count: running_count,
-                snapshot_count: rt_info.snapshot_count,
-            }))
-        }
+        Request::Status => lifecycle.status().await.map(Response::Status),
         Request::ImportSnapshot(_) => unreachable!("handled in streaming path"),
-        Request::CreateEnvironment(req) => {
-            let max_services = state.runtime.info().limits.max_declared_services_per_env;
-            req.validate(max_services)?;
-            let op_id = req.operation_id;
-            let env = state
-                .runtime
-                .create_environment(RuntimeCreateEnv {
-                    snapshot_id: req.snapshot_id,
-                    name: req.name,
-                    resources: req.resources,
-                    declared_services: req.declared_services,
-                })
-                .map_err(|e| e.with_operation_id(op_id.clone()))?;
-            let resp = Response::CreateEnvironment(CreateEnvironmentResponse {
-                environment: env,
-                replayed: false,
-            });
-            state
-                .operations
-                .lock()
-                .await
-                .record(op_id, fingerprint, resp.clone());
-            Ok(resp)
-        }
-        Request::ListEnvironments => {
-            let environments = state.runtime.list_environments()?;
-            Ok(Response::ListEnvironments { environments })
-        }
-        Request::InspectEnvironment { env_id } => {
-            let environment = state.runtime.inspect_environment(&env_id)?;
-            Ok(Response::InspectEnvironment { environment })
-        }
+        Request::CreateEnvironment(req) => tokio::spawn(async move {
+            lifecycle.create_environment(req, fingerprint).await
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
+        Request::ListEnvironments => lifecycle
+            .list_environments()
+            .await
+            .map(|environments| Response::ListEnvironments { environments }),
+        Request::InspectEnvironment { env_id } => lifecycle
+            .inspect_environment(&env_id)
+            .await
+            .map(|environment| Response::InspectEnvironment { environment }),
         Request::StartEnvironment {
             operation_id,
             env_id,
-        } => {
-            let environment = state
-                .runtime
-                .start_environment(&env_id)
-                .map_err(|e| e.with_operation_id(operation_id.clone()))?;
-            let resp = Response::StartEnvironment(LifecycleMutationResponse {
-                environment,
-                replayed: false,
-            });
-            state
-                .operations
-                .lock()
+        } => tokio::spawn(async move {
+            lifecycle
+                .start_environment(operation_id, env_id, fingerprint)
                 .await
-                .record(operation_id, fingerprint, resp.clone());
-            Ok(resp)
-        }
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
         Request::StopEnvironment {
             operation_id,
             env_id,
             expected_generation,
-        } => {
-            let environment = state
-                .runtime
-                .stop_environment(&env_id, expected_generation)
-                .map_err(|e| e.with_operation_id(operation_id.clone()))?;
-            let resp = Response::StopEnvironment(LifecycleMutationResponse {
-                environment,
-                replayed: false,
-            });
-            state
-                .operations
-                .lock()
+        } => tokio::spawn(async move {
+            lifecycle
+                .stop_environment(operation_id, env_id, expected_generation, fingerprint)
                 .await
-                .record(operation_id, fingerprint, resp.clone());
-            Ok(resp)
-        }
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
         Request::DeleteEnvironment {
             operation_id,
             env_id,
             confirm_env_id,
             expected_generation,
-        } => {
-            if env_id != confirm_env_id {
-                return Err(ApiError::new(
-                    ErrorCode::InvalidRequest,
-                    "confirm_env_id must match env_id for deletion",
+        } => tokio::spawn(async move {
+            lifecycle
+                .delete_environment(
+                    operation_id,
+                    env_id,
+                    confirm_env_id,
+                    expected_generation,
+                    fingerprint,
                 )
-                .with_operation_id(operation_id));
-            }
-            state
-                .runtime
-                .delete_environment(&env_id, expected_generation)
-                .map_err(|e| e.with_operation_id(operation_id.clone()))?;
-            let resp = Response::DeleteEnvironment(DeleteEnvironmentResponse {
-                env_id,
-                deleted: true,
-                replayed: false,
-            });
-            state
-                .operations
-                .lock()
                 .await
-                .record(operation_id, fingerprint, resp.clone());
-            Ok(resp)
-        }
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
         Request::OpenShell(req) => {
             req.validate()?;
-            let handle = state.runtime.open_shell(RuntimeOpenShell {
-                env_id: req.env_id,
-                expected_generation: req.expected_generation,
-                shell_id: req.shell_id,
-                mode: req.mode,
-                cols: req.cols,
-                rows: req.rows,
-                replay_bytes: req.replay_bytes,
-            })?;
+            let handle = lifecycle
+                .open_shell(RuntimeOpenShell {
+                    env_id: req.env_id,
+                    expected_generation: req.expected_generation,
+                    shell_id: req.shell_id,
+                    mode: req.mode,
+                    cols: req.cols,
+                    rows: req.rows,
+                    replay_bytes: req.replay_bytes,
+                })
+                .await?;
             Ok(Response::OpenShell(mitibox_protocol::OpenShellResponse {
                 shell_id: handle.shell_id,
                 stream_id: 0,
                 run_generation: handle.run_generation,
-                initial_window_bytes: state.runtime.info().limits.default_stream_window_bytes,
+                initial_window_bytes: lifecycle.runtime().info().limits.default_stream_window_bytes,
                 replay_truncated: handle.replay_truncated,
             }))
         }
@@ -750,8 +736,8 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
                     "cols must be 1..=1000 and rows must be 1..=500",
                 ));
             }
-            state
-                .runtime
+            lifecycle
+                .runtime()
                 .resize_shell(&env_id, expected_generation, &shell_id, cols, rows)?;
             Ok(Response::Ack)
         }
@@ -761,8 +747,8 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
             shell_id,
             signal,
         } => {
-            state
-                .runtime
+            lifecycle
+                .runtime()
                 .signal_shell(&env_id, expected_generation, &shell_id, signal)?;
             Ok(Response::Ack)
         }
@@ -771,8 +757,8 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
             expected_generation,
             shell_id,
         } => {
-            state
-                .runtime
+            lifecycle
+                .runtime()
                 .detach_shell(&env_id, expected_generation, &shell_id)?;
             Ok(Response::Ack)
         }
@@ -781,8 +767,8 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
             expected_generation,
             shell_id,
         } => {
-            state
-                .runtime
+            lifecycle
+                .runtime()
                 .close_shell(&env_id, expected_generation, &shell_id)?;
             Ok(Response::Ack)
         }
@@ -796,30 +782,36 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
                     "expected_generation must be >= 1",
                 ));
             }
-            let services = state.runtime.list_services(&env_id, expected_generation)?;
+            let services = lifecycle
+                .list_services(&env_id, expected_generation)
+                .await?;
             Ok(Response::ListServices { services })
         }
         Request::OpenServiceStream(req) => {
             req.validate()?;
-            let handle = state
-                .runtime
+            let handle = lifecycle
                 .open_service_stream(RuntimeOpenServiceStream {
                     env_id: req.env_id,
                     expected_generation: req.expected_generation,
                     internal_port: req.internal_port,
-                })?;
+                })
+                .await?;
             Ok(Response::OpenServiceStream(
                 mitibox_protocol::OpenServiceStreamResponse {
                     service_stream_id: handle.service_stream_id,
                     stream_id: 0,
                     run_generation: handle.run_generation,
                     internal_port: handle.internal_port,
-                    initial_window_bytes: state.runtime.info().limits.default_stream_window_bytes,
+                    initial_window_bytes: lifecycle
+                        .runtime()
+                        .info()
+                        .limits
+                        .default_stream_window_bytes,
                 },
             ))
         }
         Request::CancelOperation { operation_id } => {
-            let rt_info = state.runtime.info();
+            let rt_info = lifecycle.runtime().info();
             if !rt_info
                 .capabilities
                 .supports(Capability::StreamCancellationV1)

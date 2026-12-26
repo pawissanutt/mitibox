@@ -123,17 +123,31 @@ Every error response carries `{ code, message, retryable, operation_id?, details
 
 ### 5.1 Lifecycle & Idempotency
 - **States**: `creating`, `stopped`, `starting`, `running`, `stopping`, `deleting`, `uncertain { reason }`, `failed { reason }`.
+- **Durable transitions & state store**:
+  - When configured with `--state-dir` (always enabled in Podman mode), `mitiboxd` persists environment records, ownership metadata, pending transition intents, and completed operation journal entries atomically inside `<state_dir>/daemon/state.json` (`0600` inside a `0700` dir locked by `daemon.lock`).
+  - Mutating intent (`creating`, `starting`, `stopping`, `deleting`) is written to disk **before** invoking the runtime backend.
+- **Bounded host capacity reservation**:
+  - `mitiboxd` enforces host-level ceilings across `max_running_environments`, `max_total_cpu_millicores`, `max_total_memory_mib`, `max_total_pids`, and `max_total_writable_disk_mib` (configurable via CLI flags on `mitiboxd`).
+  - Capacity is reserved atomically **before** starting a container and released **only** after verified container exit (or verified cleanup of a failed start). Environments in `starting`, `running`, `stopping`, or unverified `uncertain` states continue holding their reservation.
 - **Transitions**:
   - `CreateEnvironment` -> `stopped` at `run_generation = 0`.
-  - `StartEnvironment` (`stopped` -> `running`) increments `run_generation` (`+1`). Starting a previously stopped environment creates a new run generation and does not claim to resurrect prior processes.
-  - `StopEnvironment` (`running` -> `stopped`) validates optional `expected_generation` (returning `stale_generation` on mismatch), invalidates all active shell attachments and service streams for that generation, ends the process tree, and retains persistent environment files.
-  - `DeleteEnvironment` requires the environment to be `stopped`, requires `confirm_env_id == env_id`, validates optional `expected_generation`, and removes only owned private storage. Attempting to delete a `running` environment returns `conflict`.
-- **Client disconnect**: Closing a client Unix socket never stops a running environment.
+  - `StartEnvironment` (and client `resume_environment` / CLI `env resume`, `stopped` -> `running`) increments `run_generation` (`+1`). Starting a previously stopped environment creates a new run generation and does not promise to resurrect prior processes.
+  - `StopEnvironment` (`running` -> `stopped`) validates optional `expected_generation` (returning `stale_generation` on mismatch), immediately invalidates all active access leases for that generation, ends the process tree and waits for verified exit, releases host capacity, and retains persistent environment files.
+  - `DeleteEnvironment` requires the environment to be `stopped`, requires `confirm_env_id == env_id`, validates optional `expected_generation`, performs a live pre-delete runtime check confirming zero containers claim the environment and private storage ownership matches exactly, and removes only owned private storage. Attempting to delete a `running` or `uncertain` environment returns `conflict`.
+- **Client disconnect & daemon restart**:
+  - Closing a client Unix socket never stops a running environment or cancels an already-dispatched mutating operation.
+  - Running environments survive daemon shutdown and restart; on startup, `mitiboxd` reconciles durable records against live containers and storage before accepting connections, adopting verified running containers at their existing generation and preserving unrelated containers untouched.
+- **Ambiguous ownership & `uncertain` recovery**:
+  - A running container or matching name alone is never sufficient proof of ownership.
+  - When startup reconciliation or live pre-delete verification encounters mismatched ownership labels, duplicate containers, unexpected containers on a stopped/deleting environment, missing running containers, or tampered/symlinked storage, the environment transitions to `uncertain { reason }`.
+  - Destructive operations (`start`, `delete`, and unverified `stop` on ambiguous ownership) are blocked with `ErrorCode::Conflict` and structured `details` (`env_state`, `ownership_status: "ambiguous"`, `recovery`). Unrelated and foreign containers are never killed or removed, and internal host paths, raw container IDs, and ownership tokens are never leaked over the wire.
+  - When external ambiguity is resolved cleanly (zero conflicting containers and verified-owned storage), restarting `mitiboxd` automatically reconciles the environment back to `stopped` and releases held capacity. (`missing_running_container` remains `uncertain` until confirmed via `stop`.)
 - **Duplicate `OperationId` handling**:
   - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`) carry an `OperationId`.
-  - The daemon computes a canonical SHA-256 fingerprint of the request and checks its bounded operation journal:
-    - Same `OperationId` + identical fingerprint -> returns the cached response with `replayed: true` without executing the runtime mutation again.
-    - Same `OperationId` + different fingerprint -> returns `duplicate_operation_conflict`.
+  - The daemon computes a canonical SHA-256 fingerprint of the request and checks its bounded durable operation journal and in-flight map:
+    - Same `OperationId` + identical fingerprint (completed) -> returns the cached response with `replayed: true` without executing the runtime mutation again (including across daemon restarts).
+    - Same `OperationId` + identical fingerprint (currently in flight) -> awaits the single active execution and returns its response with `replayed: true`.
+    - Same `OperationId` + different fingerprint (completed or in flight) -> returns `duplicate_operation_conflict`.
 
 ### 5.2 Interactive Shell Attach Semantics (`shell_attach_v1`)
 - Every shell RPC (`OpenShell`, `ResizeShell`, `SignalShell`, `DetachShell`, `CloseShell`) binds strictly to `(env_id, expected_generation)` (and `shell_id` once opened). Stale generations or stopped environments are rejected with `stale_generation` / `shell_unavailable`.

@@ -821,3 +821,543 @@ fn cleans_up_partial_starts_leaving_zero_orphan_containers_or_mounts() {
     assert_no_orphan_containers_for_env(env.env_id.as_str());
     assert_not_mounted_in_podman_unshare(&env_dir.join("mnt"));
 }
+
+struct ContainerDropGuard {
+    name: String,
+}
+
+impl Drop for ContainerDropGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("podman")
+            .args(["rm", "-f", "--ignore", &self.name])
+            .output();
+    }
+}
+
+fn is_container_running(target: &str) -> bool {
+    Command::new("podman")
+        .args(["inspect", "--format", "{{.State.Running}}", target])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn wait_and_query_http_expect_fail(
+    runtime: &PodmanRuntime,
+    env_id: &mitibox_protocol::EnvironmentId,
+    url: &str,
+) -> bool {
+    let script = format!(
+        "const http = require('node:http'); \
+         const req = http.get('{url}', () => process.exit(1)); \
+         req.on('error', () => process.exit(0)); \
+         req.setTimeout(1000, () => process.exit(0));"
+    );
+    let out = runtime
+        .exec_in_environment(env_id, &["node", "-e", &script])
+        .unwrap();
+    out.exit_code == 0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+async fn daemon_restart_with_running_podman_environment_retains_edits_and_preserves_unrelated_container()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = make_private_state_dir(tmp.path(), "state");
+    let sock_path = tmp.path().join("sock/mitiboxd.sock");
+    let image = resolve_test_pinned_image();
+
+    // Launch a real unrelated container that MitiBox must NEVER touch.
+    let unrelated_name = format!("mitibox-test-unrelated-{}", std::process::id());
+    let _unrelated_guard = ContainerDropGuard {
+        name: unrelated_name.clone(),
+    };
+    let unrelated_out = Command::new("podman")
+        .args([
+            "run",
+            "-d",
+            "--pull=never",
+            "--network=none",
+            "--name",
+            &unrelated_name,
+            image.as_str(),
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM INT; while :; do sleep 60 & wait $!; done",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unrelated_out.status.success(),
+        "failed to start unrelated container: {}",
+        String::from_utf8_lossy(&unrelated_out.stderr)
+    );
+    assert!(is_container_running(&unrelated_name));
+
+    // Daemon 1: import, create, start (gen 1), write edits, start HTTP server on 127.0.0.1:3000.
+    let rt1 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let d1 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt1.clone())
+        .await
+        .unwrap();
+    let mut c1 = MitiBoxClient::connect(d1.socket_path()).await.unwrap();
+    let status = c1.status().await.unwrap();
+    let (archive, _) = pack_directory_snapshot(&example_app_dir(), &status.limits.snapshot).unwrap();
+    let snap = c1
+        .import_snapshot(
+            OperationId::parse("op_prst_snap_1").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+    let env = c1
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_prst_create_1").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id.clone(),
+            name: Some("survive-restart".to_string()),
+            resources: ResourceProfile {
+                cpu_millicores: 500,
+                memory_mib: 128,
+                pids_max: 64,
+                writable_disk_mib: 64,
+                ..ResourceProfile::default()
+            },
+            declared_services: vec![DeclaredService {
+                name: "web".to_string(),
+                internal_port: 3000,
+            }],
+        })
+        .await
+        .unwrap()
+        .environment;
+    let s1 = c1
+        .start_environment(OperationId::parse("op_prst_start_1").unwrap(), env.env_id.clone())
+        .await
+        .unwrap()
+        .environment;
+    assert_eq!(s1.run_generation, RunGeneration::new(1));
+
+    let setup = rt1
+        .exec_in_environment(
+            &env.env_id,
+            &[
+                "/bin/sh",
+                "-c",
+                "echo edit-ws > /workspace/instance.txt && echo edit-home > /home/mitibox/.env-marker && echo edit-data > /data/note.txt && node /workspace/server.js >/tmp/srv.log 2>&1 &",
+            ],
+        )
+        .unwrap();
+    assert_eq!(setup.exit_code, 0, "stderr: {}", setup.stderr);
+    let body_before: Value =
+        serde_json::from_str(&wait_and_query_http(&rt1, &env.env_id, "http://127.0.0.1:3000/"))
+            .unwrap();
+    assert_eq!(body_before["instance"], "edit-ws");
+    assert_eq!(body_before["hits"], 1);
+
+    // Client disconnect leaves server running.
+    drop(c1);
+    let body_after_dc: Value =
+        serde_json::from_str(&wait_and_query_http(&rt1, &env.env_id, "http://127.0.0.1:3000/"))
+            .unwrap();
+    assert_eq!(body_after_dc["hits"], 2);
+
+    // Shutdown daemon 1 cleanly -> container and persistent mitibox-quotafs MUST stay alive.
+    d1.shutdown().await;
+    drop(rt1);
+
+    // Daemon 2: fresh PodmanRuntime + daemon over same state_dir adopts running env at gen 1.
+    let rt2 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image)).unwrap());
+    let d2 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt2.clone())
+        .await
+        .unwrap();
+    let mut c2 = MitiBoxClient::connect(d2.socket_path()).await.unwrap();
+
+    let insp = c2.inspect_environment(env.env_id.clone()).await.unwrap();
+    assert_eq!(insp.state, EnvironmentState::Running);
+    assert_eq!(insp.run_generation, RunGeneration::new(1));
+    assert_eq!(d2.reserved_capacity().await.running_environments, 1);
+
+    let body_after_restart: Value =
+        serde_json::from_str(&wait_and_query_http(&rt2, &env.env_id, "http://127.0.0.1:3000/"))
+            .unwrap();
+    assert_eq!(body_after_restart["instance"], "edit-ws");
+    assert_eq!(body_after_restart["home_marker"], "edit-home");
+    assert_eq!(body_after_restart["data_note"], "edit-data");
+    assert_eq!(body_after_restart["hits"], 3);
+    assert!(is_container_running(&unrelated_name));
+
+    // Stale generation stop and running delete must fail.
+    assert!(c2
+        .stop_environment(
+            OperationId::parse("op_prst_stale_stop").unwrap(),
+            env.env_id.clone(),
+            Some(RunGeneration::new(99)),
+        )
+        .await
+        .is_err());
+    assert!(c2
+        .delete_environment(
+            OperationId::parse("op_prst_run_del").unwrap(),
+            env.env_id.clone(),
+            env.env_id.clone(),
+            Some(RunGeneration::new(1)),
+        )
+        .await
+        .is_err());
+
+    // Stop gen 1 -> ends process tree, unmounts quotafs, releases capacity.
+    let env_dir = rt2.private_env_dir_for_tests(&env.env_id).unwrap();
+    c2.stop_environment(
+        OperationId::parse("op_prst_stop_1").unwrap(),
+        env.env_id.clone(),
+        Some(RunGeneration::new(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(d2.reserved_capacity().await.running_environments, 0);
+    assert_no_orphan_containers_for_env(env.env_id.as_str());
+    assert_not_mounted_in_podman_unshare(&env_dir.join("mnt"));
+
+    // Resume at gen 2 -> edits retained, old Node process NOT resurrected.
+    let s2 = c2
+        .resume_environment(OperationId::parse("op_prst_resume_2").unwrap(), env.env_id.clone())
+        .await
+        .unwrap()
+        .environment;
+    assert_eq!(s2.run_generation, RunGeneration::new(2));
+    assert!(
+        wait_and_query_http_expect_fail(&rt2, &env.env_id, "http://127.0.0.1:3000/"),
+        "resume must not resurrect old Node server process"
+    );
+    let persist_check = rt2
+        .exec_in_environment(
+            &env.env_id,
+            &[
+                "/bin/sh",
+                "-c",
+                "cat /workspace/instance.txt; cat /home/mitibox/.env-marker; cat /data/note.txt",
+            ],
+        )
+        .unwrap();
+    assert!(persist_check.stdout.contains("edit-ws"));
+    assert!(persist_check.stdout.contains("edit-home"));
+    assert!(persist_check.stdout.contains("edit-data"));
+
+    // Clean stop + delete; unrelated container must remain running.
+    c2.stop_environment(
+        OperationId::parse("op_prst_stop_2").unwrap(),
+        env.env_id.clone(),
+        Some(RunGeneration::new(2)),
+    )
+    .await
+    .unwrap();
+    c2.delete_environment(
+        OperationId::parse("op_prst_del_2").unwrap(),
+        env.env_id.clone(),
+        env.env_id.clone(),
+        Some(RunGeneration::new(2)),
+    )
+    .await
+    .unwrap();
+    assert!(!env_dir.exists());
+    assert_no_orphan_containers_for_env(env.env_id.as_str());
+    assert_not_mounted_in_podman_unshare(&env_dir.join("mnt"));
+    assert!(is_container_running(&unrelated_name));
+
+    d2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+async fn podman_ambiguous_ownership_and_symlink_storage_block_delete_and_preserve_rogue_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = make_private_state_dir(tmp.path(), "state");
+    let decoy_dir = tmp.path().join("external-decoy");
+    fs::create_dir_all(&decoy_dir).unwrap();
+    let decoy_file = decoy_dir.join("keep.txt");
+    fs::write(&decoy_file, b"do-not-delete").unwrap();
+
+    let sock_path = tmp.path().join("sock/mitiboxd.sock");
+    let image = resolve_test_pinned_image();
+
+    // Create a stopped environment under daemon 1.
+    let rt1 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let d1 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt1)
+        .await
+        .unwrap();
+    let mut c1 = MitiBoxClient::connect(d1.socket_path()).await.unwrap();
+    let status = c1.status().await.unwrap();
+    let (archive, _) = pack_directory_snapshot(&example_app_dir(), &status.limits.snapshot).unwrap();
+    let snap = c1
+        .import_snapshot(
+            OperationId::parse("op_pamb_snap").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+    let env = c1
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_pamb_create").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id,
+            name: Some("ambig-podman".to_string()),
+            resources: ResourceProfile {
+                writable_disk_mib: 64,
+                ..ResourceProfile::default()
+            },
+            declared_services: vec![],
+        })
+        .await
+        .unwrap()
+        .environment;
+    d1.shutdown().await;
+
+    // Part A: Launch a real rogue container claiming env_id with wrong ownership_token.
+    let rogue_name = format!("mitibox-test-rogue-{}", std::process::id());
+    let rogue_guard = ContainerDropGuard {
+        name: rogue_name.clone(),
+    };
+    let rogue_out = Command::new("podman")
+        .args([
+            "run",
+            "-d",
+            "--pull=never",
+            "--network=none",
+            "--name",
+            &rogue_name,
+            "--label",
+            "mitibox.managed=true",
+            "--label",
+            &format!("mitibox.env_id={}", env.env_id),
+            "--label",
+            "mitibox.ownership_token=own_0000000000000000",
+            image.as_str(),
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM INT; while :; do sleep 60 & wait $!; done",
+        ])
+        .output()
+        .unwrap();
+    assert!(rogue_out.status.success());
+
+    let rt2 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let d2 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt2)
+        .await
+        .unwrap();
+    let mut c2 = MitiBoxClient::connect(d2.socket_path()).await.unwrap();
+    let insp = c2.inspect_environment(env.env_id.clone()).await.unwrap();
+    assert!(matches!(insp.state, EnvironmentState::Uncertain { .. }));
+    assert_eq!(d2.reserved_capacity().await.running_environments, 1);
+    assert!(c2
+        .start_environment(OperationId::parse("op_pamb_s_blk").unwrap(), env.env_id.clone())
+        .await
+        .is_err());
+    assert!(c2
+        .delete_environment(
+            OperationId::parse("op_pamb_d_blk").unwrap(),
+            env.env_id.clone(),
+            env.env_id.clone(),
+            Some(RunGeneration::NEVER_STARTED),
+        )
+        .await
+        .is_err());
+    assert!(is_container_running(&rogue_name));
+    d2.shutdown().await;
+
+    // Remove rogue container externally -> restart heals cleanly to Stopped.
+    drop(rogue_guard);
+    let rt3 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let d3 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt3)
+        .await
+        .unwrap();
+    let mut c3 = MitiBoxClient::connect(d3.socket_path()).await.unwrap();
+    assert_eq!(
+        c3.inspect_environment(env.env_id.clone()).await.unwrap().state,
+        EnvironmentState::Stopped
+    );
+    assert_eq!(d3.reserved_capacity().await.running_environments, 0);
+    d3.shutdown().await;
+
+    // Part B: Replace envs/<env_id> with a symlink pointing to external decoy directory.
+    let env_dir = state_dir.join("envs").join(env.env_id.as_str());
+    let saved_dir = state_dir.join("envs").join(format!(".saved-{}", env.env_id));
+    fs::rename(&env_dir, &saved_dir).unwrap();
+    std::os::unix::fs::symlink(&decoy_dir, &env_dir).unwrap();
+
+    let rt4 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let d4 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt4)
+        .await
+        .unwrap();
+    let mut c4 = MitiBoxClient::connect(d4.socket_path()).await.unwrap();
+    assert!(matches!(
+        c4.inspect_environment(env.env_id.clone()).await.unwrap().state,
+        EnvironmentState::Uncertain { .. }
+    ));
+    assert!(c4
+        .delete_environment(
+            OperationId::parse("op_pamb_sym_del").unwrap(),
+            env.env_id.clone(),
+            env.env_id.clone(),
+            Some(RunGeneration::NEVER_STARTED),
+        )
+        .await
+        .is_err());
+    assert_eq!(fs::read(&decoy_file).unwrap(), b"do-not-delete");
+    d4.shutdown().await;
+
+    // Restore real storage directory -> restart heals and deletes cleanly while decoy remains intact.
+    fs::remove_file(&env_dir).unwrap();
+    fs::rename(&saved_dir, &env_dir).unwrap();
+    let rt5 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image)).unwrap());
+    let d5 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt5)
+        .await
+        .unwrap();
+    let mut c5 = MitiBoxClient::connect(d5.socket_path()).await.unwrap();
+    assert_eq!(
+        c5.inspect_environment(env.env_id.clone()).await.unwrap().state,
+        EnvironmentState::Stopped
+    );
+    c5.delete_environment(
+        OperationId::parse("op_pamb_final_del").unwrap(),
+        env.env_id.clone(),
+        env.env_id.clone(),
+        Some(RunGeneration::NEVER_STARTED),
+    )
+    .await
+    .unwrap();
+    assert!(!env_dir.exists());
+    assert_eq!(fs::read(&decoy_file).unwrap(), b"do-not-delete");
+    assert_no_orphan_containers_for_env(env.env_id.as_str());
+    d5.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+async fn podman_interrupted_create_and_delete_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = make_private_state_dir(tmp.path(), "state");
+    let sock_path = tmp.path().join("sock/mitiboxd.sock");
+    let image = resolve_test_pinned_image();
+
+    // Daemon 1: create one real environment, then shut down.
+    let rt1 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let d1 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt1)
+        .await
+        .unwrap();
+    let inst_id = d1.instance_id().clone();
+    let mut c1 = MitiBoxClient::connect(d1.socket_path()).await.unwrap();
+    let status = c1.status().await.unwrap();
+    let (archive, _) = pack_directory_snapshot(&example_app_dir(), &status.limits.snapshot).unwrap();
+    let snap = c1
+        .import_snapshot(
+            OperationId::parse("op_pid_snap").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+    let env_del = c1
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_pid_create").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id.clone(),
+            name: Some("interrupted-del".to_string()),
+            resources: ResourceProfile {
+                writable_disk_mib: 64,
+                ..ResourceProfile::default()
+            },
+            declared_services: vec![],
+        })
+        .await
+        .unwrap()
+        .environment;
+    d1.shutdown().await;
+
+    // Seed a real .staging-<id> dir + Creating record and mark env_del as Deleting.
+    let staging_env_id = mitibox_protocol::EnvironmentId::parse("env_abcdabcdabcdabcd").unwrap();
+    let staging_dir = state_dir.join("envs").join(format!(".staging-{staging_env_id}"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging_dir)
+        .unwrap();
+    fs::write(staging_dir.join("partial.txt"), b"partial").unwrap();
+
+    let del_op = OperationId::parse("op_pid_del_pending").unwrap();
+    let del_fp = mitibox_protocol::Request::DeleteEnvironment {
+        operation_id: del_op.clone(),
+        env_id: env_del.env_id.clone(),
+        confirm_env_id: env_del.env_id.clone(),
+        expected_generation: Some(RunGeneration::NEVER_STARTED),
+    }
+    .canonical_fingerprint();
+
+    let (mut store, mut state) = mitibox_daemon::DaemonStateStore::open_persistent(&state_dir).unwrap();
+    state.environments.insert(
+        staging_env_id.clone(),
+        mitibox_daemon::PersistedEnvRecord {
+            env_id: staging_env_id.clone(),
+            name: Some("partial-create".to_string()),
+            snapshot_id: snap.snapshot.snapshot_id,
+            snapshot_digest: snap.snapshot.digest,
+            state: EnvironmentState::Creating,
+            run_generation: RunGeneration::NEVER_STARTED,
+            resources: ResourceProfile {
+                writable_disk_mib: 64,
+                ..ResourceProfile::default()
+            },
+            declared_services: vec![],
+            storage_ownership: mitibox_runtime::StorageOwnership {
+                instance_id: inst_id,
+                env_id: staging_env_id.clone(),
+                storage_token: mitibox_runtime::StorageToken::generate(),
+                owner_uid: mitibox_daemon::current_euid(),
+            },
+            active_run: None,
+            pending_run: None,
+            pending_operation: Some(mitibox_daemon::PendingOperation {
+                operation_id: OperationId::parse("op_pid_create_partial").unwrap(),
+                fingerprint: "fp".to_string(),
+                kind: mitibox_daemon::PendingOpKind::Create,
+                target_generation: Some(RunGeneration::NEVER_STARTED),
+            }),
+            capacity_reserved: false,
+            uncertain_kind: None,
+        },
+    );
+    if let Some(rec) = state.environments.get_mut(&env_del.env_id) {
+        rec.state = EnvironmentState::Deleting;
+        rec.pending_operation = Some(mitibox_daemon::PendingOperation {
+            operation_id: del_op.clone(),
+            fingerprint: del_fp,
+            kind: mitibox_daemon::PendingOpKind::Delete,
+            target_generation: Some(RunGeneration::NEVER_STARTED),
+        });
+    }
+    store.save(&state).unwrap();
+    drop(store);
+
+    // Daemon 2 reconciles both interrupted operations cleanly.
+    let env_del_dir = state_dir.join("envs").join(env_del.env_id.as_str());
+    let rt2 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image)).unwrap());
+    let d2 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt2)
+        .await
+        .unwrap();
+    let mut c2 = MitiBoxClient::connect(d2.socket_path()).await.unwrap();
+
+    assert!(!staging_dir.exists(), "staging dir should be cleaned on startup");
+    assert!(!env_del_dir.exists(), "verified deleting env storage should be removed on startup");
+    assert!(c2.inspect_environment(staging_env_id).await.is_err());
+    let replay = c2
+        .delete_environment(
+            del_op,
+            env_del.env_id.clone(),
+            env_del.env_id.clone(),
+            Some(RunGeneration::NEVER_STARTED),
+        )
+        .await
+        .unwrap();
+    assert!(replay.deleted && replay.replayed);
+    assert_no_orphan_containers_for_env(env_del.env_id.as_str());
+    assert_not_mounted_in_podman_unshare(&env_del_dir.join("mnt"));
+
+    d2.shutdown().await;
+}

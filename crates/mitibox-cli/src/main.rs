@@ -104,6 +104,12 @@ enum EnvAction {
         #[arg(long)]
         op_id: Option<String>,
     },
+    /// Resume a stopped environment at a new run generation (retains files; does not resurrect processes).
+    Resume {
+        env_id: String,
+        #[arg(long)]
+        op_id: Option<String>,
+    },
     /// Stop a running environment.
     Stop {
         env_id: String,
@@ -311,7 +317,19 @@ async fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     println!("env_id:     {}", detail.env_id);
                     println!("name:       {}", detail.name.as_deref().unwrap_or("-"));
-                    println!("state:      {:?}", detail.state);
+                    match &detail.state {
+                        mitibox_protocol::EnvironmentState::Uncertain { reason } => {
+                            println!("state:      Uncertain");
+                            println!("recovery:   {reason}");
+                        }
+                        mitibox_protocol::EnvironmentState::Failed { reason } => {
+                            println!("state:      Failed");
+                            println!("reason:     {reason}");
+                        }
+                        other => {
+                            println!("state:      {other:?}");
+                        }
+                    }
                     println!("generation: {}", detail.run_generation);
                     println!("snapshot:   {} ({})", detail.snapshot_id, detail.snapshot_digest);
                 }
@@ -382,6 +400,25 @@ async fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     println!(
                         "started env_id={} generation={} replayed={}",
+                        resp.environment.env_id, resp.environment.run_generation, resp.replayed
+                    );
+                }
+            }
+            EnvAction::Resume { env_id, op_id } => {
+                let env_id = EnvironmentId::parse(env_id).map_err(|e| e.to_string())?;
+                let operation_id = make_op_id("resume", op_id)?;
+                let resp = client
+                    .resume_environment(operation_id, env_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "resumed env_id={} generation={} replayed={}",
                         resp.environment.env_id, resp.environment.run_generation, resp.replayed
                     );
                 }

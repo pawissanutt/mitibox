@@ -5,18 +5,25 @@
 
 pub mod adapter;
 pub mod fake;
+pub mod ownership;
 pub mod podman;
 pub mod quotafs;
 pub mod snapshot;
 
 pub use adapter::{
     RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
 };
-pub use fake::{FakeRuntime, FakeRuntimeConfig};
+pub use fake::{FakeRuntime, FakeRuntimeConfig, FakeStartFault, FakeStopFault};
+pub use ownership::{
+    container_relates_to_env, generate_random_hex_16, ContainerRunState, ObservedContainer,
+    OwnershipToken, RunOwnership, RuntimeInstanceId, StorageInspection, StorageOwnership,
+    StorageToken,
+};
 pub use podman::{
-    build_podman_create_args, ExecOutput, PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig,
-    PreflightReport, StartFaultStage, WritableBudgetSplit,
+    build_podman_create_args, parse_podman_inspect_json, parse_podman_ps_json, ExecOutput,
+    PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, PreflightReport, StartFaultStage,
+    WritableBudgetSplit,
 };
 pub use snapshot::{
     compute_snapshot_digest, extract_validated_ustar_snapshot, pack_directory_snapshot,

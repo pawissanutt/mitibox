@@ -54,7 +54,7 @@ Invariant: `persistent_mib + tmp_mib + run_mib + shm_mib == writable_disk_mib`.
 
 ---
 
-## 3. Container Isolation Profile
+## 3. Container Isolation Profile & Ownership Verification
 
 Every started environment enforces:
 - `--pull=never`
@@ -68,7 +68,14 @@ Every started environment enforces:
 - `--pids-limit=<pids_max>`
 - Explicit clean environment (`HOME=/home/mitibox`, `MITIBOX_PROJECT_DIR=/workspace`, `MITIBOX_DATA_DIR=/data`, `NPM_CONFIG_OFFLINE=true`, `NPM_CONFIG_CACHE=/home/mitibox/.npm`, `XDG_*` under `/home/mitibox`). Host credentials, `$HOME`, Git checkouts, `podman.sock`, SSH agent sockets, and shared writable caches are never mounted or passed in.
 
-Opaque API IDs (`env_*`, `snap_*`) never expose Podman container IDs, image digests, or host storage paths over the Unix socket protocol.
+### Ownership & Restart Survival
+
+- Every container carries 6 private ownership labels: `mitibox.managed=true`, `mitibox.instance_id`, `mitibox.env_id`, `mitibox.generation`, `mitibox.ownership_token`, and `mitibox.owner_uid`. Adoption, stop, and cleanup require exact agreement across every label, container name, and container ID.
+- Private environment storage carries `.mitibox-owner.json` (`0600`) inside `<state_dir>/envs/<env_id>/` (outside `backing/`, so container processes cannot read or forge it). Inspection and deletion use `symlink_metadata` and `O_NOFOLLOW` so symlinks swapped into `envs/` are never followed or deleted.
+- `PodmanRuntime` reloads persisted snapshot metadata from `<state_dir>/snapshots/` on startup and intentionally does **not** kill running containers when dropped.
+- `mitibox-quotafs` runs with `--persist --pid-file <env_dir>/quotafs.meta.json` inside `setsid` and ignores `SIGPIPE` and stdin EOF so quota-enforced mounts stay healthy across daemon shutdown, crash, and restart. Post-restart shutdown verifies PID `starttime` ticks (`/proc/<pid>/stat`) and `/proc/<pid>/cmdline` before signaling.
+
+Opaque API IDs (`env_*`, `snap_*`) never expose Podman container IDs, image digests, ownership tokens, or host storage paths over the Unix socket protocol.
 
 ---
 

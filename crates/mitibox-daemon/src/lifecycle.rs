@@ -1,0 +1,1882 @@
+//! Durable lifecycle state machine, operation coalescing, and crash reconciliation.
+//!
+//! Invariants:
+//! - Every mutating transition writes its durable intent (`Creating`/`Starting`/`Stopping`/`Deleting`
+//!   plus `PendingOperation`) to `DaemonStateStore` BEFORE invoking `RuntimeAdapter`.
+//! - No mutex is held across `.await` or blocking runtime subprocess calls (`spawn_blocking`).
+//! - Host capacity is reserved atomically BEFORE start and released ONLY after verified exit or
+//!   verified start rollback.
+//! - Ambiguous ownership or storage ALWAYS transitions to `EnvironmentState::Uncertain`, blocks
+//!   destructive operations, preserves unrelated and foreign containers, and never leaks internal
+//!   host paths, container IDs, or ownership tokens over the wire.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use mitibox_protocol::{
+    ApiError, Capability, CreateEnvironmentRequest, CreateEnvironmentResponse, DaemonStatus,
+    DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentState,
+    EnvironmentSummary, ErrorCode, ImportSnapshotResponse, OperationId, Response, RunGeneration,
+    ServiceInfo, ServiceStatus, PROTOCOL_VERSION,
+};
+use mitibox_protocol::messages::LifecycleMutationResponse;
+use mitibox_runtime::{
+    container_relates_to_env, ContainerRunState, ObservedContainer, RunOwnership, RuntimeAdapter,
+    RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
+    StorageInspection, StorageOwnership, StorageToken,
+};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::sync::{watch, Mutex};
+
+use crate::access::{AccessLease, AccessRegistry, InvalidationReason};
+use crate::capacity::{CapacityLedger, CapacityUsage, HostCapacityLimits};
+use crate::operations::{mark_replayed, OperationJournal};
+use crate::socket::{current_euid, SocketError};
+use crate::store::{
+    DaemonStateStore, PendingOpKind, PendingOperation, PersistedEnvRecord, PersistedState,
+    StoreError, UncertainKind,
+};
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error(transparent)]
+    Socket(#[from] SocketError),
+
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    #[error("startup reconciliation failed: {0}")]
+    Reconcile(#[from] ApiError),
+}
+
+type OpResult = Result<Response, ApiError>;
+
+struct InFlightEntry {
+    fingerprint: String,
+    tx: watch::Sender<Option<OpResult>>,
+}
+
+struct DaemonCore {
+    store: DaemonStateStore,
+    persisted: PersistedState,
+    journal: OperationJournal,
+    capacity: CapacityLedger,
+    in_flight: HashMap<OperationId, InFlightEntry>,
+    warnings: Vec<String>,
+    env_seq: u64,
+}
+
+impl DaemonCore {
+    fn save(&mut self) -> Result<(), ApiError> {
+        self.persisted.operations = self.journal.to_persisted();
+        self.store
+            .save(&self.persisted)
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("failed to persist daemon state: {e}")))
+    }
+
+    fn record_and_save(
+        &mut self,
+        op_id: OperationId,
+        fingerprint: String,
+        response: Response,
+    ) -> Result<(), ApiError> {
+        self.journal.record(op_id, fingerprint, response);
+        self.save()
+    }
+
+    fn next_env_id(&mut self) -> EnvironmentId {
+        loop {
+            self.env_seq = self.env_seq.wrapping_add(1);
+            let random = mitibox_runtime::generate_random_hex_16();
+            let digest = Sha256::digest(
+                format!(
+                    "mitibox-env-{}-{}-{random}",
+                    self.persisted.instance_id, self.env_seq
+                )
+                .as_bytes(),
+            );
+            let env_id =
+                EnvironmentId::parse(format!("env_{}", hex::encode(&digest[..16]))).expect("valid");
+            if !self.persisted.environments.contains_key(&env_id) {
+                return env_id;
+            }
+        }
+    }
+}
+
+enum BeginOp {
+    Completed(Response),
+    AwaitInFlight(watch::Receiver<Option<OpResult>>),
+    Proceed(InFlightTicket),
+}
+
+struct InFlightTicket {
+    op_id: OperationId,
+    tx: watch::Sender<Option<OpResult>>,
+    finished: bool,
+}
+
+impl InFlightTicket {
+    async fn finish(mut self, core: &Mutex<DaemonCore>, result: &OpResult) {
+        self.finished = true;
+        let mut guard = core.lock().await;
+        guard.in_flight.remove(&self.op_id);
+        drop(guard);
+        let _ = self.tx.send(Some(result.clone()));
+    }
+}
+
+impl Drop for InFlightTicket {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.tx.send(Some(Err(ApiError::new(
+                ErrorCode::Internal,
+                "in-flight operation terminated before completion",
+            ))));
+        }
+    }
+}
+
+/// Coordinates durable state persistence, ownership verification, capacity reservation,
+/// active access invalidation, and startup crash reconciliation.
+pub struct LifecycleManager {
+    daemon_version: String,
+    instance_id: RuntimeInstanceId,
+    runtime: Arc<dyn RuntimeAdapter>,
+    access: Arc<AccessRegistry>,
+    core: Mutex<DaemonCore>,
+}
+
+impl LifecycleManager {
+    pub fn open(
+        daemon_version: String,
+        state_dir: Option<&Path>,
+        host_capacity: HostCapacityLimits,
+        max_journal_entries: usize,
+        runtime: Arc<dyn RuntimeAdapter>,
+    ) -> Result<Self, DaemonError> {
+        let (store, persisted) = match state_dir {
+            Some(dir) => DaemonStateStore::open_persistent(dir)?,
+            None => DaemonStateStore::ephemeral(),
+        };
+        let instance_id = persisted.instance_id.clone();
+        let journal = OperationJournal::from_persisted(max_journal_entries, persisted.operations.clone());
+        let capacity = CapacityLedger::new(host_capacity);
+        Ok(Self {
+            daemon_version,
+            instance_id,
+            runtime,
+            access: Arc::new(AccessRegistry::new()),
+            core: Mutex::new(DaemonCore {
+                store,
+                persisted,
+                journal,
+                capacity,
+                in_flight: HashMap::new(),
+                warnings: Vec::new(),
+                env_seq: 0,
+            }),
+        })
+    }
+
+    pub fn runtime(&self) -> &Arc<dyn RuntimeAdapter> {
+        &self.runtime
+    }
+
+    pub fn instance_id(&self) -> &RuntimeInstanceId {
+        &self.instance_id
+    }
+
+    pub async fn reserved_capacity(&self) -> CapacityUsage {
+        self.core.lock().await.capacity.usage()
+    }
+
+    pub async fn reconciliation_warnings(&self) -> Vec<String> {
+        self.core.lock().await.warnings.clone()
+    }
+
+    pub fn subscribe_generation_access(
+        &self,
+        env_id: &EnvironmentId,
+        generation: RunGeneration,
+    ) -> Option<AccessLease> {
+        self.access.subscribe(env_id, generation)
+    }
+
+    /// Reconcile persisted records against live runtime containers and private storage before
+    /// accepting any client connections.
+    pub async fn reconcile_on_startup(&self) -> Result<(), DaemonError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            return Ok(());
+        }
+
+        let observed = self
+            .call_runtime(|rt| rt.observe_containers())
+            .await
+            .map_err(DaemonError::Reconcile)?;
+
+        let (instance_id, env_ids_and_records): (RuntimeInstanceId, Vec<(EnvironmentId, PersistedEnvRecord)>) = {
+            let mut core = self.core.lock().await;
+            core.capacity = CapacityLedger::new(core.capacity.limits().clone());
+            core.warnings.clear();
+            let pairs = core
+                .persisted
+                .environments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (core.persisted.instance_id.clone(), pairs)
+        };
+
+        let mut matched_container_ids = HashSet::new();
+
+        for (env_id, rec) in env_ids_and_records {
+            let expected_cid = rec
+                .active_run
+                .as_ref()
+                .and_then(|r| r.container_id.as_deref())
+                .or_else(|| rec.pending_run.as_ref().and_then(|r| r.container_id.as_deref()));
+
+            let related: Vec<ObservedContainer> = observed
+                .iter()
+                .filter(|c| container_relates_to_env(&env_id, expected_cid, c))
+                .cloned()
+                .collect();
+            for c in &related {
+                matched_container_ids.insert(c.container_id.clone());
+            }
+
+            let storage_own = rec.storage_ownership.clone();
+            let storage = self
+                .call_runtime(move |rt| rt.inspect_environment_storage(&storage_own))
+                .await
+                .unwrap_or_else(|e| StorageInspection::Ambiguous {
+                    reason: format!("storage inspection failed: {}", e.message),
+                });
+
+            self.reconcile_one_env(rec, related, storage).await;
+        }
+
+        // Report unknown containers carrying our instance_id without ever removing them.
+        let mut orphan_warnings = Vec::new();
+        for c in observed {
+            if !matched_container_ids.contains(&c.container_id)
+                && c.managed_label
+                && c.instance_id.as_deref() == Some(instance_id.as_str())
+            {
+                let label = c.env_id.as_deref().unwrap_or("unknown");
+                orphan_warnings.push(format!(
+                    "untracked container claims this daemon instance for env '{label}'; preserved without deletion"
+                ));
+            }
+        }
+
+        let mut core = self.core.lock().await;
+        core.warnings.extend(orphan_warnings);
+        core.save().map_err(DaemonError::Reconcile)?;
+        Ok(())
+    }
+
+    async fn reconcile_one_env(
+        &self,
+        mut rec: PersistedEnvRecord,
+        related: Vec<ObservedContainer>,
+        storage: StorageInspection,
+    ) {
+        let env_id = rec.env_id.clone();
+
+        match rec.state.clone() {
+            EnvironmentState::Stopped => {
+                if !related.is_empty() {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::AmbiguousOwnership,
+                        "unexpected container claims a stopped environment; container preserved",
+                        true,
+                    )
+                    .await;
+                } else if !matches!(storage, StorageInspection::VerifiedOwned) {
+                    let reason = storage_reason(&storage);
+                    self.mark_uncertain(rec, UncertainKind::AmbiguousStorage, &reason, false)
+                        .await;
+                } else {
+                    rec.capacity_reserved = false;
+                    rec.uncertain_kind = None;
+                    self.store_env(rec, false).await;
+                }
+            }
+            EnvironmentState::Running => {
+                let active_match = rec
+                    .active_run
+                    .as_ref()
+                    .filter(|run| related.len() == 1 && run.matches(&related[0]));
+
+                if let Some(run) = active_match.cloned() {
+                    if related[0].state == ContainerRunState::Running {
+                        if !matches!(storage, StorageInspection::VerifiedOwned) {
+                            let reason = storage_reason(&storage);
+                            self.mark_uncertain(rec, UncertainKind::AmbiguousStorage, &reason, true)
+                                .await;
+                            return;
+                        }
+                        let run_for_adopt = run.clone();
+                        match self
+                            .call_runtime(move |rt| rt.adopt_running_container(&run_for_adopt))
+                            .await
+                        {
+                            Ok(()) => {
+                                rec.capacity_reserved = true;
+                                rec.uncertain_kind = None;
+                                self.access.activate(&env_id, rec.run_generation);
+                                self.store_env(rec, true).await;
+                            }
+                            Err(_) => {
+                                self.mark_uncertain(
+                                    rec,
+                                    UncertainKind::AmbiguousOwnership,
+                                    "failed to verify ownership while adopting running container",
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        let run_for_clean = run.clone();
+                        match self
+                            .call_runtime(move |rt| {
+                                rt.cleanup_exited_owned_container(&run_for_clean)
+                            })
+                            .await
+                        {
+                            Ok(()) => {
+                                rec.state = EnvironmentState::Stopped;
+                                rec.active_run = None;
+                                rec.pending_run = None;
+                                rec.pending_operation = None;
+                                rec.capacity_reserved = false;
+                                rec.uncertain_kind = None;
+                                self.store_env(rec, false).await;
+                            }
+                            Err(_) => {
+                                self.mark_uncertain(
+                                    rec,
+                                    UncertainKind::RuntimeStopFailed,
+                                    "exited container could not be cleaned up; capacity remains reserved",
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                } else if related.is_empty() {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::MissingRunningContainer,
+                        "previously running container is missing; capacity remains reserved pending confirmation",
+                        true,
+                    )
+                    .await;
+                } else {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::AmbiguousOwnership,
+                        "container ownership labels do not match durable record; containers preserved",
+                        true,
+                    )
+                    .await;
+                }
+            }
+            EnvironmentState::Creating => {
+                if !related.is_empty() {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::AmbiguousOwnership,
+                        "unexpected container exists for environment interrupted during creation",
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                match storage {
+                    StorageInspection::VerifiedOwned => {
+                        let pending = rec.pending_operation.take();
+                        rec.state = EnvironmentState::Stopped;
+                        rec.capacity_reserved = false;
+                        rec.uncertain_kind = None;
+                        let detail = rec.to_detail();
+                        let mut core = self.core.lock().await;
+                        core.persisted.environments.insert(env_id, rec);
+                        if let Some(op) = pending {
+                            if op.kind == PendingOpKind::Create {
+                                core.journal.record(
+                                    op.operation_id,
+                                    op.fingerprint,
+                                    Response::CreateEnvironment(CreateEnvironmentResponse {
+                                        environment: detail,
+                                        replayed: false,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    StorageInspection::StagingOnly | StorageInspection::Absent => {
+                        let eid = env_id.clone();
+                        let _ = self
+                            .call_runtime(move |rt| rt.cleanup_staging_storage(&eid))
+                            .await;
+                        let mut core = self.core.lock().await;
+                        core.persisted.environments.remove(&env_id);
+                        core.capacity.release(&env_id);
+                    }
+                    StorageInspection::Ambiguous { reason } => {
+                        self.mark_uncertain(rec, UncertainKind::AmbiguousStorage, &reason, false)
+                            .await;
+                    }
+                }
+            }
+            EnvironmentState::Starting => {
+                let pending_match = rec
+                    .pending_run
+                    .as_ref()
+                    .filter(|run| related.len() == 1 && run.matches(&related[0]));
+
+                if let Some(mut run) = pending_match.cloned() {
+                    run.container_id = Some(related[0].container_id.clone());
+                    if related[0].state == ContainerRunState::Running {
+                        if !matches!(storage, StorageInspection::VerifiedOwned) {
+                            let reason = storage_reason(&storage);
+                            self.mark_uncertain(rec, UncertainKind::AmbiguousStorage, &reason, true)
+                                .await;
+                            return;
+                        }
+                        let run_for_adopt = run.clone();
+                        match self
+                            .call_runtime(move |rt| rt.adopt_running_container(&run_for_adopt))
+                            .await
+                        {
+                            Ok(()) => {
+                                let pending_op = rec.pending_operation.take();
+                                rec.run_generation = run.generation;
+                                rec.state = EnvironmentState::Running;
+                                rec.active_run = Some(run);
+                                rec.pending_run = None;
+                                rec.capacity_reserved = true;
+                                rec.uncertain_kind = None;
+                                let detail = rec.to_detail();
+                                self.access.activate(&env_id, rec.run_generation);
+                                let mut core = self.core.lock().await;
+                                core.capacity.force_reserve(&env_id, &rec.resources);
+                                core.persisted.environments.insert(env_id, rec);
+                                if let Some(op) = pending_op {
+                                    if op.kind == PendingOpKind::Start {
+                                        core.journal.record(
+                                            op.operation_id,
+                                            op.fingerprint,
+                                            Response::StartEnvironment(LifecycleMutationResponse {
+                                                environment: detail,
+                                                replayed: false,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                self.mark_uncertain(
+                                    rec,
+                                    UncertainKind::AmbiguousOwnership,
+                                    "failed to adopt container discovered during interrupted start",
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        let run_for_clean = run.clone();
+                        match self
+                            .call_runtime(move |rt| {
+                                rt.cleanup_exited_owned_container(&run_for_clean)
+                            })
+                            .await
+                        {
+                            Ok(()) => {
+                                rec.state = EnvironmentState::Stopped;
+                                rec.pending_run = None;
+                                rec.pending_operation = None;
+                                rec.capacity_reserved = false;
+                                rec.uncertain_kind = None;
+                                self.store_env(rec, false).await;
+                            }
+                            Err(_) => {
+                                self.mark_uncertain(
+                                    rec,
+                                    UncertainKind::RuntimeStartUnverified,
+                                    "unstarted container from interrupted start could not be cleaned up",
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                } else if related.is_empty() {
+                    let eid = env_id.clone();
+                    match self
+                        .call_runtime(move |rt| rt.cleanup_environment_mount(&eid))
+                        .await
+                    {
+                        Ok(()) => {
+                            rec.state = EnvironmentState::Stopped;
+                            rec.pending_run = None;
+                            rec.pending_operation = None;
+                            rec.capacity_reserved = false;
+                            rec.uncertain_kind = None;
+                            self.store_env(rec, false).await;
+                        }
+                        Err(_) => {
+                            self.mark_uncertain(
+                                rec,
+                                UncertainKind::RuntimeStartUnverified,
+                                "quota mount from interrupted start could not be verified clean",
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::AmbiguousOwnership,
+                        "ambiguous container found for environment interrupted during start; preserved",
+                        true,
+                    )
+                    .await;
+                }
+            }
+            EnvironmentState::Stopping => {
+                let active_match = rec
+                    .active_run
+                    .as_ref()
+                    .filter(|run| related.len() == 1 && run.matches(&related[0]));
+
+                if let Some(run) = active_match.cloned() {
+                    let res = if related[0].state == ContainerRunState::Running {
+                        self.call_runtime(move |rt| rt.stop_and_verify_owned_container(&run))
+                            .await
+                    } else {
+                        self.call_runtime(move |rt| rt.cleanup_exited_owned_container(&run))
+                            .await
+                    };
+                    match res {
+                        Ok(()) => self.finish_reconciled_stop(rec).await,
+                        Err(_) => {
+                            self.mark_uncertain(
+                                rec,
+                                UncertainKind::RuntimeStopFailed,
+                                "interrupted stop could not verify container exit; capacity remains reserved",
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                } else if related.is_empty() {
+                    let eid = env_id.clone();
+                    match self
+                        .call_runtime(move |rt| rt.cleanup_environment_mount(&eid))
+                        .await
+                    {
+                        Ok(()) => self.finish_reconciled_stop(rec).await,
+                        Err(_) => {
+                            self.mark_uncertain(
+                                rec,
+                                UncertainKind::RuntimeStopFailed,
+                                "quota mount cleanup failed during interrupted stop recovery",
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::AmbiguousOwnership,
+                        "ambiguous container found during interrupted stop; preserved",
+                        true,
+                    )
+                    .await;
+                }
+            }
+            EnvironmentState::Deleting => {
+                if !related.is_empty() {
+                    self.mark_uncertain(
+                        rec,
+                        UncertainKind::AmbiguousOwnership,
+                        "container claims an environment interrupted during deletion; deletion blocked",
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                match storage {
+                    StorageInspection::Absent => {
+                        self.finish_reconciled_delete(rec).await;
+                    }
+                    StorageInspection::VerifiedOwned | StorageInspection::StagingOnly => {
+                        let own = rec.storage_ownership.clone();
+                        match self
+                            .call_runtime(move |rt| rt.remove_environment_storage(&own))
+                            .await
+                        {
+                            Ok(()) => self.finish_reconciled_delete(rec).await,
+                            Err(_) => {
+                                self.mark_uncertain(
+                                    rec,
+                                    UncertainKind::AmbiguousStorage,
+                                    "interrupted deletion could not remove verified storage cleanly",
+                                    false,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    StorageInspection::Ambiguous { reason } => {
+                        self.mark_uncertain(rec, UncertainKind::AmbiguousStorage, &reason, false)
+                            .await;
+                    }
+                }
+            }
+            EnvironmentState::Uncertain { .. } => {
+                let kind = rec
+                    .uncertain_kind
+                    .clone()
+                    .unwrap_or(UncertainKind::AmbiguousOwnership);
+                let can_auto_heal = kind != UncertainKind::MissingRunningContainer
+                    && related.is_empty()
+                    && matches!(storage, StorageInspection::VerifiedOwned);
+
+                if can_auto_heal {
+                    let eid = env_id.clone();
+                    if self
+                        .call_runtime(move |rt| rt.cleanup_environment_mount(&eid))
+                        .await
+                        .is_ok()
+                    {
+                        rec.state = EnvironmentState::Stopped;
+                        rec.active_run = None;
+                        rec.pending_run = None;
+                        rec.pending_operation = None;
+                        rec.capacity_reserved = false;
+                        rec.uncertain_kind = None;
+                        self.store_env(rec, false).await;
+                        return;
+                    }
+                }
+                let keep_capacity = rec.capacity_reserved || !related.is_empty();
+                rec.capacity_reserved = keep_capacity;
+                self.store_env(rec, keep_capacity).await;
+            }
+            EnvironmentState::Failed { .. } => {
+                let keep_capacity = rec.capacity_reserved || !related.is_empty();
+                rec.capacity_reserved = keep_capacity;
+                self.store_env(rec, keep_capacity).await;
+            }
+        }
+    }
+
+    async fn finish_reconciled_stop(&self, mut rec: PersistedEnvRecord) {
+        let env_id = rec.env_id.clone();
+        let pending_op = rec.pending_operation.take();
+        rec.state = EnvironmentState::Stopped;
+        rec.active_run = None;
+        rec.pending_run = None;
+        rec.capacity_reserved = false;
+        rec.uncertain_kind = None;
+        let detail = rec.to_detail();
+        self.access
+            .invalidate_all_for_env(&env_id, InvalidationReason::EnvironmentStopped);
+        let mut core = self.core.lock().await;
+        core.capacity.release(&env_id);
+        core.persisted.environments.insert(env_id, rec);
+        if let Some(op) = pending_op {
+            if op.kind == PendingOpKind::Stop {
+                core.journal.record(
+                    op.operation_id,
+                    op.fingerprint,
+                    Response::StopEnvironment(LifecycleMutationResponse {
+                        environment: detail,
+                        replayed: false,
+                    }),
+                );
+            }
+        }
+    }
+
+    async fn finish_reconciled_delete(&self, mut rec: PersistedEnvRecord) {
+        let env_id = rec.env_id.clone();
+        let pending_op = rec.pending_operation.take();
+        self.access
+            .invalidate_all_for_env(&env_id, InvalidationReason::EnvironmentDeleted);
+        let mut core = self.core.lock().await;
+        core.capacity.release(&env_id);
+        core.persisted.environments.remove(&env_id);
+        if let Some(op) = pending_op {
+            if op.kind == PendingOpKind::Delete {
+                core.journal.record(
+                    op.operation_id,
+                    op.fingerprint,
+                    Response::DeleteEnvironment(DeleteEnvironmentResponse {
+                        env_id,
+                        deleted: true,
+                        replayed: false,
+                    }),
+                );
+            }
+        }
+    }
+
+    async fn mark_uncertain(
+        &self,
+        mut rec: PersistedEnvRecord,
+        kind: UncertainKind,
+        reason: &str,
+        reserve_capacity: bool,
+    ) {
+        let msg = format!("{reason}; recovery: {}", kind.recovery_hint());
+        rec.state = EnvironmentState::Uncertain { reason: msg };
+        rec.uncertain_kind = Some(kind);
+        rec.capacity_reserved = reserve_capacity;
+        self.store_env(rec, reserve_capacity).await;
+    }
+
+    async fn store_env(&self, rec: PersistedEnvRecord, reserve_capacity: bool) {
+        let env_id = rec.env_id.clone();
+        let resources = rec.resources.clone();
+        let mut core = self.core.lock().await;
+        if reserve_capacity {
+            core.capacity.force_reserve(&env_id, &resources);
+        } else {
+            core.capacity.release(&env_id);
+        }
+        core.persisted.environments.insert(env_id, rec);
+    }
+
+    async fn begin_operation(&self, op_id: &OperationId, fingerprint: &str) -> Result<BeginOp, ApiError> {
+        let mut core = self.core.lock().await;
+        if let Some(replayed) = core.journal.check(op_id, fingerprint)? {
+            return Ok(BeginOp::Completed(replayed));
+        }
+        if let Some(inflight) = core.in_flight.get(op_id) {
+            if inflight.fingerprint != fingerprint {
+                return Err(ApiError::new(
+                    ErrorCode::DuplicateOperationConflict,
+                    format!(
+                        "operation_id '{op_id}' is already in flight with different request parameters"
+                    ),
+                )
+                .with_operation_id(op_id.clone()));
+            }
+            return Ok(BeginOp::AwaitInFlight(inflight.tx.subscribe()));
+        }
+        let (tx, _rx) = watch::channel(None);
+        core.in_flight.insert(
+            op_id.clone(),
+            InFlightEntry {
+                fingerprint: fingerprint.to_string(),
+                tx: tx.clone(),
+            },
+        );
+        Ok(BeginOp::Proceed(InFlightTicket {
+            op_id: op_id.clone(),
+            tx,
+            finished: false,
+        }))
+    }
+
+    async fn await_in_flight(mut rx: watch::Receiver<Option<OpResult>>) -> OpResult {
+        loop {
+            if let Some(ref res) = *rx.borrow() {
+                return res.clone().map(mark_replayed);
+            }
+            if rx.changed().await.is_err() {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "concurrent operation terminated unexpectedly",
+                ));
+            }
+        }
+    }
+
+    async fn call_runtime<T, F>(&self, f: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Arc<dyn RuntimeAdapter>) -> Result<T, ApiError> + Send + 'static,
+    {
+        let rt = self.runtime.clone();
+        tokio::task::spawn_blocking(move || f(&rt))
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("runtime task panicked: {e}")))?
+    }
+
+    async fn call_runtime_raw<T, F>(&self, f: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Arc<dyn RuntimeAdapter>) -> T + Send + 'static,
+    {
+        let rt = self.runtime.clone();
+        tokio::task::spawn_blocking(move || f(&rt))
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("runtime task panicked: {e}")))
+    }
+
+    pub async fn check_duplicate_before_upload(
+        &self,
+        op_id: &OperationId,
+        fingerprint: &str,
+    ) -> Result<Option<Response>, ApiError> {
+        let core = self.core.lock().await;
+        if let Some(replayed) = core.journal.check(op_id, fingerprint)? {
+            return Ok(Some(replayed));
+        }
+        if let Some(inflight) = core.in_flight.get(op_id) {
+            if inflight.fingerprint != fingerprint {
+                return Err(ApiError::new(
+                    ErrorCode::DuplicateOperationConflict,
+                    format!(
+                        "operation_id '{op_id}' is already in flight with different request parameters"
+                    ),
+                )
+                .with_operation_id(op_id.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatus, ApiError> {
+        let rt_info = self.runtime.info();
+        let (env_count, running_count) = if rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let core = self.core.lock().await;
+            let total = core.persisted.environments.len() as u32;
+            let running = core
+                .persisted
+                .environments
+                .values()
+                .filter(|e| e.state == EnvironmentState::Running)
+                .count() as u32;
+            (total, running)
+        } else {
+            (0, 0)
+        };
+        Ok(DaemonStatus {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: self.daemon_version.clone(),
+            runtime: rt_info.health,
+            capabilities: rt_info.capabilities,
+            limits: rt_info.limits,
+            environment_count: env_count,
+            running_environment_count: running_count,
+            snapshot_count: rt_info.snapshot_count,
+        })
+    }
+
+    pub async fn import_snapshot(
+        &self,
+        op_id: OperationId,
+        fingerprint: String,
+        req: RuntimeImportSnapshot,
+    ) -> Result<Response, ApiError> {
+        let ticket = match self.begin_operation(&op_id, &fingerprint).await? {
+            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
+            BeginOp::Proceed(t) => t,
+        };
+
+        let res = match self
+            .call_runtime(move |rt| rt.import_snapshot(req))
+            .await
+        {
+            Ok(snapshot) => {
+                let response = Response::ImportSnapshot(ImportSnapshotResponse {
+                    snapshot,
+                    replayed: false,
+                });
+                let mut core = self.core.lock().await;
+                match core.record_and_save(op_id.clone(), fingerprint, response.clone()) {
+                    Ok(()) => Ok(response),
+                    Err(e) => Err(e.with_operation_id(op_id)),
+                }
+            }
+            Err(e) => Err(e.with_operation_id(op_id)),
+        };
+
+        ticket.finish(&self.core, &res).await;
+        res
+    }
+
+    pub async fn create_environment(
+        &self,
+        req: CreateEnvironmentRequest,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::LifecycleV1)
+                .unwrap_or("lifecycle not supported");
+            return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason)
+                .with_operation_id(req.operation_id));
+        }
+        req.validate(rt_info.limits.max_declared_services_per_env)?;
+
+        let op_id = req.operation_id.clone();
+        let ticket = match self.begin_operation(&op_id, &fingerprint).await? {
+            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
+            BeginOp::Proceed(t) => t,
+        };
+
+        let res = self
+            .create_environment_inner(req, fingerprint, rt_info.limits.max_environments)
+            .await;
+        ticket.finish(&self.core, &res).await;
+        res
+    }
+
+    async fn create_environment_inner(
+        &self,
+        req: CreateEnvironmentRequest,
+        fingerprint: String,
+        max_envs: u32,
+    ) -> Result<Response, ApiError> {
+        let op_id = req.operation_id;
+        let snapshot_meta = {
+            let snaps = self.call_runtime(|rt| rt.list_snapshots()).await?;
+            snaps
+                .into_iter()
+                .find(|s| s.snapshot_id == req.snapshot_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("snapshot '{}' was not found", req.snapshot_id),
+                    )
+                    .with_operation_id(op_id.clone())
+                })?
+        };
+
+        let (env_id, storage_ownership) = {
+            let mut core = self.core.lock().await;
+            if core.persisted.environments.len() as u32 >= max_envs {
+                return Err(ApiError::new(
+                    ErrorCode::ResourceLimitExceeded,
+                    format!("maximum environment limit ({max_envs}) reached"),
+                )
+                .with_operation_id(op_id));
+            }
+            let env_id = core.next_env_id();
+            let storage_ownership = StorageOwnership {
+                instance_id: core.persisted.instance_id.clone(),
+                env_id: env_id.clone(),
+                storage_token: StorageToken::generate(),
+                owner_uid: current_euid(),
+            };
+            let rec = PersistedEnvRecord {
+                env_id: env_id.clone(),
+                name: req.name.clone(),
+                snapshot_id: snapshot_meta.snapshot_id.clone(),
+                snapshot_digest: snapshot_meta.digest.clone(),
+                state: EnvironmentState::Creating,
+                run_generation: RunGeneration::NEVER_STARTED,
+                resources: req.resources.clone(),
+                declared_services: req.declared_services.clone(),
+                storage_ownership: storage_ownership.clone(),
+                active_run: None,
+                pending_run: None,
+                pending_operation: Some(PendingOperation {
+                    operation_id: op_id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    kind: PendingOpKind::Create,
+                    target_generation: Some(RunGeneration::NEVER_STARTED),
+                }),
+                capacity_reserved: false,
+                uncertain_kind: None,
+            };
+            core.persisted.environments.insert(env_id.clone(), rec);
+            if let Err(e) = core.save() {
+                core.persisted.environments.remove(&env_id);
+                return Err(e.with_operation_id(op_id));
+            }
+            (env_id, storage_ownership)
+        };
+
+        let rt_req = RuntimeCreateEnv {
+            snapshot_id: req.snapshot_id,
+            name: req.name,
+            resources: req.resources,
+            declared_services: req.declared_services,
+        };
+        let own_for_rt = storage_ownership.clone();
+        let provision_res = self
+            .call_runtime(move |rt| rt.provision_environment_storage(&own_for_rt, &rt_req))
+            .await;
+
+        match provision_res {
+            Ok(_) => {
+                let mut core = self.core.lock().await;
+                let rec = core
+                    .persisted
+                    .environments
+                    .get_mut(&env_id)
+                    .expect("creating record exists");
+                rec.state = EnvironmentState::Stopped;
+                rec.pending_operation = None;
+                let detail = rec.to_detail();
+                let resp = Response::CreateEnvironment(CreateEnvironmentResponse {
+                    environment: detail,
+                    replayed: false,
+                });
+                core.record_and_save(op_id.clone(), fingerprint, resp.clone())
+                    .map_err(|e| e.with_operation_id(op_id))?;
+                Ok(resp)
+            }
+            Err(err) => {
+                let eid = env_id.clone();
+                let _ = self
+                    .call_runtime(move |rt| rt.cleanup_staging_storage(&eid))
+                    .await;
+                let mut core = self.core.lock().await;
+                core.persisted.environments.remove(&env_id);
+                let _ = core.save();
+                Err(err.with_operation_id(op_id))
+            }
+        }
+    }
+
+    pub async fn list_environments(&self) -> Result<Vec<EnvironmentSummary>, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::LifecycleV1)
+                .unwrap_or("lifecycle not supported");
+            return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason));
+        }
+        let core = self.core.lock().await;
+        Ok(core
+            .persisted
+            .environments
+            .values()
+            .map(PersistedEnvRecord::to_summary)
+            .collect())
+    }
+
+    pub async fn inspect_environment(
+        &self,
+        env_id: &EnvironmentId,
+    ) -> Result<EnvironmentDetail, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::LifecycleV1)
+                .unwrap_or("lifecycle not supported");
+            return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason));
+        }
+        let core = self.core.lock().await;
+        core.persisted
+            .environments
+            .get(env_id)
+            .map(PersistedEnvRecord::to_detail)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("environment '{env_id}' was not found"),
+                )
+            })
+    }
+
+    pub async fn start_environment(
+        &self,
+        op_id: OperationId,
+        env_id: EnvironmentId,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::LifecycleV1)
+                .unwrap_or("lifecycle not supported");
+            return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason)
+                .with_operation_id(op_id));
+        }
+
+        let ticket = match self.begin_operation(&op_id, &fingerprint).await? {
+            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
+            BeginOp::Proceed(t) => t,
+        };
+
+        let res = self.start_environment_inner(op_id, env_id, fingerprint).await;
+        ticket.finish(&self.core, &res).await;
+        res
+    }
+
+    async fn start_environment_inner(
+        &self,
+        op_id: OperationId,
+        env_id: EnvironmentId,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let (ownership, resources) = {
+            let mut core = self.core.lock().await;
+            let instance_id = core.persisted.instance_id.clone();
+            let rec = core
+                .persisted
+                .environments
+                .get(&env_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("environment '{env_id}' was not found"),
+                    )
+                    .with_operation_id(op_id.clone())
+                })?;
+
+            match &rec.state {
+                EnvironmentState::Stopped => {}
+                EnvironmentState::Uncertain { reason } => {
+                    let recovery = rec
+                        .uncertain_kind
+                        .as_ref()
+                        .map(UncertainKind::recovery_hint)
+                        .unwrap_or("resolve uncertain state and restart mitiboxd");
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        format!("environment '{env_id}' cannot be started from uncertain state: {reason}"),
+                    )
+                    .with_operation_id(op_id)
+                    .with_detail("env_state", "uncertain")
+                    .with_detail("ownership_status", "ambiguous")
+                    .with_detail("recovery", recovery));
+                }
+                other => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidStateTransition,
+                        format!("environment '{env_id}' cannot be started from {other:?}"),
+                    )
+                    .with_operation_id(op_id));
+                }
+            }
+
+            let target_gen = rec
+                .run_generation
+                .next()
+                .map_err(|e| ApiError::from(e).with_operation_id(op_id.clone()))?;
+            core.capacity
+                .try_reserve(&env_id, &rec.resources)
+                .map_err(|e| e.with_operation_id(op_id.clone()))?;
+
+            let ownership =
+                RunOwnership::new(instance_id, env_id.clone(), target_gen, current_euid());
+            let prev_snapshot = rec.clone();
+            let mut starting = rec;
+            starting.state = EnvironmentState::Starting;
+            starting.pending_run = Some(ownership.clone());
+            starting.pending_operation = Some(PendingOperation {
+                operation_id: op_id.clone(),
+                fingerprint: fingerprint.clone(),
+                kind: PendingOpKind::Start,
+                target_generation: Some(target_gen),
+            });
+            starting.capacity_reserved = true;
+            core.persisted
+                .environments
+                .insert(env_id.clone(), starting.clone());
+            if let Err(e) = core.save() {
+                core.capacity.release(&env_id);
+                core.persisted.environments.insert(env_id, prev_snapshot);
+                return Err(e.with_operation_id(op_id));
+            }
+            (ownership, starting.resources)
+        };
+
+        let own_for_rt = ownership.clone();
+        let res_for_rt = resources.clone();
+        let start_res = self
+            .call_runtime_raw(move |rt| rt.start_owned_container(&own_for_rt, &res_for_rt))
+            .await?;
+
+        match start_res {
+            Ok(cid) => {
+                let mut finalized = ownership;
+                finalized.container_id = Some(cid);
+                let mut core = self.core.lock().await;
+                let rec = core
+                    .persisted
+                    .environments
+                    .get_mut(&env_id)
+                    .expect("starting record exists");
+                rec.run_generation = finalized.generation;
+                rec.state = EnvironmentState::Running;
+                rec.active_run = Some(finalized);
+                rec.pending_run = None;
+                rec.pending_operation = None;
+                rec.capacity_reserved = true;
+                rec.uncertain_kind = None;
+                let detail = rec.to_detail();
+                self.access.activate(&env_id, rec.run_generation);
+                let resp = Response::StartEnvironment(LifecycleMutationResponse {
+                    environment: detail,
+                    replayed: false,
+                });
+                core.record_and_save(op_id.clone(), fingerprint, resp.clone())
+                    .map_err(|e| e.with_operation_id(op_id))?;
+                Ok(resp)
+            }
+            Err(StartContainerError::FailedCleanedUp(err)) => {
+                let mut core = self.core.lock().await;
+                core.capacity.release(&env_id);
+                if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                    rec.state = EnvironmentState::Stopped;
+                    rec.pending_run = None;
+                    rec.pending_operation = None;
+                    rec.capacity_reserved = false;
+                    rec.uncertain_kind = None;
+                }
+                let _ = core.save();
+                Err(err.with_operation_id(op_id))
+            }
+            Err(StartContainerError::Uncertain { reason, error }) => {
+                let recovery = UncertainKind::RuntimeStartUnverified.recovery_hint();
+                let mut core = self.core.lock().await;
+                if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                    rec.state = EnvironmentState::Uncertain {
+                        reason: format!("{reason}; recovery: {recovery}"),
+                    };
+                    rec.pending_operation = None;
+                    rec.capacity_reserved = true;
+                    rec.uncertain_kind = Some(UncertainKind::RuntimeStartUnverified);
+                }
+                let _ = core.save();
+                Err(error
+                    .with_operation_id(op_id)
+                    .with_detail("env_state", "uncertain")
+                    .with_detail("recovery", recovery))
+            }
+        }
+    }
+
+    pub async fn stop_environment(
+        &self,
+        op_id: OperationId,
+        env_id: EnvironmentId,
+        expected_generation: Option<RunGeneration>,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::LifecycleV1)
+                .unwrap_or("lifecycle not supported");
+            return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason)
+                .with_operation_id(op_id));
+        }
+
+        let ticket = match self.begin_operation(&op_id, &fingerprint).await? {
+            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
+            BeginOp::Proceed(t) => t,
+        };
+
+        let res = self
+            .stop_environment_inner(op_id, env_id, expected_generation, fingerprint)
+            .await;
+        ticket.finish(&self.core, &res).await;
+        res
+    }
+
+    async fn stop_environment_inner(
+        &self,
+        op_id: OperationId,
+        env_id: EnvironmentId,
+        expected_generation: Option<RunGeneration>,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        enum StopAction {
+            StopOwned(RunOwnership),
+            ConfirmMissingContainer,
+        }
+
+        let (action, current_gen) = {
+            let mut core = self.core.lock().await;
+            let rec = core
+                .persisted
+                .environments
+                .get(&env_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("environment '{env_id}' was not found"),
+                    )
+                    .with_operation_id(op_id.clone())
+                })?;
+
+            if let Some(expected) = expected_generation {
+                if expected != rec.run_generation {
+                    return Err(ApiError::new(
+                        ErrorCode::StaleGeneration,
+                        format!(
+                            "stale run generation for '{env_id}': expected {expected}, current {}",
+                            rec.run_generation
+                        ),
+                    )
+                    .with_operation_id(op_id)
+                    .with_detail("expected_generation", expected.to_string())
+                    .with_detail("current_generation", rec.run_generation.to_string()));
+                }
+            }
+
+            let action = match &rec.state {
+                EnvironmentState::Running => {
+                    let Some(run) = rec.active_run.clone() else {
+                        return Err(ApiError::new(
+                            ErrorCode::Conflict,
+                            "running environment is missing active ownership metadata",
+                        )
+                        .with_operation_id(op_id)
+                        .with_detail("ownership_status", "ambiguous")
+                        .with_detail("recovery", UncertainKind::AmbiguousOwnership.recovery_hint()));
+                    };
+                    StopAction::StopOwned(run)
+                }
+                EnvironmentState::Uncertain { reason } => match rec.uncertain_kind.as_ref() {
+                    Some(UncertainKind::RuntimeStopFailed) => {
+                        if let Some(run) = rec.active_run.clone() {
+                            StopAction::StopOwned(run)
+                        } else {
+                            return Err(ApiError::new(
+                                ErrorCode::Conflict,
+                                format!("cannot stop uncertain environment without ownership metadata: {reason}"),
+                            )
+                            .with_operation_id(op_id)
+                            .with_detail("ownership_status", "ambiguous")
+                            .with_detail("recovery", UncertainKind::AmbiguousOwnership.recovery_hint()));
+                        }
+                    }
+                    Some(UncertainKind::MissingRunningContainer) => StopAction::ConfirmMissingContainer,
+                    _ => {
+                        let recovery = rec
+                            .uncertain_kind
+                            .as_ref()
+                            .map(UncertainKind::recovery_hint)
+                            .unwrap_or(UncertainKind::AmbiguousOwnership.recovery_hint());
+                        return Err(ApiError::new(
+                            ErrorCode::Conflict,
+                            format!("refusing destructive stop on uncertain environment: {reason}"),
+                        )
+                        .with_operation_id(op_id)
+                        .with_detail("env_state", "uncertain")
+                        .with_detail("ownership_status", "ambiguous")
+                        .with_detail("recovery", recovery));
+                    }
+                },
+                EnvironmentState::Stopped => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidStateTransition,
+                        format!("environment '{env_id}' is already stopped"),
+                    )
+                    .with_operation_id(op_id));
+                }
+                other => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidStateTransition,
+                        format!("environment '{env_id}' cannot be stopped from {other:?}"),
+                    )
+                    .with_operation_id(op_id));
+                }
+            };
+
+            let prev_snapshot = rec.clone();
+            let current_gen = rec.run_generation;
+            let mut stopping = rec;
+            stopping.state = EnvironmentState::Stopping;
+            stopping.pending_operation = Some(PendingOperation {
+                operation_id: op_id.clone(),
+                fingerprint: fingerprint.clone(),
+                kind: PendingOpKind::Stop,
+                target_generation: Some(current_gen),
+            });
+            core.persisted.environments.insert(env_id.clone(), stopping);
+            if let Err(e) = core.save() {
+                core.persisted.environments.insert(env_id, prev_snapshot);
+                return Err(e.with_operation_id(op_id));
+            }
+            (action, current_gen)
+        };
+
+        // Invalidate active access immediately BEFORE terminating the container process tree.
+        self.access
+            .invalidate(&env_id, current_gen, InvalidationReason::EnvironmentStopped);
+
+        let stop_res = match action {
+            StopAction::StopOwned(run) => {
+                self.call_runtime(move |rt| rt.stop_and_verify_owned_container(&run))
+                    .await
+            }
+            StopAction::ConfirmMissingContainer => {
+                let eid = env_id.clone();
+                let all = self.call_runtime(|rt| rt.observe_containers()).await?;
+                let related: Vec<ObservedContainer> = all
+                    .into_iter()
+                    .filter(|c| container_relates_to_env(&eid, None, c))
+                    .collect();
+                if !related.is_empty() {
+                    let recovery = UncertainKind::AmbiguousOwnership.recovery_hint();
+                    let mut core = self.core.lock().await;
+                    if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                        rec.state = EnvironmentState::Uncertain {
+                            reason: format!(
+                                "unexpected container appeared while confirming missing container; recovery: {recovery}"
+                            ),
+                        };
+                        rec.pending_operation = None;
+                        rec.capacity_reserved = true;
+                        rec.uncertain_kind = Some(UncertainKind::AmbiguousOwnership);
+                    }
+                    let _ = core.save();
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        "unexpected container claims this environment; ownership is ambiguous",
+                    )
+                    .with_operation_id(op_id)
+                    .with_detail("ownership_status", "ambiguous")
+                    .with_detail("recovery", recovery));
+                }
+                self.call_runtime(move |rt| rt.cleanup_environment_mount(&eid))
+                    .await
+            }
+        };
+
+        match stop_res {
+            Ok(()) => {
+                let mut core = self.core.lock().await;
+                core.capacity.release(&env_id);
+                let rec = core
+                    .persisted
+                    .environments
+                    .get_mut(&env_id)
+                    .expect("stopping record exists");
+                rec.state = EnvironmentState::Stopped;
+                rec.active_run = None;
+                rec.pending_run = None;
+                rec.pending_operation = None;
+                rec.capacity_reserved = false;
+                rec.uncertain_kind = None;
+                let detail = rec.to_detail();
+                let resp = Response::StopEnvironment(LifecycleMutationResponse {
+                    environment: detail,
+                    replayed: false,
+                });
+                core.record_and_save(op_id.clone(), fingerprint, resp.clone())
+                    .map_err(|e| e.with_operation_id(op_id))?;
+                Ok(resp)
+            }
+            Err(err) => {
+                let is_ambiguous = err
+                    .details
+                    .get("ownership_status")
+                    .is_some_and(|v| v == "ambiguous");
+                let kind = if is_ambiguous {
+                    UncertainKind::AmbiguousOwnership
+                } else {
+                    UncertainKind::RuntimeStopFailed
+                };
+                let recovery = kind.recovery_hint();
+                let mut core = self.core.lock().await;
+                if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                    rec.state = EnvironmentState::Uncertain {
+                        reason: format!(
+                            "stop could not verify exit; capacity remains reserved; recovery: {recovery}"
+                        ),
+                    };
+                    rec.pending_operation = None;
+                    rec.capacity_reserved = true;
+                    rec.uncertain_kind = Some(kind);
+                }
+                let _ = core.save();
+                Err(err
+                    .with_operation_id(op_id)
+                    .with_detail("env_state", "uncertain")
+                    .with_detail("recovery", recovery))
+            }
+        }
+    }
+
+    pub async fn delete_environment(
+        &self,
+        op_id: OperationId,
+        env_id: EnvironmentId,
+        confirm_env_id: EnvironmentId,
+        expected_generation: Option<RunGeneration>,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::LifecycleV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::LifecycleV1)
+                .unwrap_or("lifecycle not supported");
+            return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason)
+                .with_operation_id(op_id));
+        }
+
+        let ticket = match self.begin_operation(&op_id, &fingerprint).await? {
+            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
+            BeginOp::Proceed(t) => t,
+        };
+
+        let res = self
+            .delete_environment_inner(op_id, env_id, confirm_env_id, expected_generation, fingerprint)
+            .await;
+        ticket.finish(&self.core, &res).await;
+        res
+    }
+
+    async fn delete_environment_inner(
+        &self,
+        op_id: OperationId,
+        env_id: EnvironmentId,
+        confirm_env_id: EnvironmentId,
+        expected_generation: Option<RunGeneration>,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        if env_id != confirm_env_id {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "confirm_env_id must match env_id for deletion",
+            )
+            .with_operation_id(op_id));
+        }
+
+        let (storage_ownership, expected_cid) = {
+            let core = self.core.lock().await;
+            let rec = core
+                .persisted
+                .environments
+                .get(&env_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("environment '{env_id}' was not found"),
+                    )
+                    .with_operation_id(op_id.clone())
+                })?;
+
+            if let Some(expected) = expected_generation {
+                if expected != rec.run_generation {
+                    return Err(ApiError::new(
+                        ErrorCode::StaleGeneration,
+                        format!(
+                            "stale run generation for '{env_id}': expected {expected}, current {}",
+                            rec.run_generation
+                        ),
+                    )
+                    .with_operation_id(op_id)
+                    .with_detail("expected_generation", expected.to_string())
+                    .with_detail("current_generation", rec.run_generation.to_string()));
+                }
+            }
+
+            match &rec.state {
+                EnvironmentState::Stopped => {}
+                EnvironmentState::Uncertain { reason } => {
+                    let recovery = rec
+                        .uncertain_kind
+                        .as_ref()
+                        .map(UncertainKind::recovery_hint)
+                        .unwrap_or(UncertainKind::AmbiguousOwnership.recovery_hint());
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        format!("refusing to delete environment in uncertain state: {reason}"),
+                    )
+                    .with_operation_id(op_id)
+                    .with_detail("env_state", "uncertain")
+                    .with_detail("ownership_status", "ambiguous")
+                    .with_detail("recovery", recovery));
+                }
+                other => {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "environment '{env_id}' must be stopped before deletion (current state: {other:?})"
+                        ),
+                    )
+                    .with_operation_id(op_id));
+                }
+            }
+
+            let cid = rec.active_run.as_ref().and_then(|r| r.container_id.clone());
+            (rec.storage_ownership.clone(), cid)
+        };
+
+        // Live pre-delete verification: confirm zero related containers and exact owned storage.
+        let observed = self.call_runtime(|rt| rt.observe_containers()).await?;
+        let has_related = observed
+            .iter()
+            .any(|c| container_relates_to_env(&env_id, expected_cid.as_deref(), c));
+        if has_related {
+            let recovery = UncertainKind::AmbiguousOwnership.recovery_hint();
+            let mut core = self.core.lock().await;
+            if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                let resources = rec.resources.clone();
+                rec.state = EnvironmentState::Uncertain {
+                    reason: format!(
+                        "unexpected container claims this environment during deletion check; recovery: {recovery}"
+                    ),
+                };
+                rec.capacity_reserved = true;
+                rec.uncertain_kind = Some(UncertainKind::AmbiguousOwnership);
+                core.capacity.force_reserve(&env_id, &resources);
+            }
+            let _ = core.save();
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to delete environment because a container still claims it",
+            )
+            .with_operation_id(op_id)
+            .with_detail("ownership_status", "ambiguous")
+            .with_detail("recovery", recovery));
+        }
+
+        let own_for_inspect = storage_ownership.clone();
+        let storage_state = self
+            .call_runtime(move |rt| rt.inspect_environment_storage(&own_for_inspect))
+            .await?;
+        if !matches!(storage_state, StorageInspection::VerifiedOwned) {
+            let recovery = UncertainKind::AmbiguousStorage.recovery_hint();
+            let reason = storage_reason(&storage_state);
+            let mut core = self.core.lock().await;
+            if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                rec.state = EnvironmentState::Uncertain {
+                    reason: format!("{reason}; recovery: {recovery}"),
+                };
+                rec.uncertain_kind = Some(UncertainKind::AmbiguousStorage);
+            }
+            let _ = core.save();
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("refusing to delete environment: {reason}"),
+            )
+            .with_operation_id(op_id)
+            .with_detail("ownership_status", "ambiguous")
+            .with_detail("recovery", recovery));
+        }
+
+        // Persist Deleting intent before removing owned storage.
+        {
+            let mut core = self.core.lock().await;
+            let rec = core
+                .persisted
+                .environments
+                .get(&env_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("environment '{env_id}' was not found"),
+                    )
+                    .with_operation_id(op_id.clone())
+                })?;
+            if rec.state != EnvironmentState::Stopped {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!("environment '{env_id}' state changed before deletion could begin"),
+                )
+                .with_operation_id(op_id));
+            }
+            let prev = rec.clone();
+            let mut deleting = rec;
+            deleting.state = EnvironmentState::Deleting;
+            deleting.pending_operation = Some(PendingOperation {
+                operation_id: op_id.clone(),
+                fingerprint: fingerprint.clone(),
+                kind: PendingOpKind::Delete,
+                target_generation: Some(deleting.run_generation),
+            });
+            core.persisted.environments.insert(env_id.clone(), deleting);
+            if let Err(e) = core.save() {
+                core.persisted.environments.insert(env_id, prev);
+                return Err(e.with_operation_id(op_id));
+            }
+        }
+
+        let own_for_rm = storage_ownership;
+        match self
+            .call_runtime(move |rt| rt.remove_environment_storage(&own_for_rm))
+            .await
+        {
+            Ok(()) => {
+                self.access
+                    .invalidate_all_for_env(&env_id, InvalidationReason::EnvironmentDeleted);
+                let mut core = self.core.lock().await;
+                core.capacity.release(&env_id);
+                core.persisted.environments.remove(&env_id);
+                let resp = Response::DeleteEnvironment(DeleteEnvironmentResponse {
+                    env_id,
+                    deleted: true,
+                    replayed: false,
+                });
+                core.record_and_save(op_id.clone(), fingerprint, resp.clone())
+                    .map_err(|e| e.with_operation_id(op_id))?;
+                Ok(resp)
+            }
+            Err(err) => {
+                let recovery = UncertainKind::AmbiguousStorage.recovery_hint();
+                let mut core = self.core.lock().await;
+                if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
+                    rec.state = EnvironmentState::Uncertain {
+                        reason: format!(
+                            "storage removal failed without completion; recovery: {recovery}"
+                        ),
+                    };
+                    rec.pending_operation = None;
+                    rec.uncertain_kind = Some(UncertainKind::AmbiguousStorage);
+                }
+                let _ = core.save();
+                Err(err
+                    .with_operation_id(op_id)
+                    .with_detail("env_state", "uncertain")
+                    .with_detail("ownership_status", "ambiguous")
+                    .with_detail("recovery", recovery))
+            }
+        }
+    }
+
+    pub async fn list_services(
+        &self,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+    ) -> Result<Vec<ServiceInfo>, ApiError> {
+        let core = self.core.lock().await;
+        let rec = core
+            .persisted
+            .environments
+            .get(env_id)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("environment '{env_id}' was not found"),
+                )
+            })?;
+        if expected_generation != rec.run_generation {
+            return Err(ApiError::new(
+                ErrorCode::StaleGeneration,
+                format!(
+                    "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                    rec.run_generation
+                ),
+            )
+            .with_detail("expected_generation", expected_generation.to_string())
+            .with_detail("current_generation", rec.run_generation.to_string()));
+        }
+        let status = if rec.state == EnvironmentState::Running {
+            ServiceStatus::Declared
+        } else {
+            ServiceStatus::Unavailable
+        };
+        Ok(rec
+            .declared_services
+            .iter()
+            .map(|svc| ServiceInfo {
+                name: svc.name.clone(),
+                internal_port: svc.internal_port,
+                status,
+            })
+            .collect())
+    }
+
+    pub async fn open_shell(&self, req: RuntimeOpenShell) -> Result<RuntimeShellHandle, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::ShellAttachV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::ShellAttachV1)
+                .unwrap_or("shell attach not supported");
+            return Err(ApiError::unsupported_capability(Capability::ShellAttachV1, reason));
+        }
+        self.verify_running_generation(&req.env_id, req.expected_generation)
+            .await?;
+        self.call_runtime(move |rt| rt.open_shell(req)).await
+    }
+
+    pub async fn open_service_stream(
+        &self,
+        req: RuntimeOpenServiceStream,
+    ) -> Result<RuntimeServiceStreamHandle, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::ServiceStreamV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::ServiceStreamV1)
+                .unwrap_or("service streams not supported");
+            return Err(ApiError::unsupported_capability(
+                Capability::ServiceStreamV1,
+                reason,
+            ));
+        }
+        self.verify_running_generation(&req.env_id, req.expected_generation)
+            .await?;
+        self.call_runtime(move |rt| rt.open_service_stream(req)).await
+    }
+
+    async fn verify_running_generation(
+        &self,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+    ) -> Result<(), ApiError> {
+        let core = self.core.lock().await;
+        let rec = core
+            .persisted
+            .environments
+            .get(env_id)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("environment '{env_id}' was not found"),
+                )
+            })?;
+        if expected_generation != rec.run_generation {
+            return Err(ApiError::new(
+                ErrorCode::StaleGeneration,
+                format!(
+                    "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                    rec.run_generation
+                ),
+            ));
+        }
+        if rec.state != EnvironmentState::Running {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("environment '{env_id}' is not running"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn storage_reason(storage: &StorageInspection) -> String {
+    match storage {
+        StorageInspection::Absent => "environment private storage is missing".to_string(),
+        StorageInspection::StagingOnly => {
+            "environment storage is incomplete (staging only)".to_string()
+        }
+        StorageInspection::VerifiedOwned => "verified owned".to_string(),
+        StorageInspection::Ambiguous { reason } => reason.clone(),
+    }
+}

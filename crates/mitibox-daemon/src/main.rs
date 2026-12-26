@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use mitibox_daemon::{default_socket_path, DaemonConfig, MitiBoxDaemon};
+use mitibox_daemon::{default_socket_path, DaemonConfig, HostCapacityLimits, MitiBoxDaemon};
 use mitibox_runtime::{
     FakeRuntime, PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, RuntimeAdapter,
 };
@@ -27,14 +27,34 @@ struct Cli {
     #[arg(long, env = "MITIBOX_IMAGE")]
     image: Option<String>,
 
-    /// Private 0700 state directory for snapshots and environment storage
-    /// (defaults to $XDG_DATA_HOME/mitibox or $HOME/.local/share/mitibox).
+    /// Private 0700 state directory for durable daemon state, snapshots, and environment storage
+    /// (defaults to $XDG_DATA_HOME/mitibox or $HOME/.local/share/mitibox in Podman mode).
     #[arg(long, env = "MITIBOX_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
     /// Path to the mitibox-quotafs helper binary (optional; auto-discovered next to mitiboxd).
     #[arg(long, env = "MITIBOX_QUOTAFS_BIN")]
     quotafs_bin: Option<PathBuf>,
+
+    /// Maximum concurrently reserved environments on this host.
+    #[arg(long)]
+    max_running_envs: Option<u32>,
+
+    /// Maximum total reserved CPU in millicores.
+    #[arg(long)]
+    max_total_cpu_millicores: Option<u64>,
+
+    /// Maximum total reserved memory in MiB.
+    #[arg(long)]
+    max_total_memory_mib: Option<u64>,
+
+    /// Maximum total reserved PIDs budget.
+    #[arg(long)]
+    max_total_pids: Option<u64>,
+
+    /// Maximum total reserved writable disk budget in MiB.
+    #[arg(long)]
+    max_total_writable_disk_mib: Option<u64>,
 }
 
 fn default_state_dir() -> Result<PathBuf, String> {
@@ -62,8 +82,16 @@ async fn main() -> ExitCode {
         },
     };
 
-    let (runtime, mode_label): (Arc<dyn RuntimeAdapter>, &'static str) = if cli.fake_runtime {
-        (Arc::new(FakeRuntime::default_fake()), "fake-runtime")
+    let (runtime, mode_label, state_dir_for_daemon): (
+        Arc<dyn RuntimeAdapter>,
+        &'static str,
+        Option<PathBuf>,
+    ) = if cli.fake_runtime {
+        (
+            Arc::new(FakeRuntime::default_fake()),
+            "fake-runtime",
+            cli.state_dir.clone(),
+        )
     } else {
         let Some(raw_image) = cli.image else {
             eprintln!(
@@ -89,10 +117,10 @@ async fn main() -> ExitCode {
                 }
             },
         };
-        let mut cfg = PodmanRuntimeConfig::new(state_dir, pinned_image);
+        let mut cfg = PodmanRuntimeConfig::new(&state_dir, pinned_image);
         cfg.quotafs_bin = cli.quotafs_bin;
         match PodmanRuntime::new(cfg) {
-            Ok(rt) => (Arc::new(rt), "rootless-podman"),
+            Ok(rt) => (Arc::new(rt), "rootless-podman", Some(state_dir)),
             Err(err) => {
                 eprintln!("error: rootless Podman preflight failed (no host fallback): {err}");
                 return ExitCode::from(2);
@@ -100,13 +128,38 @@ async fn main() -> ExitCode {
         }
     };
 
-    let handle = match MitiBoxDaemon::start(DaemonConfig::new(&socket_path), runtime).await {
+    let mut host_capacity = HostCapacityLimits::default();
+    if let Some(v) = cli.max_running_envs {
+        host_capacity.max_running_environments = v;
+    }
+    if let Some(v) = cli.max_total_cpu_millicores {
+        host_capacity.max_total_cpu_millicores = v;
+    }
+    if let Some(v) = cli.max_total_memory_mib {
+        host_capacity.max_total_memory_mib = v;
+    }
+    if let Some(v) = cli.max_total_pids {
+        host_capacity.max_total_pids = v;
+    }
+    if let Some(v) = cli.max_total_writable_disk_mib {
+        host_capacity.max_total_writable_disk_mib = v;
+    }
+
+    let mut daemon_cfg = DaemonConfig::new(&socket_path);
+    daemon_cfg.state_dir = state_dir_for_daemon;
+    daemon_cfg.host_capacity = host_capacity;
+
+    let handle = match MitiBoxDaemon::start(daemon_cfg, runtime).await {
         Ok(handle) => handle,
         Err(err) => {
-            eprintln!("error: failed to bind private Unix socket: {err}");
+            eprintln!("error: failed to start mitiboxd: {err}");
             return ExitCode::from(1);
         }
     };
+
+    for warning in handle.reconciliation_warnings().await {
+        eprintln!("warning: {warning}");
+    }
 
     eprintln!(
         "mitiboxd listening on unix://{} ({mode_label}, same-user SO_PEERCRED enforced)",

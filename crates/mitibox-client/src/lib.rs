@@ -318,6 +318,17 @@ impl MitiBoxClient {
         }
     }
 
+    /// Resume a stopped environment at a new run generation.
+    ///
+    /// Retains persistent files and data but does not resurrect processes from prior generations.
+    pub async fn resume_environment(
+        &mut self,
+        operation_id: OperationId,
+        env_id: EnvironmentId,
+    ) -> Result<LifecycleMutationResponse, ClientError> {
+        self.start_environment(operation_id, env_id).await
+    }
+
     pub async fn stop_environment(
         &mut self,
         operation_id: OperationId,

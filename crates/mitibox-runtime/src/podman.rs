@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread;
@@ -32,13 +33,19 @@ use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
 };
-use crate::quotafs::ENTRY_OVERHEAD_BYTES;
+use crate::ownership::{
+    ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId, StorageInspection,
+    StorageOwnership, StorageToken,
+};
+use crate::quotafs::{read_proc_starttime, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
 use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot};
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const OWNER_MARKER_FILE: &str = ".mitibox-owner.json";
+const QUOTAFS_META_FILE: &str = "quotafs.meta.json";
 const CPU_PERIOD_MICROS: u64 = 100_000;
 const CONTAINER_HOME_DIR: &str = "/home/mitibox";
 const CONTAINER_PROJECT_DIR: &str = "/workspace";
@@ -511,12 +518,11 @@ fn match_inspected_image_id(stdout: &[u8], image: &PinnedImageRef) -> Option<Str
 
 /// Build the hardened `podman create` argument vector for one environment generation.
 ///
-/// Pure function so unit tests can verify every isolation flag and confirm no host binds,
-/// port publishing, privileged flags, or inherited host environment flags are present.
+/// Pure function so unit tests can verify every isolation flag, all 6 ownership labels, and
+/// confirm no host binds, port publishing, privileged flags, or inherited host environment flags
+/// are present.
 pub fn build_podman_create_args(
-    container_name: &str,
-    env_id: &EnvironmentId,
-    generation: RunGeneration,
+    ownership: &RunOwnership,
     resources: &ResourceProfile,
     split: WritableBudgetSplit,
     mnt_dir: &Path,
@@ -531,13 +537,19 @@ pub fn build_podman_create_args(
         "create".to_string(),
         "--pull=never".to_string(),
         "--name".to_string(),
-        container_name.to_string(),
+        ownership.container_name.clone(),
         "--label".to_string(),
         "mitibox.managed=true".to_string(),
         "--label".to_string(),
-        format!("mitibox.env_id={env_id}"),
+        format!("mitibox.instance_id={}", ownership.instance_id),
         "--label".to_string(),
-        format!("mitibox.generation={generation}"),
+        format!("mitibox.env_id={}", ownership.env_id),
+        "--label".to_string(),
+        format!("mitibox.generation={}", ownership.generation),
+        "--label".to_string(),
+        format!("mitibox.ownership_token={}", ownership.ownership_token),
+        "--label".to_string(),
+        format!("mitibox.owner_uid={}", ownership.owner_uid),
         "--network=none".to_string(),
         "--pid=private".to_string(),
         "--ipc=private".to_string(),
@@ -629,139 +641,361 @@ pub fn build_podman_create_args(
     ]
 }
 
-struct QuotaFsGuard {
-    podman_bin: PathBuf,
-    mountpoint: PathBuf,
-    stdin: Option<ChildStdin>,
-    child: Option<Child>,
+fn normalize_container_name(raw: &str) -> String {
+    raw.strip_prefix('/').unwrap_or(raw).to_string()
 }
 
-impl QuotaFsGuard {
-    fn spawn(
-        podman_bin: &Path,
-        quotafs_bin: &Path,
-        backing_dir: &Path,
-        mountpoint: &Path,
-        budget_bytes: u64,
-    ) -> Result<Self, ApiError> {
-        let mut child = Command::new(podman_bin)
-            .args([
-                "unshare",
-                quotafs_bin
-                    .to_str()
-                    .ok_or_else(|| runtime_err("quotafs path is not valid UTF-8"))?,
-                "--backing",
-                backing_dir
-                    .to_str()
-                    .ok_or_else(|| runtime_err("backing path is not valid UTF-8"))?,
-                "--mountpoint",
-                mountpoint
-                    .to_str()
-                    .ok_or_else(|| runtime_err("mountpoint path is not valid UTF-8"))?,
-                "--budget-bytes",
-                &budget_bytes.to_string(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| runtime_err(format!("failed to start quota filesystem helper: {e}")))?;
+fn parse_container_state_str(raw: &str) -> ContainerRunState {
+    match raw.to_ascii_lowercase().as_str() {
+        "created" | "initialized" | "configured" => ContainerRunState::Created,
+        "running" => ContainerRunState::Running,
+        "exited" | "stopped" => ContainerRunState::Exited,
+        "dead" | "removing" => ContainerRunState::Dead,
+        _ => ContainerRunState::Other,
+    }
+}
 
-        let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| runtime_err("quota filesystem helper missing stdout pipe"))?;
-        let stderr = child.stderr.take();
+fn extract_label(labels: Option<&serde_json::Map<String, Value>>, key: &str) -> Option<String> {
+    labels
+        .and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
 
-        let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let res = reader.read_line(&mut line).map(|_| line);
-            let _ = tx.send(res);
+struct ObservedLabels {
+    managed_label: bool,
+    instance_id: Option<String>,
+    env_id: Option<String>,
+    generation: Option<RunGeneration>,
+    ownership_token: Option<String>,
+    owner_uid: Option<u32>,
+}
+
+fn parse_observed_labels(labels: Option<&serde_json::Map<String, Value>>) -> ObservedLabels {
+    ObservedLabels {
+        managed_label: extract_label(labels, "mitibox.managed").is_some_and(|v| v == "true"),
+        instance_id: extract_label(labels, "mitibox.instance_id"),
+        env_id: extract_label(labels, "mitibox.env_id"),
+        generation: extract_label(labels, "mitibox.generation")
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(RunGeneration::new),
+        ownership_token: extract_label(labels, "mitibox.ownership_token"),
+        owner_uid: extract_label(labels, "mitibox.owner_uid").and_then(|s| s.parse::<u32>().ok()),
+    }
+}
+
+/// Parse `podman ps -a --no-trunc --format json` output into normalized `ObservedContainer` items.
+pub fn parse_podman_ps_json(bytes: &[u8]) -> Result<Vec<ObservedContainer>, ApiError> {
+    let trimmed = std::str::from_utf8(bytes)
+        .map_err(|e| runtime_err(format!("podman ps JSON is not valid UTF-8: {e}")))?
+        .trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Value> = serde_json::from_str(trimmed)
+        .map_err(|e| runtime_err(format!("failed to parse 'podman ps --format json': {e}")))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(container_id) = item.get("Id").and_then(Value::as_str) else {
+            continue;
+        };
+        let container_name = item
+            .get("Names")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .or_else(|| item.get("Names").and_then(Value::as_str))
+            .map(normalize_container_name)
+            .unwrap_or_default();
+        let state_str = item
+            .get("State")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("State")
+                    .and_then(|s| s.get("Status"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("other");
+        let labels = item.get("Labels").and_then(Value::as_object);
+        let parsed = parse_observed_labels(labels);
+        out.push(ObservedContainer {
+            container_id: container_id.to_string(),
+            container_name,
+            state: parse_container_state_str(state_str),
+            managed_label: parsed.managed_label,
+            instance_id: parsed.instance_id,
+            env_id: parsed.env_id,
+            generation: parsed.generation,
+            ownership_token: parsed.ownership_token,
+            owner_uid: parsed.owner_uid,
         });
+    }
+    Ok(out)
+}
 
-        match rx.recv_timeout(QUOTAFS_READY_TIMEOUT) {
-            Ok(Ok(line)) if line.trim() == "READY" => Ok(Self {
-                podman_bin: podman_bin.to_path_buf(),
-                mountpoint: mountpoint.to_path_buf(),
-                stdin,
-                child: Some(child),
-            }),
-            Ok(Ok(other)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let err_msg = read_stderr(stderr);
-                force_unmount(podman_bin, mountpoint);
-                Err(runtime_err(format!(
-                    "quota filesystem failed to start (output={:?}): {}",
-                    other.trim(),
-                    err_msg.trim()
-                )))
+/// Parse `podman inspect --format json <target>` output into one normalized `ObservedContainer`.
+pub fn parse_podman_inspect_json(bytes: &[u8]) -> Result<ObservedContainer, ApiError> {
+    let items: Vec<Value> = serde_json::from_slice(bytes)
+        .map_err(|e| runtime_err(format!("failed to parse 'podman inspect --format json': {e}")))?;
+    let item = items
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "container not found in inspect output"))?;
+    let container_id = item
+        .get("Id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| runtime_err("container inspect missing Id"))?
+        .to_string();
+    let container_name = item
+        .get("Name")
+        .and_then(Value::as_str)
+        .map(normalize_container_name)
+        .unwrap_or_default();
+    let state_obj = item.get("State");
+    let state = if state_obj
+        .and_then(|s| s.get("Running"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        ContainerRunState::Running
+    } else if let Some(status) = state_obj.and_then(|s| s.get("Status")).and_then(Value::as_str) {
+        parse_container_state_str(status)
+    } else {
+        ContainerRunState::Other
+    };
+    let labels = item
+        .get("Config")
+        .and_then(|c| c.get("Labels"))
+        .and_then(Value::as_object)
+        .or_else(|| item.get("Labels").and_then(Value::as_object));
+    let parsed = parse_observed_labels(labels);
+    Ok(ObservedContainer {
+        container_id,
+        container_name,
+        state,
+        managed_label: parsed.managed_label,
+        instance_id: parsed.instance_id,
+        env_id: parsed.env_id,
+        generation: parsed.generation,
+        ownership_token: parsed.ownership_token,
+        owner_uid: parsed.owner_uid,
+    })
+}
+
+fn spawn_quotafs_persistent(
+    podman_bin: &Path,
+    quotafs_bin: &Path,
+    backing_dir: &Path,
+    mountpoint: &Path,
+    pid_file: &Path,
+    budget_bytes: u64,
+) -> Result<(), ApiError> {
+    let mut cmd = Command::new(podman_bin);
+    cmd.args([
+        "unshare",
+        quotafs_bin
+            .to_str()
+            .ok_or_else(|| runtime_err("quotafs path is not valid UTF-8"))?,
+        "--backing",
+        backing_dir
+            .to_str()
+            .ok_or_else(|| runtime_err("backing path is not valid UTF-8"))?,
+        "--mountpoint",
+        mountpoint
+            .to_str()
+            .ok_or_else(|| runtime_err("mountpoint path is not valid UTF-8"))?,
+        "--budget-bytes",
+        &budget_bytes.to_string(),
+        "--persist",
+        "--pid-file",
+        pid_file
+            .to_str()
+            .ok_or_else(|| runtime_err("pid-file path is not valid UTF-8"))?,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    // SAFETY: `setsid` is async-signal-safe and detaches the helper from daemon signals/tty so
+    // persistent quota mounts survive daemon shutdown/crash/restart.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
             }
-            Ok(Err(e)) => {
-                let _ = child.kill();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| runtime_err(format!("failed to start quota filesystem helper: {e}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| runtime_err("quota filesystem helper missing stdout pipe"))?;
+    let stderr = child.stderr.take();
+
+    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let res = reader.read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(QUOTAFS_READY_TIMEOUT) {
+        Ok(Ok(line)) if line.trim() == "READY" => {
+            // Reap the detached helper process once it eventually exits so no zombie lingers.
+            thread::spawn(move || {
                 let _ = child.wait();
-                let err_msg = read_stderr(stderr);
-                force_unmount(podman_bin, mountpoint);
-                Err(runtime_err(format!(
-                    "quota filesystem readiness read failed: {e}: {}",
-                    err_msg.trim()
-                )))
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let err_msg = read_stderr(stderr);
-                force_unmount(podman_bin, mountpoint);
-                Err(runtime_err(format!(
-                    "timed out waiting for quota filesystem readiness: {}",
-                    err_msg.trim()
-                )))
-            }
+            });
+            Ok(())
+        }
+        Ok(Ok(other)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err_msg = read_stderr(stderr);
+            force_unmount(podman_bin, mountpoint);
+            let _ = fs::remove_file(pid_file);
+            Err(runtime_err(format!(
+                "quota filesystem failed to start (output={:?}): {}",
+                other.trim(),
+                err_msg.trim()
+            )))
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err_msg = read_stderr(stderr);
+            force_unmount(podman_bin, mountpoint);
+            let _ = fs::remove_file(pid_file);
+            Err(runtime_err(format!(
+                "quota filesystem readiness read failed: {e}: {}",
+                err_msg.trim()
+            )))
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err_msg = read_stderr(stderr);
+            force_unmount(podman_bin, mountpoint);
+            let _ = fs::remove_file(pid_file);
+            Err(runtime_err(format!(
+                "timed out waiting for quota filesystem readiness: {}",
+                err_msg.trim()
+            )))
         }
     }
+}
 
-    fn shutdown(mut self) {
-        self.shutdown_inner();
+fn read_file_nofollow(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "path is not a regular file",
+        ));
     }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
 
-    fn shutdown_inner(&mut self) {
-        // Closing stdin signals `mitibox-quotafs` poll loop to exit cleanly and unmount.
-        self.stdin.take();
-        let mut exited_cleanly = false;
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + QUOTAFS_SHUTDOWN_TIMEOUT;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        exited_cleanly = status.success();
-                        break;
-                    }
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
+fn is_mountpoint_mounted(podman_bin: &Path, mountpoint: &Path) -> Result<bool, String> {
+    let Some(target) = mountpoint.to_str() else {
+        return Err("mountpoint path is not valid UTF-8".to_string());
+    };
+    let out = Command::new(podman_bin)
+        .args(["unshare", "cat", "/proc/self/mountinfo"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to inspect podman unshare mountinfo: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "podman unshare mountinfo failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let info = String::from_utf8_lossy(&out.stdout);
+    Ok(info
+        .lines()
+        .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)))
+}
+
+fn process_matches_quotafs(meta: &QuotaFsMeta) -> bool {
+    if read_proc_starttime(meta.pid) != Some(meta.start_time_ticks) {
+        return false;
+    }
+    let Ok(cmdline) = fs::read(format!("/proc/{}/cmdline", meta.pid)) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&cmdline);
+    text.contains("mitibox-quotafs") && text.contains(&meta.mountpoint)
+}
+
+fn shutdown_quotafs_for_env(podman_bin: &Path, env_dir: &Path) -> Result<(), String> {
+    let pid_file = env_dir.join(QUOTAFS_META_FILE);
+    let mnt_dir = env_dir.join("mnt");
+
+    if let Ok(meta_info) = fs::symlink_metadata(&pid_file) {
+        if !meta_info.file_type().is_symlink() && meta_info.is_file() {
+            if let Ok(bytes) = read_file_nofollow(&pid_file) {
+                if let Ok(meta) = serde_json::from_slice::<QuotaFsMeta>(&bytes) {
+                    if process_matches_quotafs(&meta) {
+                        // SAFETY: verified exact PID + starttime ticks + cmdline match before SIGTERM.
+                        unsafe {
+                            libc::kill(meta.pid as libc::pid_t, libc::SIGTERM);
+                        }
+                        let deadline = Instant::now() + QUOTAFS_SHUTDOWN_TIMEOUT;
+                        while Instant::now() < deadline {
+                            if read_proc_starttime(meta.pid) != Some(meta.start_time_ticks) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        if process_matches_quotafs(&meta) {
+                            // SAFETY: re-verified starttime ticks + cmdline match before SIGKILL.
+                            unsafe {
+                                libc::kill(meta.pid as libc::pid_t, libc::SIGKILL);
+                            }
+                            let kill_deadline = Instant::now() + Duration::from_millis(500);
+                            while Instant::now() < kill_deadline {
+                                if read_proc_starttime(meta.pid) != Some(meta.start_time_ticks) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                        }
                     }
                 }
             }
         }
-        if !exited_cleanly {
-            force_unmount(&self.podman_bin, &self.mountpoint);
-        }
     }
-}
 
-impl Drop for QuotaFsGuard {
-    fn drop(&mut self) {
-        if self.child.is_some() || self.stdin.is_some() {
-            self.shutdown_inner();
+    if is_mountpoint_mounted(podman_bin, &mnt_dir)? {
+        force_unmount(podman_bin, &mnt_dir);
+        let unmount_deadline = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < unmount_deadline {
+            if !is_mountpoint_mounted(podman_bin, &mnt_dir)? {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if is_mountpoint_mounted(podman_bin, &mnt_dir)? {
+            return Err("quota mount remained active after unmount attempt".to_string());
         }
     }
+
+    if fs::symlink_metadata(&pid_file).is_ok() {
+        let _ = fs::remove_file(&pid_file);
+    }
+    Ok(())
 }
 
 fn read_stderr(stderr: Option<std::process::ChildStderr>) -> String {
@@ -783,12 +1017,12 @@ fn force_unmount(podman_bin: &Path, mountpoint: &Path) {
     }
 }
 
-struct ActiveRun {
-    container_name: String,
-    quotafs: QuotaFsGuard,
+struct ActiveContainer {
+    container_id: String,
+    _container_name: String,
 }
 
-struct PodmanEnvRecord {
+struct StandaloneEnvRecord {
     env_id: EnvironmentId,
     name: Option<String>,
     snapshot_id: SnapshotId,
@@ -797,11 +1031,11 @@ struct PodmanEnvRecord {
     run_generation: RunGeneration,
     resources: ResourceProfile,
     declared_services: Vec<DeclaredService>,
-    env_dir: PathBuf,
-    active: Option<ActiveRun>,
+    storage_ownership: StorageOwnership,
+    active_run: Option<RunOwnership>,
 }
 
-impl PodmanEnvRecord {
+impl StandaloneEnvRecord {
     fn to_summary(&self) -> EnvironmentSummary {
         EnvironmentSummary {
             env_id: self.env_id.clone(),
@@ -832,15 +1066,66 @@ struct PodmanState {
     next_seq: u64,
     snapshots: BTreeMap<SnapshotId, SnapshotMetadata>,
     snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
-    environments: BTreeMap<EnvironmentId, PodmanEnvRecord>,
+    active_containers: BTreeMap<EnvironmentId, ActiveContainer>,
+    standalone_envs: BTreeMap<EnvironmentId, StandaloneEnvRecord>,
     start_fault: Option<StartFaultStage>,
 }
 
 /// Production rootless Linux Podman runtime adapter.
+///
+/// Intentionally does **not** terminate running containers on `Drop` so environments survive
+/// daemon shutdown, crash, and restart.
 pub struct PodmanRuntime {
     config: PodmanRuntimeConfig,
     preflight: PreflightReport,
+    standalone_instance_id: RuntimeInstanceId,
     state: Mutex<PodmanState>,
+}
+
+fn load_persisted_snapshots(
+    state_dir: &Path,
+) -> (
+    BTreeMap<SnapshotId, SnapshotMetadata>,
+    BTreeMap<SnapshotDigest, SnapshotId>,
+) {
+    let mut snapshots = BTreeMap::new();
+    let mut by_digest = BTreeMap::new();
+    let snaps_dir = state_dir.join("snapshots");
+    let Ok(entries) = fs::read_dir(&snaps_dir) else {
+        return (snapshots, by_digest);
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".meta.json") {
+            continue;
+        }
+        let meta_path = entry.path();
+        let Ok(meta_stat) = fs::symlink_metadata(&meta_path) else {
+            continue;
+        };
+        if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
+            continue;
+        }
+        let Ok(bytes) = read_file_nofollow(&meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_slice::<SnapshotMetadata>(&bytes) else {
+            continue;
+        };
+        let archive_path = snaps_dir.join(format!("{}.ustar", meta.snapshot_id));
+        let Ok(archive_stat) = fs::symlink_metadata(&archive_path) else {
+            continue;
+        };
+        if archive_stat.file_type().is_symlink() || !archive_stat.is_file() {
+            continue;
+        }
+        by_digest.insert(meta.digest.clone(), meta.snapshot_id.clone());
+        snapshots.insert(meta.snapshot_id.clone(), meta);
+    }
+    (snapshots, by_digest)
 }
 
 impl PodmanRuntime {
@@ -850,14 +1135,17 @@ impl PodmanRuntime {
     /// to running workloads on the host and never pulls images silently.
     pub fn new(config: PodmanRuntimeConfig) -> Result<Self, ApiError> {
         let preflight = Self::preflight(&config)?;
+        let (snapshots, snapshots_by_digest) = load_persisted_snapshots(&config.state_dir);
         Ok(Self {
             config,
             preflight,
+            standalone_instance_id: RuntimeInstanceId::generate(),
             state: Mutex::new(PodmanState {
                 next_seq: 0,
-                snapshots: BTreeMap::new(),
-                snapshots_by_digest: BTreeMap::new(),
-                environments: BTreeMap::new(),
+                snapshots,
+                snapshots_by_digest,
+                active_containers: BTreeMap::new(),
+                standalone_envs: BTreeMap::new(),
                 start_fault: None,
             }),
         })
@@ -1008,22 +1296,168 @@ impl PodmanRuntime {
             .join(format!("{snapshot_id}.meta.json"))
     }
 
-    fn remove_container_ignore(&self, container_name: &str) {
-        let _ = Command::new(&self.config.podman_bin)
-            .args(["rm", "-f", "--ignore", container_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    fn env_dir_path(&self, env_id: &EnvironmentId) -> PathBuf {
+        self.config.state_dir.join("envs").join(env_id.as_str())
     }
 
-    fn stop_container(&self, container_name: &str) {
-        let _ = Command::new(&self.config.podman_bin)
-            .args(["stop", "-t", "3", container_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    fn staging_dir_path(&self, env_id: &EnvironmentId) -> PathBuf {
+        self.config
+            .state_dir
+            .join("envs")
+            .join(format!(".staging-{env_id}"))
+    }
+
+    fn inspect_container_exact(
+        &self,
+        target: &str,
+        expected_id: Option<&str>,
+        expected_name: Option<&str>,
+    ) -> Result<Option<ObservedContainer>, ApiError> {
+        let out = run_command(
+            &self.config.podman_bin,
+            &["inspect", "--format", "json", target],
+        )?;
+        if out.status.success() {
+            return parse_podman_inspect_json(&out.stdout).map(Some);
+        }
+        // Distinguish genuinely absent container from Podman backend errors by cross-checking
+        // `podman ps -a --no-trunc --format json`.
+        let all = self.observe_containers()?;
+        let found = all.into_iter().find(|c| {
+            expected_id.is_some_and(|cid| c.container_id == cid)
+                || expected_name.is_some_and(|name| c.container_name == name)
+                || c.container_id == target
+                || c.container_name == target
+        });
+        Ok(found)
+    }
+
+    fn verify_env_dir_for_run(&self, ownership: &RunOwnership) -> Result<PathBuf, ApiError> {
+        let envs_root = self.config.state_dir.join("envs");
+        ensure_private_dir(&envs_root)?;
+        let env_dir = self.env_dir_path(&ownership.env_id);
+        let meta = fs::symlink_metadata(&env_dir).map_err(|e| {
+            runtime_err(format!(
+                "environment storage unavailable for '{}': {e}",
+                ownership.env_id
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage path is not a regular directory",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if meta.uid() != ownership.owner_uid {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage directory UID does not match owner",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        let marker_path = env_dir.join(OWNER_MARKER_FILE);
+        let marker_bytes = read_file_nofollow(&marker_path).map_err(|_| {
+            ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage ownership marker is missing or unreadable",
+            )
+            .with_detail("ownership_status", "ambiguous")
+        })?;
+        let stored: StorageOwnership = serde_json::from_slice(&marker_bytes).map_err(|_| {
+            ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage ownership marker is malformed",
+            )
+            .with_detail("ownership_status", "ambiguous")
+        })?;
+        if stored.instance_id != ownership.instance_id
+            || stored.env_id != ownership.env_id
+            || stored.owner_uid != ownership.owner_uid
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage ownership marker does not match this runtime instance",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        Ok(env_dir)
+    }
+
+    fn verify_and_remove_container(&self, ownership: &RunOwnership) -> Result<(), String> {
+        let target = ownership
+            .container_id
+            .as_deref()
+            .unwrap_or(ownership.container_name.as_str());
+        let observed = self
+            .inspect_container_exact(
+                target,
+                ownership.container_id.as_deref(),
+                Some(ownership.container_name.as_str()),
+            )
+            .map_err(|e| format!("failed to inspect container during cleanup: {}", e.message))?;
+        if let Some(obs) = observed {
+            if !ownership.matches(&obs) {
+                return Err(
+                    "refusing to remove container whose ownership labels do not match".to_string(),
+                );
+            }
+            if obs.state == ContainerRunState::Running {
+                let _ = run_command(
+                    &self.config.podman_bin,
+                    &["stop", "-t", "3", &obs.container_id],
+                );
+                if let Ok(Some(after_stop)) = self.inspect_container_exact(
+                    &obs.container_id,
+                    Some(&obs.container_id),
+                    Some(obs.container_name.as_str()),
+                ) {
+                    if after_stop.state == ContainerRunState::Running {
+                        let _ =
+                            run_command(&self.config.podman_bin, &["kill", &obs.container_id]);
+                    }
+                }
+            }
+            let _ = run_command(
+                &self.config.podman_bin,
+                &["rm", "-f", "--ignore", &obs.container_id],
+            );
+            let still_there = self
+                .inspect_container_exact(
+                    &obs.container_id,
+                    Some(&obs.container_id),
+                    Some(obs.container_name.as_str()),
+                )
+                .map_err(|e| format!("failed to verify container removal: {}", e.message))?;
+            if still_there.is_some() {
+                return Err("container remained present after removal attempt".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_failed_start(
+        &self,
+        ownership: &RunOwnership,
+        env_dir: &Path,
+        err: ApiError,
+    ) -> StartContainerError {
+        let mut issues = Vec::new();
+        if let Err(e) = self.verify_and_remove_container(ownership) {
+            issues.push(e);
+        }
+        if let Err(e) = shutdown_quotafs_for_env(&self.config.podman_bin, env_dir) {
+            issues.push(e);
+        }
+        if issues.is_empty() {
+            StartContainerError::FailedCleanedUp(err)
+        } else {
+            let reason = format!(
+                "start failed and cleanup could not be fully verified: {}",
+                issues.join("; ")
+            );
+            StartContainerError::Uncertain { reason, error: err }
+        }
     }
 
     /// Execute a command inside a running environment (helper for integration verification).
@@ -1032,20 +1466,17 @@ impl PodmanRuntime {
         env_id: &EnvironmentId,
         argv: &[&str],
     ) -> Result<ExecOutput, ApiError> {
-        let container_name = {
+        let container_target = {
             let state = self.state.lock().expect("podman state lock");
-            let rec = state.environments.get(env_id).ok_or_else(|| {
-                ApiError::new(ErrorCode::NotFound, format!("environment '{env_id}' not found"))
-            })?;
-            let Some(ref active) = rec.active else {
+            let Some(active) = state.active_containers.get(env_id) else {
                 return Err(ApiError::new(
                     ErrorCode::InvalidStateTransition,
                     format!("environment '{env_id}' is not running"),
                 ));
             };
-            active.container_name.clone()
+            active.container_id.clone()
         };
-        let mut args = vec!["exec", container_name.as_str()];
+        let mut args = vec!["exec", container_target.as_str()];
         args.extend_from_slice(argv);
         let out = run_command(&self.config.podman_bin, &args)?;
         Ok(ExecOutput {
@@ -1057,22 +1488,19 @@ impl PodmanRuntime {
 
     /// Inspect raw Podman container JSON for white-box isolation assertions in integration tests.
     pub fn inspect_private_container_json(&self, env_id: &EnvironmentId) -> Result<Value, ApiError> {
-        let container_name = {
+        let container_target = {
             let state = self.state.lock().expect("podman state lock");
-            let rec = state.environments.get(env_id).ok_or_else(|| {
-                ApiError::new(ErrorCode::NotFound, format!("environment '{env_id}' not found"))
-            })?;
-            let Some(ref active) = rec.active else {
+            let Some(active) = state.active_containers.get(env_id) else {
                 return Err(ApiError::new(
                     ErrorCode::InvalidStateTransition,
                     format!("environment '{env_id}' is not running"),
                 ));
             };
-            active.container_name.clone()
+            active.container_id.clone()
         };
         let out = run_command(
             &self.config.podman_bin,
-            &["inspect", "--format", "json", &container_name],
+            &["inspect", "--format", "json", &container_target],
         )?;
         if !out.status.success() {
             return Err(runtime_err(format!(
@@ -1094,29 +1522,11 @@ impl PodmanRuntime {
 
     #[doc(hidden)]
     pub fn private_env_dir_for_tests(&self, env_id: &EnvironmentId) -> Option<PathBuf> {
-        self.state
-            .lock()
-            .expect("podman state lock")
-            .environments
-            .get(env_id)
-            .map(|r| r.env_dir.clone())
-    }
-}
-
-impl Drop for PodmanRuntime {
-    fn drop(&mut self) {
-        let active_runs: Vec<ActiveRun> = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .environments
-                .values_mut()
-                .filter_map(|rec| rec.active.take())
-                .collect()
-        };
-        for run in active_runs {
-            self.stop_container(&run.container_name);
-            self.remove_container_ignore(&run.container_name);
-            run.quotafs.shutdown();
+        let p = self.env_dir_path(env_id);
+        if fs::symlink_metadata(&p).is_ok() {
+            Some(p)
+        } else {
+            None
         }
     }
 }
@@ -1184,6 +1594,10 @@ impl RuntimeAdapter for PodmanRuntime {
         }
     }
 
+    fn state_dir(&self) -> Option<&Path> {
+        Some(&self.config.state_dir)
+    }
+
     fn import_snapshot(&self, req: RuntimeImportSnapshot) -> Result<SnapshotMetadata, ApiError> {
         self.require_capability(Capability::SnapshotImportV1)?;
         let validated = validate_ustar_snapshot(
@@ -1215,7 +1629,16 @@ impl RuntimeAdapter for PodmanRuntime {
         Ok(meta)
     }
 
-    fn create_environment(&self, req: RuntimeCreateEnv) -> Result<EnvironmentDetail, ApiError> {
+    fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, ApiError> {
+        let state = self.state.lock().expect("podman state lock");
+        Ok(state.snapshots.values().cloned().collect())
+    }
+
+    fn provision_environment_storage(
+        &self,
+        ownership: &StorageOwnership,
+        req: &RuntimeCreateEnv,
+    ) -> Result<SnapshotMetadata, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
         req.resources.validate()?;
         if req.resources.network != NetworkMode::Offline {
@@ -1226,25 +1649,14 @@ impl RuntimeAdapter for PodmanRuntime {
         }
 
         let split = WritableBudgetSplit::from_total_mib(req.resources.writable_disk_mib)?;
-        let (snapshot, seq) = {
-            let mut state = self.state.lock().expect("podman state lock");
-            if state.environments.len() as u32 >= self.config.limits.max_environments {
-                return Err(ApiError::new(
-                    ErrorCode::ResourceLimitExceeded,
-                    format!(
-                        "maximum environment limit ({}) reached",
-                        self.config.limits.max_environments
-                    ),
-                ));
-            }
-            let snap = state.snapshots.get(&req.snapshot_id).cloned().ok_or_else(|| {
+        let snapshot = {
+            let state = self.state.lock().expect("podman state lock");
+            state.snapshots.get(&req.snapshot_id).cloned().ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotFound,
                     format!("snapshot '{}' was not found", req.snapshot_id),
                 )
-            })?;
-            state.next_seq += 1;
-            (snap, state.next_seq)
+            })?
         };
 
         let estimated_usage = snapshot
@@ -1260,10 +1672,18 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
 
-        let env_id = derive_opaque_env_id(seq);
         let envs_root = self.config.state_dir.join("envs");
-        let staging_dir = envs_root.join(format!(".staging-{env_id}"));
-        let final_dir = envs_root.join(env_id.as_str());
+        ensure_private_dir(&envs_root)?;
+        let staging_dir = self.staging_dir_path(&ownership.env_id);
+        let final_dir = self.env_dir_path(&ownership.env_id);
+
+        if fs::symlink_metadata(&final_dir).is_ok() {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage directory already exists",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
 
         let create_dir_mode = |p: &Path, mode: u32| -> Result<(), ApiError> {
             fs::DirBuilder::new()
@@ -1283,8 +1703,9 @@ impl RuntimeAdapter for PodmanRuntime {
             create_dir_mode(&backing.join("data"), 0o700)?;
             create_dir_mode(&staging_dir.join("mnt"), 0o700)?;
 
-            let archive_bytes = fs::read(self.snapshot_archive_path(&snapshot.snapshot_id))
-                .map_err(|e| runtime_err(format!("failed to read stored snapshot archive: {e}")))?;
+            let archive_bytes =
+                read_file_nofollow(&self.snapshot_archive_path(&snapshot.snapshot_id))
+                    .map_err(|e| runtime_err(format!("failed to read stored snapshot archive: {e}")))?;
             extract_validated_ustar_snapshot(
                 &archive_bytes,
                 &snapshot.digest,
@@ -1292,17 +1713,555 @@ impl RuntimeAdapter for PodmanRuntime {
                 &backing.join("project"),
             )?;
 
+            let marker_bytes = serde_json::to_vec(ownership).map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to encode storage ownership marker: {e}"),
+                )
+            })?;
+            write_atomic_private(&staging_dir.join(OWNER_MARKER_FILE), &marker_bytes)?;
+
             fs::rename(&staging_dir, &final_dir)
                 .map_err(|e| runtime_err(format!("failed to finalize environment storage: {e}")))?;
+            if let Ok(dir) = fs::File::open(&envs_root) {
+                let _ = dir.sync_all();
+            }
             Ok(())
         })();
 
         if let Err(err) = stage_res {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = self.cleanup_staging_storage(&ownership.env_id);
             return Err(err);
         }
 
-        let record = PodmanEnvRecord {
+        Ok(snapshot)
+    }
+
+    fn inspect_environment_storage(
+        &self,
+        ownership: &StorageOwnership,
+    ) -> Result<StorageInspection, ApiError> {
+        let envs_root = self.config.state_dir.join("envs");
+        ensure_private_dir(&envs_root)?;
+        let env_dir = self.env_dir_path(&ownership.env_id);
+        match fs::symlink_metadata(&env_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Ok(StorageInspection::Ambiguous {
+                        reason: "environment storage path is a symlink".to_string(),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Ok(StorageInspection::Ambiguous {
+                        reason: "environment storage path is not a directory".to_string(),
+                    });
+                }
+                if meta.uid() != ownership.owner_uid {
+                    return Ok(StorageInspection::Ambiguous {
+                        reason: "environment storage directory owner UID mismatch".to_string(),
+                    });
+                }
+                let marker_path = env_dir.join(OWNER_MARKER_FILE);
+                let marker_meta = match fs::symlink_metadata(&marker_path) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        return Ok(StorageInspection::Ambiguous {
+                            reason: "storage ownership marker is missing".to_string(),
+                        });
+                    }
+                };
+                if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+                    return Ok(StorageInspection::Ambiguous {
+                        reason: "storage ownership marker is not a regular file".to_string(),
+                    });
+                }
+                if marker_meta.uid() != ownership.owner_uid {
+                    return Ok(StorageInspection::Ambiguous {
+                        reason: "storage ownership marker owner UID mismatch".to_string(),
+                    });
+                }
+                let bytes = match read_file_nofollow(&marker_path) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return Ok(StorageInspection::Ambiguous {
+                            reason: "storage ownership marker could not be read safely".to_string(),
+                        });
+                    }
+                };
+                let parsed: StorageOwnership = match serde_json::from_slice(&bytes) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Ok(StorageInspection::Ambiguous {
+                            reason: "storage ownership marker is corrupted".to_string(),
+                        });
+                    }
+                };
+                if parsed == *ownership {
+                    Ok(StorageInspection::VerifiedOwned)
+                } else {
+                    Ok(StorageInspection::Ambiguous {
+                        reason: "storage ownership marker does not match expected record"
+                            .to_string(),
+                    })
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let staging_dir = self.staging_dir_path(&ownership.env_id);
+                match fs::symlink_metadata(&staging_dir) {
+                    Ok(sm) => {
+                        if sm.file_type().is_symlink()
+                            || !sm.is_dir()
+                            || sm.uid() != ownership.owner_uid
+                        {
+                            Ok(StorageInspection::Ambiguous {
+                                reason: "environment staging path has unexpected type or owner"
+                                    .to_string(),
+                            })
+                        } else {
+                            Ok(StorageInspection::StagingOnly)
+                        }
+                    }
+                    Err(se) if se.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(StorageInspection::Absent)
+                    }
+                    Err(se) => Err(runtime_err(format!(
+                        "failed to inspect environment staging directory: {se}"
+                    ))),
+                }
+            }
+            Err(e) => Err(runtime_err(format!(
+                "failed to inspect environment storage directory: {e}"
+            ))),
+        }
+    }
+
+    fn cleanup_staging_storage(&self, env_id: &EnvironmentId) -> Result<(), ApiError> {
+        let envs_root = self.config.state_dir.join("envs");
+        ensure_private_dir(&envs_root)?;
+        let staging_dir = self.staging_dir_path(env_id);
+        match fs::symlink_metadata(&staging_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_euid() {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        "refusing to remove staging path with unexpected type or owner",
+                    )
+                    .with_detail("ownership_status", "ambiguous"));
+                }
+                fs::remove_dir_all(&staging_dir).map_err(|e| {
+                    runtime_err(format!("failed to remove environment staging storage: {e}"))
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(runtime_err(format!(
+                "failed to inspect environment staging directory: {e}"
+            ))),
+        }
+    }
+
+    fn remove_environment_storage(&self, ownership: &StorageOwnership) -> Result<(), ApiError> {
+        match self.inspect_environment_storage(ownership)? {
+            StorageInspection::VerifiedOwned => {}
+            StorageInspection::Absent => return Ok(()),
+            StorageInspection::StagingOnly => {
+                return self.cleanup_staging_storage(&ownership.env_id);
+            }
+            StorageInspection::Ambiguous { reason } => {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "refusing to delete environment storage with ambiguous ownership: {reason}"
+                    ),
+                )
+                .with_detail("ownership_status", "ambiguous")
+                .with_detail(
+                    "recovery",
+                    "verify environment storage ownership manually before retrying deletion",
+                ));
+            }
+        }
+        let env_dir = self.env_dir_path(&ownership.env_id);
+        if let Err(e) = shutdown_quotafs_for_env(&self.config.podman_bin, &env_dir) {
+            return Err(runtime_err(format!(
+                "refusing to remove storage while quota mount cleanup failed: {e}"
+            )));
+        }
+        fs::remove_dir_all(&env_dir)
+            .map_err(|e| runtime_err(format!("failed to remove environment private storage: {e}")))
+    }
+
+    fn start_owned_container(
+        &self,
+        ownership: &RunOwnership,
+        resources: &ResourceProfile,
+    ) -> Result<String, StartContainerError> {
+        if let Err(e) = self.require_capability(Capability::LifecycleV1) {
+            return Err(StartContainerError::FailedCleanedUp(e));
+        }
+        let env_dir = match self.verify_env_dir_for_run(ownership) {
+            Ok(d) => d,
+            Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
+        };
+        let fault = self.state.lock().expect("podman state lock").start_fault;
+        let split = match WritableBudgetSplit::from_total_mib(resources.writable_disk_mib) {
+            Ok(s) => s,
+            Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
+        };
+
+        let backing_dir = env_dir.join("backing");
+        let mnt_dir = env_dir.join("mnt");
+        let pid_file = env_dir.join(QUOTAFS_META_FILE);
+
+        if let Err(e) = spawn_quotafs_persistent(
+            &self.config.podman_bin,
+            &self.preflight.quotafs_bin,
+            &backing_dir,
+            &mnt_dir,
+            &pid_file,
+            split.persistent_bytes(),
+        ) {
+            return Err(self.rollback_failed_start(ownership, &env_dir, e));
+        }
+
+        if fault == Some(StartFaultStage::AfterQuotaMount) {
+            return Err(self.rollback_failed_start(
+                ownership,
+                &env_dir,
+                runtime_err("injected partial start failure after quota mount"),
+            ));
+        }
+
+        let create_args = build_podman_create_args(
+            ownership,
+            resources,
+            split,
+            &mnt_dir,
+            &self.preflight.resolved_image_id,
+        );
+        let create_out = match Command::new(&self.config.podman_bin)
+            .args(&create_args)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return Err(self.rollback_failed_start(
+                    ownership,
+                    &env_dir,
+                    runtime_err(format!("failed to invoke Podman create: {e}")),
+                ));
+            }
+        };
+        if !create_out.status.success() {
+            return Err(self.rollback_failed_start(
+                ownership,
+                &env_dir,
+                runtime_err(format!(
+                    "container creation failed: {}",
+                    String::from_utf8_lossy(&create_out.stderr).trim()
+                )),
+            ));
+        }
+
+        let created_id = String::from_utf8_lossy(&create_out.stdout)
+            .trim()
+            .to_string();
+        let mut owned_with_id = ownership.clone();
+        if !created_id.is_empty() {
+            owned_with_id.container_id = Some(created_id.clone());
+        }
+
+        if fault == Some(StartFaultStage::AfterContainerCreate) {
+            return Err(self.rollback_failed_start(
+                &owned_with_id,
+                &env_dir,
+                runtime_err("injected partial start failure after container create"),
+            ));
+        }
+
+        let target = owned_with_id
+            .container_id
+            .as_deref()
+            .unwrap_or(owned_with_id.container_name.as_str());
+        let start_out = run_command(&self.config.podman_bin, &["start", target]);
+        let start_ok = start_out.as_ref().is_ok_and(|o| o.status.success());
+        if !start_ok {
+            let msg = match start_out {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => e.message,
+            };
+            return Err(self.rollback_failed_start(
+                &owned_with_id,
+                &env_dir,
+                runtime_err(format!("container start failed: {msg}")),
+            ));
+        }
+
+        let observed = match self.inspect_container_exact(
+            target,
+            owned_with_id.container_id.as_deref(),
+            Some(owned_with_id.container_name.as_str()),
+        ) {
+            Ok(Some(obs)) => obs,
+            Ok(None) => {
+                return Err(self.rollback_failed_start(
+                    &owned_with_id,
+                    &env_dir,
+                    runtime_err("container disappeared immediately after start"),
+                ));
+            }
+            Err(e) => {
+                return Err(StartContainerError::Uncertain {
+                    reason: "could not verify container state after start".to_string(),
+                    error: e,
+                });
+            }
+        };
+
+        if !owned_with_id.matches(&observed) || observed.state != ContainerRunState::Running {
+            return Err(self.rollback_failed_start(
+                &owned_with_id,
+                &env_dir,
+                runtime_err("container exited immediately or failed ownership check after start"),
+            ));
+        }
+
+        self.state.lock().expect("podman state lock").active_containers.insert(
+            ownership.env_id.clone(),
+            ActiveContainer {
+                container_id: observed.container_id.clone(),
+                _container_name: observed.container_name,
+            },
+        );
+        Ok(observed.container_id)
+    }
+
+    fn adopt_running_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        let target = ownership
+            .container_id
+            .as_deref()
+            .unwrap_or(ownership.container_name.as_str());
+        let observed = self
+            .inspect_container_exact(
+                target,
+                ownership.container_id.as_deref(),
+                Some(ownership.container_name.as_str()),
+            )?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    "running container could not be found during adoption",
+                )
+            })?;
+        if !ownership.matches(&observed) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to adopt container with mismatched ownership labels",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if observed.state != ContainerRunState::Running {
+            return Err(ApiError::new(
+                ErrorCode::InvalidStateTransition,
+                "container is not running and cannot be adopted",
+            ));
+        }
+        self.state.lock().expect("podman state lock").active_containers.insert(
+            ownership.env_id.clone(),
+            ActiveContainer {
+                container_id: observed.container_id,
+                _container_name: observed.container_name,
+            },
+        );
+        Ok(())
+    }
+
+    fn stop_and_verify_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        let target = ownership
+            .container_id
+            .as_deref()
+            .unwrap_or(ownership.container_name.as_str());
+        let observed = self
+            .inspect_container_exact(
+                target,
+                ownership.container_id.as_deref(),
+                Some(ownership.container_name.as_str()),
+            )?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    "owned container was not found when attempting stop",
+                )
+            })?;
+        if !ownership.matches(&observed) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to stop container with mismatched ownership labels",
+            )
+            .with_detail("ownership_status", "ambiguous")
+            .with_detail(
+                "recovery",
+                "inspect and resolve the conflicting container manually without removing unrelated workloads",
+            ));
+        }
+
+        if observed.state == ContainerRunState::Running {
+            let _ = run_command(
+                &self.config.podman_bin,
+                &["stop", "-t", "3", &observed.container_id],
+            );
+            let after_stop = self
+                .inspect_container_exact(
+                    &observed.container_id,
+                    Some(&observed.container_id),
+                    Some(observed.container_name.as_str()),
+                )?
+                .ok_or_else(|| {
+                    runtime_err("container disappeared before exit could be verified")
+                })?;
+            if after_stop.state == ContainerRunState::Running {
+                let _ = run_command(&self.config.podman_bin, &["kill", &observed.container_id]);
+                let after_kill = self
+                    .inspect_container_exact(
+                        &observed.container_id,
+                        Some(&observed.container_id),
+                        Some(observed.container_name.as_str()),
+                    )?
+                    .ok_or_else(|| {
+                        runtime_err("container disappeared before kill exit could be verified")
+                    })?;
+                if after_kill.state == ContainerRunState::Running {
+                    return Err(runtime_err(
+                        "container remained running after stop and kill attempts",
+                    ));
+                }
+            }
+        }
+
+        let _ = run_command(
+            &self.config.podman_bin,
+            &["rm", "--ignore", &observed.container_id],
+        );
+        if self
+            .inspect_container_exact(
+                &observed.container_id,
+                Some(&observed.container_id),
+                Some(observed.container_name.as_str()),
+            )?
+            .is_some()
+        {
+            return Err(runtime_err(
+                "container remained present after removal; cannot confirm cleanup",
+            ));
+        }
+
+        let env_dir = self.env_dir_path(&ownership.env_id);
+        shutdown_quotafs_for_env(&self.config.podman_bin, &env_dir)
+            .map_err(|e| runtime_err(format!("quota mount cleanup failed after stop: {e}")))?;
+        self.state
+            .lock()
+            .expect("podman state lock")
+            .active_containers
+            .remove(&ownership.env_id);
+        Ok(())
+    }
+
+    fn cleanup_exited_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        let target = ownership
+            .container_id
+            .as_deref()
+            .unwrap_or(ownership.container_name.as_str());
+        let Some(observed) = self.inspect_container_exact(
+            target,
+            ownership.container_id.as_deref(),
+            Some(ownership.container_name.as_str()),
+        )?
+        else {
+            return self.cleanup_environment_mount(&ownership.env_id);
+        };
+        if !ownership.matches(&observed) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to clean up container with mismatched ownership labels",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if observed.state == ContainerRunState::Running {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to remove running container via exited-container cleanup",
+            ));
+        }
+        let _ = run_command(
+            &self.config.podman_bin,
+            &["rm", "--ignore", &observed.container_id],
+        );
+        if self
+            .inspect_container_exact(
+                &observed.container_id,
+                Some(&observed.container_id),
+                Some(observed.container_name.as_str()),
+            )?
+            .is_some()
+        {
+            return Err(runtime_err("exited container remained present after removal"));
+        }
+        self.cleanup_environment_mount(&ownership.env_id)?;
+        self.state
+            .lock()
+            .expect("podman state lock")
+            .active_containers
+            .remove(&ownership.env_id);
+        Ok(())
+    }
+
+    fn cleanup_environment_mount(&self, env_id: &EnvironmentId) -> Result<(), ApiError> {
+        let env_dir = self.env_dir_path(env_id);
+        if fs::symlink_metadata(&env_dir).is_ok() {
+            shutdown_quotafs_for_env(&self.config.podman_bin, &env_dir)
+                .map_err(|e| runtime_err(format!("quota mount cleanup failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn observe_containers(&self) -> Result<Vec<ObservedContainer>, ApiError> {
+        let out = run_command(
+            &self.config.podman_bin,
+            &["ps", "-a", "--no-trunc", "--format", "json"],
+        )?;
+        if !out.status.success() {
+            return Err(runtime_err(format!(
+                "failed to list Podman containers: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        parse_podman_ps_json(&out.stdout)
+    }
+
+    fn create_environment(&self, req: RuntimeCreateEnv) -> Result<EnvironmentDetail, ApiError> {
+        let seq = {
+            let mut state = self.state.lock().expect("podman state lock");
+            if state.standalone_envs.len() as u32 >= self.config.limits.max_environments {
+                return Err(ApiError::new(
+                    ErrorCode::ResourceLimitExceeded,
+                    format!(
+                        "maximum environment limit ({}) reached",
+                        self.config.limits.max_environments
+                    ),
+                ));
+            }
+            state.next_seq += 1;
+            state.next_seq
+        };
+        let env_id = derive_opaque_env_id(seq);
+        let storage_ownership = StorageOwnership {
+            instance_id: self.standalone_instance_id.clone(),
+            env_id: env_id.clone(),
+            storage_token: StorageToken::generate(),
+            owner_uid: current_euid(),
+        };
+        let snapshot = self.provision_environment_storage(&storage_ownership, &req)?;
+        let record = StandaloneEnvRecord {
             env_id: env_id.clone(),
             name: req.name,
             snapshot_id: snapshot.snapshot_id,
@@ -1311,14 +2270,14 @@ impl RuntimeAdapter for PodmanRuntime {
             run_generation: RunGeneration::NEVER_STARTED,
             resources: req.resources,
             declared_services: req.declared_services,
-            env_dir: final_dir,
-            active: None,
+            storage_ownership,
+            active_run: None,
         };
         let detail = record.to_detail();
         self.state
             .lock()
             .expect("podman state lock")
-            .environments
+            .standalone_envs
             .insert(env_id, record);
         Ok(detail)
     }
@@ -1327,9 +2286,9 @@ impl RuntimeAdapter for PodmanRuntime {
         self.require_capability(Capability::LifecycleV1)?;
         let state = self.state.lock().expect("podman state lock");
         Ok(state
-            .environments
+            .standalone_envs
             .values()
-            .map(PodmanEnvRecord::to_summary)
+            .map(StandaloneEnvRecord::to_summary)
             .collect())
     }
 
@@ -1337,9 +2296,9 @@ impl RuntimeAdapter for PodmanRuntime {
         self.require_capability(Capability::LifecycleV1)?;
         let state = self.state.lock().expect("podman state lock");
         state
-            .environments
+            .standalone_envs
             .get(env_id)
-            .map(PodmanEnvRecord::to_detail)
+            .map(StandaloneEnvRecord::to_detail)
             .ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotFound,
@@ -1350,10 +2309,9 @@ impl RuntimeAdapter for PodmanRuntime {
 
     fn start_environment(&self, env_id: &EnvironmentId) -> Result<EnvironmentDetail, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
-        let (env_dir, resources, next_gen, fault) = {
+        let (ownership, resources) = {
             let mut state = self.state.lock().expect("podman state lock");
-            let fault = state.start_fault;
-            let rec = state.environments.get_mut(env_id).ok_or_else(|| {
+            let rec = state.standalone_envs.get_mut(env_id).ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotFound,
                     format!("environment '{env_id}' was not found"),
@@ -1363,7 +2321,13 @@ impl RuntimeAdapter for PodmanRuntime {
                 EnvironmentState::Stopped => {
                     let next_gen = rec.run_generation.next()?;
                     rec.state = EnvironmentState::Starting;
-                    (rec.env_dir.clone(), rec.resources.clone(), next_gen, fault)
+                    let own = RunOwnership::new(
+                        self.standalone_instance_id.clone(),
+                        env_id.clone(),
+                        next_gen,
+                        current_euid(),
+                    );
+                    (own, rec.resources.clone())
                 }
                 EnvironmentState::Running => {
                     return Err(ApiError::new(
@@ -1386,120 +2350,29 @@ impl RuntimeAdapter for PodmanRuntime {
             }
         };
 
-        let container_name = format!(
-            "mitibox-{}-{}-g{}",
-            env_id.as_str(),
-            std::process::id(),
-            next_gen.value()
-        );
-        let backing_dir = env_dir.join("backing");
-        let mnt_dir = env_dir.join("mnt");
-
-        let start_result: Result<ActiveRun, ApiError> = (|| {
-            let split = WritableBudgetSplit::from_total_mib(resources.writable_disk_mib)?;
-            let quotafs = QuotaFsGuard::spawn(
-                &self.config.podman_bin,
-                &self.preflight.quotafs_bin,
-                &backing_dir,
-                &mnt_dir,
-                split.persistent_bytes(),
-            )?;
-
-            if fault == Some(StartFaultStage::AfterQuotaMount) {
-                quotafs.shutdown();
-                return Err(runtime_err("injected partial start failure after quota mount"));
-            }
-
-            let create_args = build_podman_create_args(
-                &container_name,
-                env_id,
-                next_gen,
-                &resources,
-                split,
-                &mnt_dir,
-                &self.preflight.resolved_image_id,
-            );
-            let create_out = match Command::new(&self.config.podman_bin)
-                .args(&create_args)
-                .stdin(Stdio::null())
-                .output()
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    quotafs.shutdown();
-                    return Err(runtime_err(format!("failed to invoke Podman create: {e}")));
-                }
-            };
-            if !create_out.status.success() {
-                self.remove_container_ignore(&container_name);
-                quotafs.shutdown();
-                return Err(runtime_err(format!(
-                    "container creation failed: {}",
-                    String::from_utf8_lossy(&create_out.stderr).trim()
-                )));
-            }
-
-            if fault == Some(StartFaultStage::AfterContainerCreate) {
-                self.remove_container_ignore(&container_name);
-                quotafs.shutdown();
-                return Err(runtime_err(
-                    "injected partial start failure after container create",
-                ));
-            }
-
-            let start_out = run_command(&self.config.podman_bin, &["start", &container_name]);
-            let start_ok = match &start_out {
-                Ok(o) => o.status.success(),
-                Err(_) => false,
-            };
-            if !start_ok {
-                let msg = match start_out {
-                    Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                    Err(e) => e.message,
-                };
-                self.remove_container_ignore(&container_name);
-                quotafs.shutdown();
-                return Err(runtime_err(format!("container start failed: {msg}")));
-            }
-
-            let running_out = run_command(
-                &self.config.podman_bin,
-                &["inspect", "--format", "{{.State.Running}}", &container_name],
-            );
-            let is_running = running_out
-                .ok()
-                .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
-            if !is_running {
-                self.stop_container(&container_name);
-                self.remove_container_ignore(&container_name);
-                quotafs.shutdown();
-                return Err(runtime_err(
-                    "container exited immediately after start and was cleaned up",
-                ));
-            }
-
-            Ok(ActiveRun {
-                container_name,
-                quotafs,
-            })
-        })();
-
+        let res = self.start_owned_container(&ownership, &resources);
         let mut state = self.state.lock().expect("podman state lock");
         let rec = state
-            .environments
+            .standalone_envs
             .get_mut(env_id)
             .expect("environment exists during start");
-        match start_result {
-            Ok(active) => {
-                rec.run_generation = next_gen;
+        match res {
+            Ok(cid) => {
+                let mut finalized = ownership;
+                finalized.container_id = Some(cid);
+                rec.run_generation = finalized.generation;
                 rec.state = EnvironmentState::Running;
-                rec.active = Some(active);
+                rec.active_run = Some(finalized);
                 Ok(rec.to_detail())
             }
-            Err(err) => {
+            Err(StartContainerError::FailedCleanedUp(e)) => {
                 rec.state = EnvironmentState::Stopped;
-                rec.active = None;
-                Err(err)
+                rec.active_run = None;
+                Err(e)
+            }
+            Err(StartContainerError::Uncertain { reason, error }) => {
+                rec.state = EnvironmentState::Uncertain { reason };
+                Err(error)
             }
         }
     }
@@ -1512,7 +2385,7 @@ impl RuntimeAdapter for PodmanRuntime {
         self.require_capability(Capability::LifecycleV1)?;
         let active_run = {
             let mut state = self.state.lock().expect("podman state lock");
-            let rec = state.environments.get_mut(env_id).ok_or_else(|| {
+            let rec = state.standalone_envs.get_mut(env_id).ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotFound,
                     format!("environment '{env_id}' was not found"),
@@ -1534,7 +2407,7 @@ impl RuntimeAdapter for PodmanRuntime {
             match rec.state {
                 EnvironmentState::Running => {
                     rec.state = EnvironmentState::Stopping;
-                    rec.active.take()
+                    rec.active_run.clone()
                 }
                 EnvironmentState::Stopped => {
                     return Err(ApiError::new(
@@ -1554,19 +2427,29 @@ impl RuntimeAdapter for PodmanRuntime {
             }
         };
 
-        if let Some(run) = active_run {
-            self.stop_container(&run.container_name);
-            self.remove_container_ignore(&run.container_name);
-            run.quotafs.shutdown();
-        }
+        let stop_res = match active_run {
+            Some(ref run) => self.stop_and_verify_owned_container(run),
+            None => Ok(()),
+        };
 
         let mut state = self.state.lock().expect("podman state lock");
         let rec = state
-            .environments
+            .standalone_envs
             .get_mut(env_id)
             .expect("environment exists during stop");
-        rec.state = EnvironmentState::Stopped;
-        Ok(rec.to_detail())
+        match stop_res {
+            Ok(()) => {
+                rec.state = EnvironmentState::Stopped;
+                rec.active_run = None;
+                Ok(rec.to_detail())
+            }
+            Err(e) => {
+                rec.state = EnvironmentState::Uncertain {
+                    reason: format!("stop did not complete cleanly: {}", e.message),
+                };
+                Err(e)
+            }
+        }
     }
 
     fn delete_environment(
@@ -1575,9 +2458,9 @@ impl RuntimeAdapter for PodmanRuntime {
         expected_generation: Option<RunGeneration>,
     ) -> Result<(), ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
-        let env_dir = {
+        let storage_ownership = {
             let mut state = self.state.lock().expect("podman state lock");
-            let rec = state.environments.get_mut(env_id).ok_or_else(|| {
+            let rec = state.standalone_envs.get_mut(env_id).ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotFound,
                     format!("environment '{env_id}' was not found"),
@@ -1606,31 +2489,28 @@ impl RuntimeAdapter for PodmanRuntime {
                 ));
             }
             rec.state = EnvironmentState::Deleting;
-            rec.env_dir.clone()
+            rec.storage_ownership.clone()
         };
 
-        force_unmount(&self.config.podman_bin, &env_dir.join("mnt"));
-        let rm_res = fs::remove_dir_all(&env_dir);
+        let rm_res = self.remove_environment_storage(&storage_ownership);
         let mut state = self.state.lock().expect("podman state lock");
         match rm_res {
             Ok(()) => {
-                state.environments.remove(env_id);
+                state.standalone_envs.remove(env_id);
                 Ok(())
             }
             Err(e) => {
-                if let Some(rec) = state.environments.get_mut(env_id) {
+                if let Some(rec) = state.standalone_envs.get_mut(env_id) {
                     rec.state = EnvironmentState::Stopped;
                 }
-                Err(runtime_err(format!(
-                    "failed to remove environment private storage: {e}"
-                )))
+                Err(e)
             }
         }
     }
 
     fn open_shell(&self, _req: RuntimeOpenShell) -> Result<RuntimeShellHandle, ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        unreachable!("shell_attach_v1 is unsupported in T-2742")
+        unreachable!("shell_attach_v1 is unsupported in T-2743")
     }
 
     fn resize_shell(
@@ -1642,7 +2522,7 @@ impl RuntimeAdapter for PodmanRuntime {
         _rows: u16,
     ) -> Result<(), ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        unreachable!("shell_attach_v1 is unsupported in T-2742")
+        unreachable!("shell_attach_v1 is unsupported in T-2743")
     }
 
     fn signal_shell(
@@ -1653,7 +2533,7 @@ impl RuntimeAdapter for PodmanRuntime {
         _signal: ShellSignal,
     ) -> Result<(), ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        unreachable!("shell_attach_v1 is unsupported in T-2742")
+        unreachable!("shell_attach_v1 is unsupported in T-2743")
     }
 
     fn detach_shell(
@@ -1663,7 +2543,7 @@ impl RuntimeAdapter for PodmanRuntime {
         _shell_id: &ShellId,
     ) -> Result<(), ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        unreachable!("shell_attach_v1 is unsupported in T-2742")
+        unreachable!("shell_attach_v1 is unsupported in T-2743")
     }
 
     fn close_shell(
@@ -1673,7 +2553,7 @@ impl RuntimeAdapter for PodmanRuntime {
         _shell_id: &ShellId,
     ) -> Result<(), ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        unreachable!("shell_attach_v1 is unsupported in T-2742")
+        unreachable!("shell_attach_v1 is unsupported in T-2743")
     }
 
     fn list_services(
@@ -1683,7 +2563,7 @@ impl RuntimeAdapter for PodmanRuntime {
     ) -> Result<Vec<ServiceInfo>, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
         let state = self.state.lock().expect("podman state lock");
-        let rec = state.environments.get(env_id).ok_or_else(|| {
+        let rec = state.standalone_envs.get(env_id).ok_or_else(|| {
             ApiError::new(
                 ErrorCode::NotFound,
                 format!("environment '{env_id}' was not found"),
@@ -1824,6 +2704,8 @@ mod tests {
     #[test]
     fn build_podman_create_args_enforces_hardening_and_forbids_leaks() {
         let env_id = EnvironmentId::parse("env_0123456789abcdef").unwrap();
+        let inst_id = RuntimeInstanceId::generate();
+        let ownership = RunOwnership::new(inst_id.clone(), env_id.clone(), RunGeneration::new(1), 1000);
         let resources = ResourceProfile {
             cpu_millicores: 250,
             memory_mib: 128,
@@ -1833,15 +2715,7 @@ mod tests {
         };
         let split = WritableBudgetSplit::from_total_mib(128).unwrap();
         let mnt = Path::new("/run/user/1000/mitibox/envs/env_0123456789abcdef/mnt");
-        let args = build_podman_create_args(
-            "mitibox-test-g1",
-            &env_id,
-            RunGeneration::new(1),
-            &resources,
-            split,
-            mnt,
-            "imgid123",
-        );
+        let args = build_podman_create_args(&ownership, &resources, split, mnt, "imgid123");
 
         for required in [
             "--pull=never",
@@ -1861,10 +2735,24 @@ mod tests {
             "48",
             "NPM_CONFIG_OFFLINE=true",
             "HOME=/home/mitibox",
+            "mitibox.managed=true",
         ] {
             assert!(
                 args.iter().any(|a| a == required),
                 "missing required flag/arg '{required}' in {args:?}"
+            );
+        }
+
+        for expected_label in [
+            format!("mitibox.instance_id={inst_id}"),
+            format!("mitibox.env_id={env_id}"),
+            "mitibox.generation=1".to_string(),
+            format!("mitibox.ownership_token={}", ownership.ownership_token),
+            "mitibox.owner_uid=1000".to_string(),
+        ] {
+            assert!(
+                args.iter().any(|a| a == &expected_label),
+                "missing ownership label '{expected_label}' in {args:?}"
             );
         }
 
@@ -1890,5 +2778,63 @@ mod tests {
                 "found forbidden token '{forbidden_substr}' in {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_podman_ps_and_inspect_json_normalizes_names_and_labels() {
+        let ps_json = serde_json::json!([
+            {
+                "Id": "a".repeat(64),
+                "Names": ["/mitibox-env_0123456789abcdef-g2-deadbeef"],
+                "State": "running",
+                "Labels": {
+                    "mitibox.managed": "true",
+                    "mitibox.instance_id": "inst_0123456789abcdef",
+                    "mitibox.env_id": "env_0123456789abcdef",
+                    "mitibox.generation": "2",
+                    "mitibox.ownership_token": "own_0123456789abcdef",
+                    "mitibox.owner_uid": "1000"
+                }
+            },
+            {
+                "Id": "b".repeat(64),
+                "Names": ["unrelated-app"],
+                "State": "exited",
+                "Labels": null
+            }
+        ]);
+        let parsed = parse_podman_ps_json(&serde_json::to_vec(&ps_json).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].container_name,
+            "mitibox-env_0123456789abcdef-g2-deadbeef"
+        );
+        assert_eq!(parsed[0].state, ContainerRunState::Running);
+        assert!(parsed[0].managed_label);
+        assert_eq!(parsed[0].generation, Some(RunGeneration::new(2)));
+        assert_eq!(parsed[0].owner_uid, Some(1000));
+        assert_eq!(parsed[1].container_name, "unrelated-app");
+        assert_eq!(parsed[1].state, ContainerRunState::Exited);
+        assert!(!parsed[1].managed_label);
+
+        let inspect_json = serde_json::json!([
+            {
+                "Id": "a".repeat(64),
+                "Name": "/mitibox-env_0123456789abcdef-g2-deadbeef",
+                "State": { "Running": true, "Status": "running" },
+                "Config": {
+                    "Labels": {
+                        "mitibox.managed": "true",
+                        "mitibox.instance_id": "inst_0123456789abcdef",
+                        "mitibox.env_id": "env_0123456789abcdef",
+                        "mitibox.generation": "2",
+                        "mitibox.ownership_token": "own_0123456789abcdef",
+                        "mitibox.owner_uid": "1000"
+                    }
+                }
+            }
+        ]);
+        let insp = parse_podman_inspect_json(&serde_json::to_vec(&inspect_json).unwrap()).unwrap();
+        assert_eq!(insp, parsed[0]);
     }
 }

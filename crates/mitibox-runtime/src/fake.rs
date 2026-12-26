@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
@@ -11,9 +11,34 @@ use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
+};
+use crate::ownership::{
+    ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId, StorageInspection,
+    StorageOwnership, StorageToken,
 };
 use crate::snapshot::validate_ustar_snapshot;
+
+/// Fault injection modes for `FakeRuntime::start_owned_container`.
+#[derive(Debug, Clone)]
+pub enum FakeStartFault {
+    /// Fail start cleanly without leaving a container allocated.
+    FailedCleanedUp(String),
+    /// Fail start leaving state unverified (optionally inserting a running container).
+    Uncertain { reason: String, leave_running: bool },
+}
+
+/// Fault injection modes for `FakeRuntime::stop_and_verify_owned_container`.
+#[derive(Debug, Clone)]
+pub enum FakeStopFault {
+    /// Return error while keeping the container running (simulates unverified exit).
+    FailKeepRunning(String),
+    /// Return error without removing the container (simulates inspect failure).
+    FailUnverified(String),
+}
+
+type StartHook = Arc<dyn Fn(&RunOwnership) -> Result<(), StartContainerError> + Send + Sync>;
+type StopHook = Arc<dyn Fn(&RunOwnership) -> Result<(), ApiError> + Send + Sync>;
 
 /// Configuration for the in-memory `FakeRuntime`.
 #[derive(Debug, Clone)]
@@ -40,6 +65,15 @@ impl Default for FakeRuntimeConfig {
             supported_capabilities: supported,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct FakeStorage {
+    ownership: Option<StorageOwnership>,
+    _snapshot_id: Option<SnapshotId>,
+    files: BTreeMap<String, Vec<u8>>,
+    staging_only: bool,
+    ambiguous_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,19 +117,45 @@ impl FakeEnvRecord {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct FakeState {
     next_seq: u64,
+    container_seq: u64,
     snapshots: BTreeMap<SnapshotId, SnapshotMetadata>,
     snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
     environments: BTreeMap<EnvironmentId, FakeEnvRecord>,
+    storage: BTreeMap<EnvironmentId, FakeStorage>,
+    containers: BTreeMap<String, ObservedContainer>,
+    adopted: BTreeSet<EnvironmentId>,
+    create_fault: Option<String>,
+    start_fault: Option<FakeStartFault>,
+    stop_fault: Option<FakeStopFault>,
+    delete_fault: Option<String>,
+    start_hook: Option<StartHook>,
+    stop_hook: Option<StopHook>,
 }
 
-/// Deterministic in-memory `RuntimeAdapter` that exercises the full MitiBox protocol and daemon
-/// boundary without requiring Podman or any container engine.
+impl std::fmt::Debug for FakeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeState")
+            .field("next_seq", &self.next_seq)
+            .field("container_seq", &self.container_seq)
+            .field("snapshots", &self.snapshots.len())
+            .field("environments", &self.environments.len())
+            .field("storage", &self.storage.len())
+            .field("containers", &self.containers.len())
+            .field("adopted", &self.adopted.len())
+            .finish()
+    }
+}
+
+/// Deterministic in-memory `RuntimeAdapter` that exercises the full MitiBox protocol, daemon
+/// lifecycle persistence, ownership verification, and crash reconciliation without requiring
+/// Podman or any container engine.
 #[derive(Debug)]
 pub struct FakeRuntime {
     config: FakeRuntimeConfig,
+    standalone_instance_id: RuntimeInstanceId,
     state: Mutex<FakeState>,
 }
 
@@ -103,6 +163,7 @@ impl FakeRuntime {
     pub fn new(config: FakeRuntimeConfig) -> Self {
         Self {
             config,
+            standalone_instance_id: RuntimeInstanceId::generate(),
             state: Mutex::new(FakeState::default()),
         }
     }
@@ -164,10 +225,156 @@ impl FakeRuntime {
         Ok(())
     }
 
-    /// Expose the count of created environments for white-box tests verifying duplicate request
-    /// deduplication (never exposed over the wire).
+    /// Expose the count of created environments/provisioned storages for white-box tests.
     pub fn total_created_sequence(&self) -> u64 {
         self.state.lock().expect("fake state lock").next_seq
+    }
+
+    /// Expose the count of containers started for white-box deduplication/concurrency tests.
+    pub fn total_started_containers(&self) -> u64 {
+        self.state.lock().expect("fake state lock").container_seq
+    }
+
+    #[doc(hidden)]
+    pub fn write_simulated_file(
+        &self,
+        env_id: &EnvironmentId,
+        path: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<(), ApiError> {
+        let mut state = self.state.lock().expect("fake state lock");
+        let st = state.storage.get_mut(env_id).ok_or_else(|| {
+            ApiError::new(ErrorCode::NotFound, format!("no storage for '{env_id}'"))
+        })?;
+        st.files.insert(path.into(), bytes);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn read_simulated_file(&self, env_id: &EnvironmentId, path: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .storage
+            .get(env_id)
+            .and_then(|s| s.files.get(path).cloned())
+    }
+
+    #[doc(hidden)]
+    pub fn inject_container(&self, container: ObservedContainer) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .containers
+            .insert(container.container_id.clone(), container);
+    }
+
+    #[doc(hidden)]
+    pub fn remove_container_raw(&self, container_id: &str) -> Option<ObservedContainer> {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .containers
+            .remove(container_id)
+    }
+
+    #[doc(hidden)]
+    pub fn set_container_state(&self, container_id: &str, new_state: ContainerRunState) {
+        if let Some(c) = self
+            .state
+            .lock()
+            .expect("fake state lock")
+            .containers
+            .get_mut(container_id)
+        {
+            c.state = new_state;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn all_containers(&self) -> Vec<ObservedContainer> {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .containers
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn inject_staging_storage(&self, env_id: EnvironmentId) {
+        self.state.lock().expect("fake state lock").storage.insert(
+            env_id,
+            FakeStorage {
+                ownership: None,
+                _snapshot_id: None,
+                files: BTreeMap::new(),
+                staging_only: true,
+                ambiguous_reason: None,
+            },
+        );
+    }
+
+    #[doc(hidden)]
+    pub fn set_storage_ambiguous(&self, env_id: &EnvironmentId, reason: Option<String>) {
+        if let Some(st) = self
+            .state
+            .lock()
+            .expect("fake state lock")
+            .storage
+            .get_mut(env_id)
+        {
+            st.ambiguous_reason = reason;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn storage_exists(&self, env_id: &EnvironmentId) -> bool {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .storage
+            .contains_key(env_id)
+    }
+
+    #[doc(hidden)]
+    pub fn is_adopted(&self, env_id: &EnvironmentId) -> bool {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .adopted
+            .contains(env_id)
+    }
+
+    #[doc(hidden)]
+    pub fn set_create_fault(&self, fault: Option<String>) {
+        self.state.lock().expect("fake state lock").create_fault = fault;
+    }
+
+    #[doc(hidden)]
+    pub fn set_start_fault(&self, fault: Option<FakeStartFault>) {
+        self.state.lock().expect("fake state lock").start_fault = fault;
+    }
+
+    #[doc(hidden)]
+    pub fn set_stop_fault(&self, fault: Option<FakeStopFault>) {
+        self.state.lock().expect("fake state lock").stop_fault = fault;
+    }
+
+    #[doc(hidden)]
+    pub fn set_delete_fault(&self, fault: Option<String>) {
+        self.state.lock().expect("fake state lock").delete_fault = fault;
+    }
+
+    #[doc(hidden)]
+    pub fn set_start_hook(&self, hook: Option<StartHook>) {
+        self.state.lock().expect("fake state lock").start_hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_stop_hook(&self, hook: Option<StopHook>) {
+        self.state.lock().expect("fake state lock").stop_hook = hook;
     }
 }
 
@@ -183,6 +390,12 @@ fn derive_opaque_snapshot_id(digest: &SnapshotDigest) -> SnapshotId {
         .strip_prefix("sha256:")
         .expect("SnapshotDigest always has sha256: prefix");
     SnapshotId::parse(format!("snap_{}", &hex_part[..32])).expect("derived snapshot id is valid")
+}
+
+fn derive_container_id(seq: u64, env_id: &EnvironmentId, gen: RunGeneration) -> String {
+    hex::encode(Sha256::digest(
+        format!("mitibox-fake-ctr-{seq}-{env_id}-{gen}").as_bytes(),
+    ))
 }
 
 impl RuntimeAdapter for FakeRuntime {
@@ -224,6 +437,352 @@ impl RuntimeAdapter for FakeRuntime {
         Ok(meta)
     }
 
+    fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, ApiError> {
+        let state = self.state.lock().expect("fake state lock");
+        Ok(state.snapshots.values().cloned().collect())
+    }
+
+    fn provision_environment_storage(
+        &self,
+        ownership: &StorageOwnership,
+        req: &RuntimeCreateEnv,
+    ) -> Result<SnapshotMetadata, ApiError> {
+        self.require_ready()?;
+        self.require_capability(Capability::LifecycleV1)?;
+        req.resources.validate()?;
+
+        let mut state = self.state.lock().expect("fake state lock");
+        if let Some(reason) = state.create_fault.take() {
+            return Err(ApiError::new(ErrorCode::RuntimeUnavailable, reason));
+        }
+        let snapshot = state
+            .snapshots
+            .get(&req.snapshot_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("snapshot '{}' was not found", req.snapshot_id),
+                )
+            })?;
+        if state.storage.contains_key(&ownership.env_id) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "environment storage already exists",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+
+        state.next_seq += 1;
+        let mut files = BTreeMap::new();
+        files.insert(
+            ".snapshot".to_string(),
+            snapshot.digest.as_str().as_bytes().to_vec(),
+        );
+        state.storage.insert(
+            ownership.env_id.clone(),
+            FakeStorage {
+                ownership: Some(ownership.clone()),
+                _snapshot_id: Some(snapshot.snapshot_id.clone()),
+                files,
+                staging_only: false,
+                ambiguous_reason: None,
+            },
+        );
+        Ok(snapshot)
+    }
+
+    fn inspect_environment_storage(
+        &self,
+        ownership: &StorageOwnership,
+    ) -> Result<StorageInspection, ApiError> {
+        let state = self.state.lock().expect("fake state lock");
+        let Some(st) = state.storage.get(&ownership.env_id) else {
+            return Ok(StorageInspection::Absent);
+        };
+        if let Some(ref reason) = st.ambiguous_reason {
+            return Ok(StorageInspection::Ambiguous {
+                reason: reason.clone(),
+            });
+        }
+        if st.staging_only {
+            return Ok(StorageInspection::StagingOnly);
+        }
+        match &st.ownership {
+            Some(existing) if existing == ownership => Ok(StorageInspection::VerifiedOwned),
+            Some(_) => Ok(StorageInspection::Ambiguous {
+                reason: "storage ownership marker does not match expected record".to_string(),
+            }),
+            None => Ok(StorageInspection::Ambiguous {
+                reason: "storage ownership marker is missing".to_string(),
+            }),
+        }
+    }
+
+    fn cleanup_staging_storage(&self, env_id: &EnvironmentId) -> Result<(), ApiError> {
+        let mut state = self.state.lock().expect("fake state lock");
+        if let Some(st) = state.storage.get(env_id) {
+            if st.staging_only && st.ambiguous_reason.is_none() {
+                state.storage.remove(env_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_environment_storage(&self, ownership: &StorageOwnership) -> Result<(), ApiError> {
+        self.require_ready()?;
+        let mut state = self.state.lock().expect("fake state lock");
+        if let Some(reason) = state.delete_fault.take() {
+            return Err(ApiError::new(ErrorCode::RuntimeUnavailable, reason));
+        }
+        let Some(st) = state.storage.get(&ownership.env_id) else {
+            return Ok(());
+        };
+        if let Some(ref reason) = st.ambiguous_reason {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "refusing to delete environment storage with ambiguous ownership: {reason}"
+                ),
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if st.staging_only {
+            state.storage.remove(&ownership.env_id);
+            return Ok(());
+        }
+        if st.ownership.as_ref() != Some(ownership) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to delete environment storage with mismatched ownership",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        state.storage.remove(&ownership.env_id);
+        state.adopted.remove(&ownership.env_id);
+        Ok(())
+    }
+
+    fn start_owned_container(
+        &self,
+        ownership: &RunOwnership,
+        _resources: &ResourceProfile,
+    ) -> Result<String, StartContainerError> {
+        if let Err(e) = self.require_ready() {
+            return Err(StartContainerError::FailedCleanedUp(e));
+        }
+        if let Err(e) = self.require_capability(Capability::LifecycleV1) {
+            return Err(StartContainerError::FailedCleanedUp(e));
+        }
+
+        let hook = self.state.lock().expect("fake state lock").start_hook.clone();
+        if let Some(h) = hook {
+            h(ownership)?;
+        }
+
+        let mut state = self.state.lock().expect("fake state lock");
+        if let Some(st) = state.storage.get(&ownership.env_id) {
+            if st.ambiguous_reason.is_some() || st.staging_only {
+                return Err(StartContainerError::FailedCleanedUp(
+                    ApiError::new(
+                        ErrorCode::Conflict,
+                        "environment storage ownership is ambiguous",
+                    )
+                    .with_detail("ownership_status", "ambiguous"),
+                ));
+            }
+        } else {
+            return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                ErrorCode::NotFound,
+                "environment storage not found",
+            )));
+        }
+
+        if let Some(fault) = state.start_fault.take() {
+            return match fault {
+                FakeStartFault::FailedCleanedUp(msg) => Err(StartContainerError::FailedCleanedUp(
+                    ApiError::new(ErrorCode::RuntimeUnavailable, msg),
+                )),
+                FakeStartFault::Uncertain {
+                    reason,
+                    leave_running,
+                } => {
+                    if leave_running {
+                        state.container_seq += 1;
+                        let cid = derive_container_id(
+                            state.container_seq,
+                            &ownership.env_id,
+                            ownership.generation,
+                        );
+                        state.containers.insert(
+                            cid.clone(),
+                            ObservedContainer {
+                                container_id: cid,
+                                container_name: ownership.container_name.clone(),
+                                state: ContainerRunState::Running,
+                                managed_label: true,
+                                instance_id: Some(ownership.instance_id.as_str().to_string()),
+                                env_id: Some(ownership.env_id.as_str().to_string()),
+                                generation: Some(ownership.generation),
+                                ownership_token: Some(
+                                    ownership.ownership_token.as_str().to_string(),
+                                ),
+                                owner_uid: Some(ownership.owner_uid),
+                            },
+                        );
+                    }
+                    Err(StartContainerError::Uncertain {
+                        reason: reason.clone(),
+                        error: ApiError::new(ErrorCode::RuntimeUnavailable, reason),
+                    })
+                }
+            };
+        }
+
+        state.container_seq += 1;
+        let cid = derive_container_id(state.container_seq, &ownership.env_id, ownership.generation);
+        state.containers.insert(
+            cid.clone(),
+            ObservedContainer {
+                container_id: cid.clone(),
+                container_name: ownership.container_name.clone(),
+                state: ContainerRunState::Running,
+                managed_label: true,
+                instance_id: Some(ownership.instance_id.as_str().to_string()),
+                env_id: Some(ownership.env_id.as_str().to_string()),
+                generation: Some(ownership.generation),
+                ownership_token: Some(ownership.ownership_token.as_str().to_string()),
+                owner_uid: Some(ownership.owner_uid),
+            },
+        );
+        Ok(cid)
+    }
+
+    fn adopt_running_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        let mut state = self.state.lock().expect("fake state lock");
+        let found = state
+            .containers
+            .values()
+            .find(|c| {
+                ownership
+                    .container_id
+                    .as_deref()
+                    .is_some_and(|cid| c.container_id == cid)
+                    || c.container_name == ownership.container_name
+            })
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    "running container not found for adoption",
+                )
+            })?;
+        if !ownership.matches(&found) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to adopt container with mismatched ownership",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if found.state != ContainerRunState::Running {
+            return Err(ApiError::new(
+                ErrorCode::InvalidStateTransition,
+                "container is not running",
+            ));
+        }
+        state.adopted.insert(ownership.env_id.clone());
+        Ok(())
+    }
+
+    fn stop_and_verify_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        self.require_ready()?;
+        let hook = self.state.lock().expect("fake state lock").stop_hook.clone();
+        if let Some(h) = hook {
+            h(ownership)?;
+        }
+
+        let mut state = self.state.lock().expect("fake state lock");
+        let found_id = state
+            .containers
+            .values()
+            .find(|c| {
+                ownership
+                    .container_id
+                    .as_deref()
+                    .is_some_and(|cid| c.container_id == cid)
+                    || c.container_name == ownership.container_name
+            })
+            .map(|c| c.container_id.clone())
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::NotFound, "owned container not found during stop")
+            })?;
+        let obs = state.containers[&found_id].clone();
+        if !ownership.matches(&obs) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to stop container with mismatched ownership",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if let Some(fault) = state.stop_fault.take() {
+            return match fault {
+                FakeStopFault::FailKeepRunning(msg) => {
+                    Err(ApiError::new(ErrorCode::RuntimeUnavailable, msg))
+                }
+                FakeStopFault::FailUnverified(msg) => {
+                    Err(ApiError::new(ErrorCode::RuntimeUnavailable, msg))
+                }
+            };
+        }
+        state.containers.remove(&found_id);
+        state.adopted.remove(&ownership.env_id);
+        Ok(())
+    }
+
+    fn cleanup_exited_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        let mut state = self.state.lock().expect("fake state lock");
+        let Some(found_id) = state
+            .containers
+            .values()
+            .find(|c| {
+                ownership
+                    .container_id
+                    .as_deref()
+                    .is_some_and(|cid| c.container_id == cid)
+                    || c.container_name == ownership.container_name
+            })
+            .map(|c| c.container_id.clone())
+        else {
+            return Ok(());
+        };
+        let obs = state.containers[&found_id].clone();
+        if !ownership.matches(&obs) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to clean up container with mismatched ownership",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if obs.state == ContainerRunState::Running {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to remove running container as exited",
+            ));
+        }
+        state.containers.remove(&found_id);
+        state.adopted.remove(&ownership.env_id);
+        Ok(())
+    }
+
+    fn cleanup_environment_mount(&self, _env_id: &EnvironmentId) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn observe_containers(&self) -> Result<Vec<ObservedContainer>, ApiError> {
+        let state = self.state.lock().expect("fake state lock");
+        Ok(state.containers.values().cloned().collect())
+    }
+
     fn create_environment(&self, req: RuntimeCreateEnv) -> Result<EnvironmentDetail, ApiError> {
         self.require_ready()?;
         self.require_capability(Capability::LifecycleV1)?;
@@ -238,12 +797,16 @@ impl RuntimeAdapter for FakeRuntime {
                 ),
             ));
         }
-        let snapshot = state.snapshots.get(&req.snapshot_id).cloned().ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::NotFound,
-                format!("snapshot '{}' was not found", req.snapshot_id),
-            )
-        })?;
+        let snapshot = state
+            .snapshots
+            .get(&req.snapshot_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("snapshot '{}' was not found", req.snapshot_id),
+                )
+            })?;
 
         state.next_seq += 1;
         let seq = state.next_seq;
@@ -254,7 +817,7 @@ impl RuntimeAdapter for FakeRuntime {
             // nothing leaks over the wire.
             _private_backend_handle: format!("podman-internal-secret-handle-{seq:08x}"),
             name: req.name,
-            snapshot_id: snapshot.snapshot_id,
+            snapshot_id: snapshot.snapshot_id.clone(),
             snapshot_digest: snapshot.digest,
             state: EnvironmentState::Stopped,
             run_generation: RunGeneration::NEVER_STARTED,
@@ -262,6 +825,21 @@ impl RuntimeAdapter for FakeRuntime {
             declared_services: req.declared_services,
         };
         let detail = record.to_detail();
+        state.storage.insert(
+            env_id.clone(),
+            FakeStorage {
+                ownership: Some(StorageOwnership {
+                    instance_id: self.standalone_instance_id.clone(),
+                    env_id: env_id.clone(),
+                    storage_token: StorageToken::generate(),
+                    owner_uid: 0,
+                }),
+                _snapshot_id: Some(snapshot.snapshot_id),
+                files: BTreeMap::new(),
+                staging_only: false,
+                ambiguous_reason: None,
+            },
+        );
         state.environments.insert(env_id, record);
         Ok(detail)
     }
@@ -269,7 +847,11 @@ impl RuntimeAdapter for FakeRuntime {
     fn list_environments(&self) -> Result<Vec<EnvironmentSummary>, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
         let state = self.state.lock().expect("fake state lock");
-        Ok(state.environments.values().map(FakeEnvRecord::to_summary).collect())
+        Ok(state
+            .environments
+            .values()
+            .map(FakeEnvRecord::to_summary)
+            .collect())
     }
 
     fn inspect_environment(&self, env_id: &EnvironmentId) -> Result<EnvironmentDetail, ApiError> {
@@ -403,6 +985,7 @@ impl RuntimeAdapter for FakeRuntime {
         }
 
         state.environments.remove(env_id);
+        state.storage.remove(env_id);
         Ok(())
     }
 

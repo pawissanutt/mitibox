@@ -7,15 +7,17 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString, OsStr};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::mem;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 /// Fixed metadata charge per directory entry (file, directory, or symlink) so an environment
 /// cannot exhaust host inodes/blocks using millions of zero-byte entries.
@@ -817,9 +819,80 @@ pub fn probe_fuse_mount(probe_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Persisted process identity for a detached `mitibox-quotafs` helper so a restarted daemon can
+/// verify PID reuse safety before sending termination signals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaFsMeta {
+    pub pid: u32,
+    pub start_time_ticks: u64,
+    pub mountpoint: String,
+}
+
+/// Options controlling `mitibox-quotafs` lifetime and metadata persistence.
+#[derive(Debug, Clone, Default)]
+pub struct QuotaFsOptions {
+    /// When true, ignore stdin EOF so the mount stays alive across daemon shutdown/restart.
+    pub persist: bool,
+    /// Optional metadata file path written atomically (`0600`) after `mount(2)` succeeds and
+    /// before emitting `READY\n`.
+    pub pid_file: Option<PathBuf>,
+}
+
+/// Parse field 22 (`starttime` in clock ticks since boot) from `/proc/<pid>/stat`,
+/// correctly handling process names (`comm`) containing spaces or parentheses.
+pub fn parse_proc_stat_starttime(stat_contents: &str) -> Option<u64> {
+    let close_paren = stat_contents.rfind(')')?;
+    let rest = stat_contents.get(close_paren + 1..)?;
+    // Fields after `(comm)` start at field 3 (`state` = index 0), so field 22 is index 19.
+    rest.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Read field 22 (`starttime`) from `/proc/<pid>/stat` for a live process.
+pub fn read_proc_starttime(pid: u32) -> Option<u64> {
+    let contents = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_starttime(&contents)
+}
+
+fn write_quotafs_meta_atomic(path: &Path, meta: &QuotaFsMeta) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "quotafs pid-file has no parent directory".to_string())?;
+    let tmp = parent.join(format!(".quotafs-meta.tmp.{}", std::process::id()));
+    let encoded = serde_json::to_vec(meta)
+        .map_err(|e| format!("failed to encode quotafs metadata: {e}"))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("failed to create temp quotafs metadata file: {e}"))?;
+    if let Err(e) = file.write_all(&encoded).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write quotafs metadata file: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to commit quotafs metadata file: {e}"));
+    }
+    Ok(())
+}
+
 /// Mount `backing_dir` at `mountpoint` enforcing `budget_bytes`, emit `READY\n` on stdout,
 /// and serve FUSE requests until EOF on stdin, `SIGTERM`/`SIGINT`, or kernel unmount.
 pub fn run_quotafs(backing_dir: &Path, mountpoint: &Path, budget_bytes: u64) -> Result<(), String> {
+    run_quotafs_with_options(backing_dir, mountpoint, budget_bytes, &QuotaFsOptions::default())
+}
+
+/// Mount `backing_dir` at `mountpoint` enforcing `budget_bytes` with explicit persistence and
+/// PID metadata options.
+pub fn run_quotafs_with_options(
+    backing_dir: &Path,
+    mountpoint: &Path,
+    budget_bytes: u64,
+    opts: &QuotaFsOptions,
+) -> Result<(), String> {
     if budget_bytes == 0 {
         return Err("budget_bytes must be > 0".to_string());
     }
@@ -852,10 +925,12 @@ pub fn run_quotafs(backing_dir: &Path, mountpoint: &Path, budget_bytes: u64) -> 
         format!("failed to stat backing root: errno {errno}")
     })?;
 
-    // SAFETY: install async-signal-safe shutdown handlers.
+    // SAFETY: install async-signal-safe shutdown handlers and ignore SIGPIPE so a detached
+    // persistent helper survives daemon stdout closure.
     unsafe {
         libc::signal(libc::SIGTERM, handle_shutdown_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, handle_shutdown_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
     // SAFETY: open `/dev/fuse`.
@@ -867,10 +942,10 @@ pub fn run_quotafs(backing_dir: &Path, mountpoint: &Path, budget_bytes: u64) -> 
         return Err(format!("failed to open /dev/fuse: {}", io::Error::last_os_error()));
     }
 
-    let opts = format!(
+    let opts_str = format!(
         "fd={fuse_fd},rootmode=040000,user_id=0,group_id=0,allow_other,default_permissions"
     );
-    let opts_cstr = CString::new(opts).expect("mount options contain no NUL");
+    let opts_cstr = CString::new(opts_str).expect("mount options contain no NUL");
     // SAFETY: valid C strings and open `/dev/fuse` fd.
     let rc = unsafe {
         libc::mount(
@@ -892,16 +967,40 @@ pub fn run_quotafs(backing_dir: &Path, mountpoint: &Path, budget_bytes: u64) -> 
 
     let mut server = QuotaFsServer::new(fuse_fd, root_fd, root_st.st_ino, quota);
 
-    // Signal readiness to parent daemon only after mount(2) succeeded.
-    {
-        let mut stdout = io::stdout().lock();
-        if let Err(err) = stdout.write_all(b"READY\n").and_then(|_| stdout.flush()) {
+    if let Some(ref pid_file) = opts.pid_file {
+        let pid = std::process::id();
+        let start_time_ticks = match read_proc_starttime(pid) {
+            Some(t) => t,
+            None => {
+                server.cleanup_and_unmount(&mnt_cstr);
+                return Err("failed to read /proc/self/stat starttime for quotafs metadata".to_string());
+            }
+        };
+        let meta = QuotaFsMeta {
+            pid,
+            start_time_ticks,
+            mountpoint: mountpoint.to_string_lossy().into_owned(),
+        };
+        if let Err(err) = write_quotafs_meta_atomic(pid_file, &meta) {
             server.cleanup_and_unmount(&mnt_cstr);
-            return Err(format!("failed to write READY signal: {err}"));
+            return Err(err);
         }
     }
 
-    server.serve_loop();
+    // Signal readiness to parent daemon only after mount(2) and metadata commit succeeded.
+    {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(b"READY\n").and_then(|_| stdout.flush());
+        if !opts.persist {
+            // In non-persistent mode, failing to notify the parent must abort cleanly.
+            if let Err(err) = stdout.flush() {
+                server.cleanup_and_unmount(&mnt_cstr);
+                return Err(format!("failed to write READY signal: {err}"));
+            }
+        }
+    }
+
+    server.serve_loop(!opts.persist);
     server.cleanup_and_unmount(&mnt_cstr);
     Ok(())
 }
@@ -949,7 +1048,7 @@ impl QuotaFsServer {
         }
     }
 
-    fn serve_loop(&mut self) {
+    fn serve_loop(&mut self, watch_stdin: bool) {
         let mut buf = vec![0u8; FUSE_READ_BUF_SIZE];
         let mut pfds = [
             libc::pollfd {
@@ -963,12 +1062,13 @@ impl QuotaFsServer {
                 revents: 0,
             },
         ];
+        let nfds: libc::nfds_t = if watch_stdin { 2 } else { 1 };
 
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             pfds[0].revents = 0;
             pfds[1].revents = 0;
-            // SAFETY: valid pollfd array of length 2.
-            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 250) };
+            // SAFETY: valid pollfd array with length `nfds <= 2`.
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 250) };
             if ready < 0 {
                 let errno = last_errno();
                 if errno == libc::EINTR {
@@ -979,21 +1079,23 @@ impl QuotaFsServer {
             if ready == 0 {
                 continue;
             }
-            if pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                break;
-            }
-            if pfds[1].revents & libc::POLLIN != 0 {
-                let mut drain = [0u8; 64];
-                // SAFETY: reading from stdin to detect EOF (parent closed pipe).
-                let n = unsafe {
-                    libc::read(
-                        libc::STDIN_FILENO,
-                        drain.as_mut_ptr() as *mut libc::c_void,
-                        drain.len(),
-                    )
-                };
-                if n <= 0 {
+            if watch_stdin {
+                if pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                     break;
+                }
+                if pfds[1].revents & libc::POLLIN != 0 {
+                    let mut drain = [0u8; 64];
+                    // SAFETY: reading from stdin to detect EOF (parent closed pipe).
+                    let n = unsafe {
+                        libc::read(
+                            libc::STDIN_FILENO,
+                            drain.as_mut_ptr() as *mut libc::c_void,
+                            drain.len(),
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
                 }
             }
             if pfds[0].revents & libc::POLLIN != 0 {
@@ -2301,5 +2403,13 @@ mod tests {
         assert_eq!(mem::size_of::<FuseSetattrIn>(), 88);
         assert_eq!(mem::size_of::<FuseKstatfs>(), 80);
         assert_eq!(mem::size_of::<FuseDirent>(), 24);
+    }
+
+    #[test]
+    fn parse_proc_stat_starttime_handles_spaces_and_parens() {
+        let sample = "42 (my (weird) proc) S 1 42 42 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345 100";
+        assert_eq!(parse_proc_stat_starttime(sample), Some(987654));
+        assert_eq!(parse_proc_stat_starttime("malformed"), None);
+        assert!(read_proc_starttime(std::process::id()).is_some());
     }
 }

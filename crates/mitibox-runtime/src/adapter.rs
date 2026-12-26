@@ -1,9 +1,24 @@
+use std::path::Path;
+
 use mitibox_protocol::{
     ApiError, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail, EnvironmentId,
     EnvironmentSummary, ResourceProfile, RunGeneration, RuntimeHealth, ServiceInfo,
     ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest, SnapshotFormat, SnapshotId,
     SnapshotMetadata,
 };
+
+use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
+
+/// Failure outcome from `RuntimeAdapter::start_owned_container`.
+#[derive(Debug, Clone)]
+pub enum StartContainerError {
+    /// Start failed, and the runtime verified that no container or mount remains allocated.
+    /// The daemon may safely roll back to `Stopped` and release reserved host capacity.
+    FailedCleanedUp(ApiError),
+    /// Start failed and cleanup or container exit could not be verified.
+    /// The daemon MUST mark the environment `Uncertain` and keep host capacity reserved.
+    Uncertain { reason: String, error: ApiError },
+}
 
 /// Static and dynamic metadata exposed by a runtime adapter to the daemon.
 ///
@@ -83,9 +98,58 @@ pub struct RuntimeServiceStreamHandle {
 pub trait RuntimeAdapter: Send + Sync {
     fn info(&self) -> RuntimeInfo;
 
+    /// Optional private persistent state directory backing this runtime adapter.
+    fn state_dir(&self) -> Option<&Path> {
+        None
+    }
+
     fn import_snapshot(&self, req: RuntimeImportSnapshot) -> Result<SnapshotMetadata, ApiError>;
 
+    /// Return metadata for all snapshots persisted by this runtime backend.
+    fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, ApiError>;
+
     fn create_environment(&self, req: RuntimeCreateEnv) -> Result<EnvironmentDetail, ApiError>;
+
+    /// Provision private environment storage bound to `ownership` and extract the snapshot once.
+    fn provision_environment_storage(
+        &self,
+        ownership: &StorageOwnership,
+        req: &RuntimeCreateEnv,
+    ) -> Result<SnapshotMetadata, ApiError>;
+
+    /// Inspect environment storage ownership without following symlinks.
+    fn inspect_environment_storage(
+        &self,
+        ownership: &StorageOwnership,
+    ) -> Result<StorageInspection, ApiError>;
+
+    /// Clean up uncommitted staging storage for `env_id` after verifying it is not a symlink.
+    fn cleanup_staging_storage(&self, env_id: &EnvironmentId) -> Result<(), ApiError>;
+
+    /// Re-verify exact storage ownership and remove only owned private storage for `env_id`.
+    fn remove_environment_storage(&self, ownership: &StorageOwnership) -> Result<(), ApiError>;
+
+    /// Start a container carrying full `ownership` labels and return its runtime container ID.
+    fn start_owned_container(
+        &self,
+        ownership: &RunOwnership,
+        resources: &ResourceProfile,
+    ) -> Result<String, StartContainerError>;
+
+    /// Register an already-running container as active after verifying exact `ownership`.
+    fn adopt_running_container(&self, ownership: &RunOwnership) -> Result<(), ApiError>;
+
+    /// Stop an exactly verified owned container, wait for verified exit, and clean up its mount.
+    fn stop_and_verify_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError>;
+
+    /// Remove an already-exited container after verifying exact `ownership`, and clean up its mount.
+    fn cleanup_exited_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError>;
+
+    /// Clean up any lingering quota mount helper for `env_id`.
+    fn cleanup_environment_mount(&self, env_id: &EnvironmentId) -> Result<(), ApiError>;
+
+    /// Observe all containers known to the local runtime backend for reconciliation.
+    fn observe_containers(&self) -> Result<Vec<ObservedContainer>, ApiError>;
 
     fn list_environments(&self) -> Result<Vec<EnvironmentSummary>, ApiError>;
 

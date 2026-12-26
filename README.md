@@ -6,9 +6,9 @@ MitiBox is a standalone local development service for Linux. Its target test is 
 
 - [`crates/mitibox-protocol`](crates/mitibox-protocol): Versioned wire protocol (`v1.0`), 9-byte binary framing, opaque identifiers, resource profiles, capabilities, and typed errors (zero runtime or Kithyard dependencies).
 - [`crates/mitibox-runtime`](crates/mitibox-runtime): `RuntimeAdapter` trait boundary, bounded `mitibox.snapshot.v1` (`ustar`) archive validator/packer/safe extractor, pure-Rust `mitibox-quotafs` FUSE3 quota daemon, rootless Linux `PodmanRuntime`, and deterministic in-memory `FakeRuntime`.
-- [`crates/mitibox-daemon`](crates/mitibox-daemon): Local Unix-socket daemon library and `mitiboxd` binary with `0700`/`0600` permissions, `SO_PEERCRED` same-user checks, lockfile-guarded stale-socket recovery, and zero TCP listeners.
-- [`crates/mitibox-client`](crates/mitibox-client): Typed async Rust client (`MitiBoxClient`) for local Unix-socket negotiation and operations.
-- [`crates/mitibox-cli`](crates/mitibox-cli): Minimal standalone `mitibox` CLI built over `mitibox-client` (with optional resource budget flags on `env create`).
+- [`crates/mitibox-daemon`](crates/mitibox-daemon): Local Unix-socket daemon library and `mitiboxd` binary with `0700`/`0600` permissions, `SO_PEERCRED` same-user checks, lockfile-guarded stale-socket recovery, atomic durable lifecycle state (`<state_dir>/daemon/state.json`), bounded host capacity reservation, ownership verification, active access invalidation, startup crash reconciliation, and zero TCP listeners.
+- [`crates/mitibox-client`](crates/mitibox-client): Typed async Rust client (`MitiBoxClient`) for local Unix-socket negotiation and operations (including `resume_environment`).
+- [`crates/mitibox-cli`](crates/mitibox-cli): Minimal standalone `mitibox` CLI built over `mitibox-client` (with optional resource budget flags on `env create`, `env resume`, and recovery display on `env inspect`).
 - [`docs/api-v1.md`](docs/api-v1.md): Full versioned API specification, stream semantics, snapshot format, and downstream client contract pinning guide.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman runtime, Linux storage quota architecture, minimum supported setup, and live verification guide.
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
@@ -43,6 +43,9 @@ cargo test -p mitibox-daemon --lib
 
 # Golden protocol fixtures (compatibility, version mismatch, malformed inputs, duplicates, cancellation)
 cargo test -p mitibox-daemon --test protocol_fixtures
+
+# Durable lifecycle transitions, capacity reservation, access invalidation, lost replies, and crash reconciliation
+cargo test -p mitibox-daemon --test lifecycle_recovery
 
 # End-to-end minimal CLI smoke test against mitibox-daemon + FakeRuntime
 cargo test -p mitibox-cli --test cli_smoke
