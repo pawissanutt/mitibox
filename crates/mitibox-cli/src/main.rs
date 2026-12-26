@@ -2,6 +2,7 @@ mod error;
 mod service_cmd;
 mod shell_cmd;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,15 +11,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mitibox_client::MitiBoxClient;
 use mitibox_protocol::{
-    CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentProfile, EnvironmentState,
-    OperationId, ProjectId, ResourceProfile, RunGeneration, RustCompilerCacheMode, RustDepBundleId,
-    RustEnvironmentConfig, SnapshotFormat, SnapshotId, TrustBoundaryId,
+    CowMechanism, CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentProfile,
+    EnvironmentState, OperationId, ProjectId, ResourceProfile, RunGeneration,
+    RustCompilerCacheMode, RustDepBundleId, RustEnvironmentConfig, RustWarmBuildSettings,
+    RustWarmSeedConfig, RustWarmSeedId, RustWarmSeedMode, SnapshotDigest, SnapshotFormat,
+    SnapshotId, SnapshotLimits, TrustBoundaryId,
 };
 use mitibox_runtime::{
-    list_rust_dep_bundles, pack_directory_snapshot, prepare_rust_dependency_bundle,
-    probe_rust_image_toolchain, seed_rust_compiler_cache_in_podman, verify_rust_dep_bundle,
-    CacheNamespaceScope, CompilerCacheBackend, MediatedRustcCacheBackend, PinnedImageRef,
-    PrepareRustDepsRequest, RustDependencyPolicy, SeedRustCacheRequest,
+    build_rust_warm_seed, inspect_rust_warm_seed, list_rust_dep_bundles, list_rust_warm_seeds,
+    pack_directory_snapshot, prepare_rust_dependency_bundle, probe_rust_image_toolchain,
+    seed_rust_compiler_cache_in_podman, verify_rust_dep_bundle, verify_rust_warm_seed_integrity,
+    BuildRustWarmSeedRequest, CacheNamespaceScope, CompilerCacheBackend,
+    MediatedRustcCacheBackend, PinnedImageRef, PrepareRustDepsRequest, RustDependencyPolicy,
+    SeedRustCacheRequest,
 };
 
 use crate::error::format_client_error;
@@ -102,8 +107,103 @@ enum ProfileArg {
     RustShell,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WarmSeedModeArg {
+    FallbackToPrivate,
+    Require,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CowMechanismArg {
+    Reflink,
+    KernelOverlay,
+}
+
+#[derive(Debug, Subcommand)]
+enum RustSeedAction {
+    /// Build and atomically publish an immutable trusted warm Cargo seed outside the guest.
+    Build {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long, default_value = "local-trusted")]
+        trust_boundary: String,
+        #[arg(long)]
+        dep_bundle: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long)]
+        base_rev: Option<String>,
+        #[arg(long, default_value = "dev")]
+        cargo_profile: String,
+        #[arg(long = "feature")]
+        features: Vec<String>,
+        #[arg(long)]
+        all_features: bool,
+        #[arg(long)]
+        no_default_features: bool,
+        #[arg(long)]
+        rustflags: Option<String>,
+        #[arg(long = "build-env")]
+        build_env: Vec<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, default_value_t = 1000)]
+        cpu_millicores: u32,
+        #[arg(long, default_value_t = 512)]
+        memory_mib: u32,
+        #[arg(long, default_value_t = 64)]
+        pids_max: u32,
+        #[arg(long, default_value_t = 512)]
+        writable_disk_mib: u32,
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, default_value = "podman")]
+        podman_bin: PathBuf,
+        #[arg(long, env = "MITIBOX_QUOTAFS_BIN")]
+        quotafs_bin: Option<PathBuf>,
+    },
+    /// List published immutable warm Cargo seeds.
+    List {
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Inspect one published warm Cargo seed manifest.
+    Inspect {
+        #[arg(long)]
+        seed: String,
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Verify full SHA-256 tree integrity and outer immutability of a warm Cargo seed.
+    Verify {
+        #[arg(long)]
+        seed: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long, default_value = "local-trusted")]
+        trust_boundary: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long)]
+        dep_bundle: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, default_value = "podman")]
+        podman_bin: PathBuf,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum RustAction {
+    /// Manage versioned, immutable trusted warm Cargo build seeds.
+    Seed {
+        #[command(subcommand)]
+        action: RustSeedAction,
+    },
     /// Prepare an immutable, checksum-verified Rust dependency bundle on the trusted host path.
     Prepare {
         /// Path to the locked Rust project directory (must contain Cargo.toml and Cargo.lock).
@@ -334,6 +434,39 @@ struct EnvCreateArgs {
     /// Enable the opt-in host-mediated read-only Rust compiler result cache (`rust-shell` only).
     #[arg(long, default_value_t = false)]
     rust_compiler_cache: bool,
+    /// Optional trusted warm Cargo seed ID (`rseed_...`) to clone via copy-on-write.
+    #[arg(long)]
+    rust_warm_seed: Option<String>,
+    /// Fallback or refuse mode when warm seed validation or CoW storage fails.
+    #[arg(long, value_enum, default_value_t = WarmSeedModeArg::FallbackToPrivate)]
+    rust_warm_seed_mode: WarmSeedModeArg,
+    /// Optional expected base snapshot digest (`sha256:...`) verified against the warm seed.
+    #[arg(long)]
+    rust_base_digest: Option<String>,
+    /// Optional expected base revision string verified against the warm seed.
+    #[arg(long)]
+    rust_base_rev: Option<String>,
+    /// Optional Cargo profile verified against the warm seed (default `dev` when settings passed).
+    #[arg(long)]
+    rust_cargo_profile: Option<String>,
+    /// Optional Cargo features verified against the warm seed (repeatable).
+    #[arg(long = "rust-feature")]
+    rust_features: Vec<String>,
+    /// Verify `--all-features` against the warm seed.
+    #[arg(long)]
+    rust_all_features: bool,
+    /// Verify `--no-default-features` against the warm seed.
+    #[arg(long)]
+    rust_no_default_features: bool,
+    /// Optional RUSTFLAGS verified against the warm seed.
+    #[arg(long)]
+    rust_flags: Option<String>,
+    /// Optional build environment `KEY=VALUE` verified against the warm seed (repeatable).
+    #[arg(long = "rust-build-env")]
+    rust_build_env: Vec<String>,
+    /// Require a specific copy-on-write mechanism (`reflink` or `kernel-overlay`).
+    #[arg(long, value_enum)]
+    rust_require_cow: Option<CowMechanismArg>,
     /// Declare an internal loopback service port as `<name>:<port>` (repeatable).
     #[arg(long = "service")]
     services: Vec<String>,
@@ -729,6 +862,30 @@ async fn run(cli: Cli) -> Result<i32, String> {
                             rust.internal_paths.cargo_config_path,
                             rust.internal_paths.rustup_home
                         );
+                        if let Some(ref ws) = rust.warm_seed {
+                            println!(
+                                "warm_seed:  seed={} outcome={:?} mode={:?} cow={:?} fs={} unchanged={} modified={} added={} deleted={} seed_alloc={}B delta_alloc={}B private_target={}",
+                                ws.seed_id,
+                                ws.outcome,
+                                ws.mode,
+                                ws.cow_mechanism,
+                                ws.backing_filesystem,
+                                ws.unchanged_files,
+                                ws.modified_files,
+                                ws.added_files,
+                                ws.deleted_files,
+                                ws.seed_allocated_bytes,
+                                ws.clone_initial_allocated_bytes,
+                                ws.private_target_verified
+                            );
+                            if let Some(ref reason) = ws.fallback_reason {
+                                println!(
+                                    "warm_fallback: reason={} detail={}",
+                                    reason,
+                                    ws.fallback_detail.as_deref().unwrap_or("")
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(0)
@@ -746,6 +903,17 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     rust_toolchain,
                     rust_target,
                     rust_compiler_cache,
+                    rust_warm_seed,
+                    rust_warm_seed_mode,
+                    rust_base_digest,
+                    rust_base_rev,
+                    rust_cargo_profile,
+                    rust_features,
+                    rust_all_features,
+                    rust_no_default_features,
+                    rust_flags,
+                    rust_build_env,
+                    rust_require_cow,
                     services,
                     cpu_millicores,
                     memory_mib,
@@ -818,6 +986,12 @@ async fn run(cli: Cli) -> Result<i32, String> {
                                     .to_string(),
                             );
                         }
+                        if rust_warm_seed.is_some() {
+                            return Err(
+                                "--rust-warm-seed is only valid with --profile rust-shell"
+                                    .to_string(),
+                            );
+                        }
                         (EnvironmentProfile::NodeShell, None)
                     }
                     ProfileArg::RustShell => {
@@ -838,6 +1012,63 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         } else {
                             RustCompilerCacheMode::Off
                         };
+                        let warm_seed = match rust_warm_seed {
+                            Some(raw_seed) => {
+                                let seed_id =
+                                    RustWarmSeedId::parse(raw_seed).map_err(|e| e.to_string())?;
+                                let mode = match rust_warm_seed_mode {
+                                    WarmSeedModeArg::FallbackToPrivate => {
+                                        RustWarmSeedMode::FallbackToPrivate
+                                    }
+                                    WarmSeedModeArg::Require => RustWarmSeedMode::Require,
+                                };
+                                let expected_base_snapshot_digest = match rust_base_digest {
+                                    Some(raw) => Some(
+                                        SnapshotDigest::parse(raw).map_err(|e| e.to_string())?,
+                                    ),
+                                    None => None,
+                                };
+                                let require_cow_mechanism = rust_require_cow.map(|c| match c {
+                                    CowMechanismArg::Reflink => CowMechanism::Reflink,
+                                    CowMechanismArg::KernelOverlay => CowMechanism::KernelOverlay,
+                                });
+                                let has_settings = rust_cargo_profile.is_some()
+                                    || !rust_features.is_empty()
+                                    || rust_all_features
+                                    || rust_no_default_features
+                                    || rust_flags.is_some()
+                                    || !rust_build_env.is_empty();
+                                let build_settings = if has_settings {
+                                    let target = rust_target.clone().ok_or_else(|| {
+                                        "--rust-target is required when specifying warm-seed build settings flags"
+                                            .to_string()
+                                    })?;
+                                    let mut settings =
+                                        RustWarmBuildSettings::default_for_target(target);
+                                    if let Some(p) = rust_cargo_profile {
+                                        settings.cargo_profile = p;
+                                    }
+                                    settings.features = rust_features;
+                                    settings.all_features = rust_all_features;
+                                    settings.no_default_features = rust_no_default_features;
+                                    settings.rustflags = rust_flags;
+                                    settings.build_env = parse_build_env_pairs(&rust_build_env)?;
+                                    settings.validate().map_err(|e| e.to_string())?;
+                                    Some(settings)
+                                } else {
+                                    None
+                                };
+                                Some(Box::new(RustWarmSeedConfig {
+                                    seed_id,
+                                    mode,
+                                    expected_base_snapshot_digest,
+                                    expected_base_revision: rust_base_rev,
+                                    build_settings,
+                                    require_cow_mechanism,
+                                }))
+                            }
+                            None => None,
+                        };
                         (
                             EnvironmentProfile::RustShell,
                             Some(RustEnvironmentConfig {
@@ -847,6 +1078,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                                 toolchain: rust_toolchain,
                                 target: rust_target,
                                 compiler_cache,
+                                warm_seed,
                             }),
                         )
                     }
@@ -1002,8 +1234,249 @@ async fn run(cli: Cli) -> Result<i32, String> {
     }
 }
 
+fn parse_build_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for item in pairs {
+        let (k, v) = item
+            .split_once('=')
+            .ok_or_else(|| format!("invalid build env '{item}': expected KEY=VALUE"))?;
+        map.insert(k.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
 fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), String> {
     match action {
+        RustAction::Seed { action } => match action {
+            RustSeedAction::Build {
+                source,
+                project,
+                trust_boundary,
+                dep_bundle,
+                image,
+                base_rev,
+                cargo_profile,
+                features,
+                all_features,
+                no_default_features,
+                rustflags,
+                build_env,
+                target,
+                cpu_millicores,
+                memory_mib,
+                pids_max,
+                writable_disk_mib,
+                state_dir,
+                podman_bin,
+                quotafs_bin,
+            } => {
+                let state_dir = match state_dir {
+                    Some(p) => p,
+                    None => default_state_dir()?,
+                };
+                let project_id = ProjectId::parse(project).map_err(|e| e.to_string())?;
+                let boundary =
+                    TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+                let dep_bundle_id =
+                    RustDepBundleId::parse(dep_bundle).map_err(|e| e.to_string())?;
+                let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+                let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
+                let image_tc = probe_rust_image_toolchain(&podman_bin, &image_id)
+                    .map_err(|e| e.to_string())?;
+                let selected_target = match target {
+                    Some(t) => t,
+                    None => image_tc.default_target().map_err(|e| e.to_string())?.to_string(),
+                };
+                let mut build_settings = RustWarmBuildSettings::default_for_target(selected_target);
+                build_settings.cargo_profile = cargo_profile;
+                build_settings.features = features;
+                build_settings.all_features = all_features;
+                build_settings.no_default_features = no_default_features;
+                build_settings.rustflags = rustflags;
+                build_settings.build_env = parse_build_env_pairs(&build_env)?;
+                let policy = RustDependencyPolicy::with_allowed_projects(
+                    boundary.clone(),
+                    [project_id.clone()],
+                );
+                let resources = ResourceProfile {
+                    cpu_millicores,
+                    memory_mib,
+                    pids_max,
+                    writable_disk_mib,
+                    ..ResourceProfile::default()
+                };
+                let built = build_rust_warm_seed(&BuildRustWarmSeedRequest {
+                    state_dir,
+                    base_source_dir: source,
+                    project_id,
+                    trust_boundary: boundary,
+                    policy,
+                    trusted_producer: true,
+                    dep_bundle_id,
+                    image: pinned_image,
+                    base_revision: base_rev,
+                    build_settings,
+                    resources,
+                    snapshot_limits: SnapshotLimits::default(),
+                    podman_bin,
+                    quotafs_bin,
+                })
+                .map_err(|e| e.to_string())?;
+
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "manifest": built.manifest,
+                            "reused_existing": built.reused_existing,
+                            "build_report": built.build_report,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("seed_id:        {}", built.manifest.seed_id);
+                    println!("project:        {}", built.manifest.project_id);
+                    println!("trust_boundary: {}", built.manifest.trust_boundary);
+                    println!("base_digest:    {}", built.manifest.base_snapshot_digest);
+                    println!(
+                        "base_revision:  {}",
+                        built.manifest.base_revision.as_deref().unwrap_or("-")
+                    );
+                    println!("dep_bundle:     {}", built.manifest.dep_bundle_id);
+                    println!("toolchain:      {}", built.manifest.toolchain.toolchain);
+                    println!("logical_bytes:  {}", built.manifest.total_bytes);
+                    println!("alloc_bytes:    {}", built.manifest.allocated_bytes);
+                    println!("files:          {}", built.manifest.total_files);
+                    println!("reused:         {}", built.reused_existing);
+                }
+                Ok(())
+            }
+            RustSeedAction::List { state_dir } => {
+                let state_dir = match state_dir {
+                    Some(p) => p,
+                    None => default_state_dir()?,
+                };
+                let seeds = list_rust_warm_seeds(&state_dir).map_err(|e| e.to_string())?;
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&seeds).map_err(|e| e.to_string())?
+                    );
+                } else if seeds.is_empty() {
+                    println!("(no published warm Cargo seeds)");
+                } else {
+                    for s in seeds {
+                        println!(
+                            "{}  project={}  boundary={}  base={}  toolchain={}  alloc={}B",
+                            s.seed_id,
+                            s.project_id,
+                            s.trust_boundary,
+                            s.base_revision.as_deref().unwrap_or("-"),
+                            s.toolchain.toolchain,
+                            s.allocated_bytes
+                        );
+                    }
+                }
+                Ok(())
+            }
+            RustSeedAction::Inspect { seed, state_dir } => {
+                let state_dir = match state_dir {
+                    Some(p) => p,
+                    None => default_state_dir()?,
+                };
+                let seed_id = RustWarmSeedId::parse(seed).map_err(|e| e.to_string())?;
+                let manifest =
+                    inspect_rust_warm_seed(&state_dir, &seed_id).map_err(|e| e.to_string())?;
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("seed_id:        {}", manifest.seed_id);
+                    println!("schema_version: {}", manifest.schema_version);
+                    println!("project:        {}", manifest.project_id);
+                    println!("trust_boundary: {}", manifest.trust_boundary);
+                    println!("trusted_origin: {}", manifest.trusted_origin);
+                    println!("base_digest:    {}", manifest.base_snapshot_digest);
+                    println!(
+                        "base_revision:  {}",
+                        manifest.base_revision.as_deref().unwrap_or("-")
+                    );
+                    println!("dep_bundle:     {}", manifest.dep_bundle_id);
+                    println!("toolchain:      {}", manifest.toolchain.toolchain);
+                    println!("target:         {}", manifest.toolchain.target);
+                    println!("tree_sha256:    {}", manifest.tree_sha256);
+                    println!("logical_bytes:  {}", manifest.total_bytes);
+                    println!("alloc_bytes:    {}", manifest.allocated_bytes);
+                }
+                Ok(())
+            }
+            RustSeedAction::Verify {
+                seed,
+                project,
+                trust_boundary,
+                image,
+                dep_bundle,
+                source,
+                state_dir,
+                podman_bin,
+            } => {
+                let state_dir = match state_dir {
+                    Some(p) => p,
+                    None => default_state_dir()?,
+                };
+                let seed_id = RustWarmSeedId::parse(seed).map_err(|e| e.to_string())?;
+                let project_id = ProjectId::parse(project).map_err(|e| e.to_string())?;
+                let boundary =
+                    TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+                let dep_bundle_id =
+                    RustDepBundleId::parse(dep_bundle).map_err(|e| e.to_string())?;
+                let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+                let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
+                let image_tc = probe_rust_image_toolchain(&podman_bin, &image_id)
+                    .map_err(|e| e.to_string())?;
+                let (_, manifest) = verify_rust_warm_seed_integrity(&state_dir, &seed_id)
+                    .map_err(|e| e.to_string())?;
+                if manifest.project_id != project_id || manifest.trust_boundary != boundary {
+                    return Err(
+                        "warm seed is not authorized for this project or trust boundary"
+                            .to_string(),
+                    );
+                }
+                if manifest.image_digest != pinned_image.digest()
+                    || manifest.toolchain.toolchain != image_tc.toolchain
+                {
+                    return Err("warm seed image or toolchain mismatch".to_string());
+                }
+                if manifest.dep_bundle_id != dep_bundle_id {
+                    return Err("warm seed dependency bundle mismatch".to_string());
+                }
+                let lock_bytes = fs::read(source.join("Cargo.lock"))
+                    .map_err(|e| format!("failed to read Cargo.lock: {e}"))?;
+                if SnapshotDigest::from_bytes(&lock_bytes) != manifest.lockfile_sha256 {
+                    return Err("warm seed Cargo.lock digest mismatch".to_string());
+                }
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "verified": true,
+                            "seed_id": manifest.seed_id,
+                            "tree_sha256": manifest.tree_sha256,
+                            "allocated_bytes": manifest.allocated_bytes,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("verified:       true");
+                    println!("seed_id:        {}", manifest.seed_id);
+                    println!("tree_sha256:    {}", manifest.tree_sha256);
+                    println!("alloc_bytes:    {}", manifest.allocated_bytes);
+                }
+                Ok(())
+            }
+        },
         RustAction::Prepare {
             source,
             project,
@@ -1103,6 +1576,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                     toolchain: None,
                     target: None,
                     compiler_cache: RustCompilerCacheMode::Off,
+                    warm_seed: None,
                 },
                 &lockfile,
             )

@@ -167,6 +167,7 @@ async fn compiler_cache_capability_is_opt_in_even_when_offline_deps_enabled() {
             toolchain: image_tc,
             policy,
             compiler_cache_enabled: false,
+            cow_capabilities: FakeRustConfig::default_cow_capabilities(),
         },
     )));
     let daemon = MitiBoxDaemon::start(DaemonConfig::new(tmp.path().join("sock/mitiboxd.sock")), runtime)
@@ -206,6 +207,7 @@ async fn compiler_cache_capability_is_opt_in_even_when_offline_deps_enabled() {
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::ReadOnly,
+                warm_seed: None,
             }),
         })
         .await
@@ -236,6 +238,7 @@ async fn daemon_and_cli_report_compiler_cache_separately_live_and_after_stop() {
             toolchain: image_tc,
             policy,
             compiler_cache_enabled: true,
+            cow_capabilities: FakeRustConfig::default_cow_capabilities(),
         },
     )));
     let daemon = MitiBoxDaemon::start(
@@ -274,6 +277,7 @@ async fn daemon_and_cli_report_compiler_cache_separately_live_and_after_stop() {
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::ReadOnly,
+                warm_seed: None,
             }),
         })
         .await
@@ -298,6 +302,7 @@ async fn daemon_and_cli_report_compiler_cache_separately_live_and_after_stop() {
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::ReadOnly,
+                warm_seed: None,
             }),
         })
         .await

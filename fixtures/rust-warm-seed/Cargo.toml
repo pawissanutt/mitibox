@@ -1,0 +1,10 @@
+[package]
+name = "warm_demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core_math = { path = "crates/core_math" }
+reg_greeting = "=0.1.0"
+# Replaced with the disposable local file:// Git fixture URL + rev by the integration test.
+git_stamp = { git = "file:///REPLACE_WITH_LOCAL_GIT_REPO", rev = "0000000000000000000000000000000000000000" }

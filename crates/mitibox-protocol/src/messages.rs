@@ -475,6 +475,7 @@ mod tests {
             toolchain: Some("1.100.1-x86_64-unknown-linux-gnu".to_string()),
             target: Some("x86_64-unknown-linux-gnu".to_string()),
             compiler_cache: crate::types::RustCompilerCacheMode::Off,
+            warm_seed: None,
         };
 
         // Omitted compiler_cache defaults to Off, and Off is omitted on serialization.

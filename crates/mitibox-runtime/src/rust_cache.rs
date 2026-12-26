@@ -1500,6 +1500,7 @@ pub fn seed_rust_compiler_cache_in_podman(
             toolchain: None,
             target: None,
             compiler_cache: mitibox_protocol::RustCompilerCacheMode::ReadOnly,
+            warm_seed: None,
         },
         &lockfile,
     )?;

@@ -181,7 +181,8 @@ MitiBox reports dependency reuse strictly separately from compiler cache hits in
 
 Dependency reuse eliminates network fetches and archive unpacking in fresh environments without
 claiming compiler cache hits (opt-in host-mediated compiler result reuse is documented in
-[`docs/rust-compiler-cache.md`](rust-compiler-cache.md)).
+[`docs/rust-compiler-cache.md`](rust-compiler-cache.md); trusted warm Cargo build seeds cloned via
+copy-on-write are documented in [`docs/rust-warm-seeds.md`](rust-warm-seeds.md)).
 
 ---
 

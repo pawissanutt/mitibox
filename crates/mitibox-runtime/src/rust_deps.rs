@@ -317,11 +317,11 @@ pub struct VerifiedRustBundleMount {
     pub reuse_report: RustDependencyReuseReport,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -376,7 +376,7 @@ fn ensure_private_dir_chain(state_dir: &Path) -> Result<PathBuf, ApiError> {
     Ok(bundles_dir)
 }
 
-fn read_file_nofollow(path: &Path) -> Result<Vec<u8>, ApiError> {
+pub(crate) fn read_file_nofollow(path: &Path) -> Result<Vec<u8>, ApiError> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -409,7 +409,7 @@ fn read_file_nofollow(path: &Path) -> Result<Vec<u8>, ApiError> {
     Ok(buf)
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ApiError> {
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ApiError> {
     let parent = path.parent().ok_or_else(|| {
         ApiError::new(ErrorCode::Internal, "target file has no parent directory")
     })?;
@@ -1953,6 +1953,7 @@ pub fn prepare_rust_dependency_bundle(
                     toolchain: Some(req.expected_toolchain.toolchain.clone()),
                     target: Some(req.expected_toolchain.target.clone()),
                     compiler_cache: mitibox_protocol::RustCompilerCacheMode::Off,
+                    warm_seed: None,
                 },
                 lock_str,
             )?;
@@ -2306,6 +2307,7 @@ pub fn initial_rust_environment_status(
         dependency_reuse: reuse_report,
         compiler_cache: RustCompilerReuseReport::disabled(),
         internal_paths: rust_internal_paths(),
+        warm_seed: None,
     }
 }
 
@@ -2320,6 +2322,7 @@ pub fn initial_rust_environment_status_with_cache(
             crate::rust_cache_wire::RUST_CACHE_BACKEND_NAME,
         ),
         internal_paths: rust_internal_paths_with_cache(true),
+        warm_seed: None,
     }
 }
 
@@ -2745,6 +2748,7 @@ source = "git+file:///tmp/repo#deadbeef"
             toolchain: Some(tc.toolchain.clone()),
             target: Some(tc.target.clone()),
             compiler_cache: mitibox_protocol::RustCompilerCacheMode::Off,
+            warm_seed: None,
         };
 
         let verified = verify_rust_dep_bundle(

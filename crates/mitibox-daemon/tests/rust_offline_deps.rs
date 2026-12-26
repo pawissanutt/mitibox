@@ -158,6 +158,7 @@ async fn rust_offline_deps_is_opt_in_and_default_runtime_rejects_it() {
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await
@@ -254,6 +255,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
             toolchain: image_tc,
             policy,
             compiler_cache_enabled: false,
+            cow_capabilities: FakeRustConfig::default_cow_capabilities(),
         },
     )));
     let sock = tmp.path().join("sock/mitiboxd.sock");
@@ -290,6 +292,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await
@@ -324,6 +327,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await
@@ -359,6 +363,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await
@@ -413,6 +418,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await

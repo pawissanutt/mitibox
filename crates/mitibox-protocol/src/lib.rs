@@ -17,8 +17,8 @@ pub use frame::{
     MAX_FRAME_PAYLOAD_BYTES,
 };
 pub use ids::{
-    EnvironmentId, OperationId, ProjectId, RunGeneration, RustDepBundleId, ServiceStreamId,
-    ShellId, SnapshotDigest, SnapshotId, TrustBoundaryId,
+    EnvironmentId, OperationId, ProjectId, RunGeneration, RustDepBundleId, RustWarmSeedId,
+    ServiceStreamId, ShellId, SnapshotDigest, SnapshotId, TrustBoundaryId,
 };
 pub use messages::{
     CancelOperationResponse, CreateEnvironmentRequest, CreateEnvironmentResponse,
@@ -28,13 +28,13 @@ pub use messages::{
     ServerHello,
 };
 pub use types::{
-    Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService, EnvironmentDetail,
-    EnvironmentProfile, EnvironmentState, EnvironmentSummary, NetworkMode, ResourceProfile,
-    RuntimeHealth, RustCompilerCacheMode, RustCompilerReuseReport, RustDependencyReuseReport,
-    RustEnvironmentConfig, RustEnvironmentStatus, RustInternalPaths, ServiceInfo, ServiceStatus,
-    ShellCloseReason,
-    ShellMode, ShellSignal, SnapshotFormat, SnapshotLimits, SnapshotMetadata,
-    UnsupportedCapability,
+    Capability, CapabilitySet, CowMechanism, DaemonLimits, DaemonStatus, DeclaredService,
+    EnvironmentDetail, EnvironmentProfile, EnvironmentState, EnvironmentSummary, NetworkMode,
+    ResourceProfile, RuntimeHealth, RustCompilerCacheMode, RustCompilerReuseReport,
+    RustDependencyReuseReport, RustEnvironmentConfig, RustEnvironmentStatus, RustInternalPaths,
+    RustWarmBuildSettings, RustWarmSeedConfig, RustWarmSeedMode, RustWarmSeedOutcome,
+    RustWarmSeedReport, ServiceInfo, ServiceStatus, ShellCloseReason, ShellMode, ShellSignal,
+    SnapshotFormat, SnapshotLimits, SnapshotMetadata, UnsupportedCapability,
 };
 pub use version::{
     negotiate_version, ProtocolVersion, MIN_SUPPORTED_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,

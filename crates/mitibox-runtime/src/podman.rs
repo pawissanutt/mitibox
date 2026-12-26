@@ -23,11 +23,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mitibox_protocol::{
-    ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
-    EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
-    NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport,
-    RustEnvironmentConfig, RustEnvironmentStatus, ServiceInfo, ServiceStatus, ServiceStreamId,
-    ShellId, ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
+    ApiError, Capability, CapabilitySet, CowMechanism, DaemonLimits, DeclaredService,
+    EnvironmentDetail, EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary,
+    ErrorCode, NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport,
+    RustEnvironmentConfig, RustEnvironmentStatus, RustWarmBuildSettings, RustWarmSeedId,
+    RustWarmSeedMode, RustWarmSeedReport, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId,
+    ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +39,10 @@ use crate::adapter::{
     RuntimeOpenServiceStream, RuntimeOpenShell, RuntimeServiceStreamHandle,
     RuntimeServiceTransport, RuntimeShellHandle, StartContainerError,
 };
+use crate::cow::{
+    measure_env_private_delta_allocation, probe_filesystem_type, probe_reflink_support,
+    reflink_clone_tree, CowCapabilities,
+};
 use crate::netns::{
     dial_container_loopback, inspect_process_netns, probe_loopback_listening_ports,
     ContainerNetnsTarget,
@@ -47,7 +52,7 @@ use crate::ownership::{
     StorageInspection, StorageOwnership, StorageToken,
 };
 use crate::pty::{PodmanPty, RuntimePty, RuntimeSpawnPty};
-use crate::quotafs::{read_proc_starttime, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
+use crate::quotafs::{read_proc_starttime, OverlayMountSpec, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
 use crate::rust_cache::{
     probe_rust_image_compiler_wrapper, CacheNamespaceScope, MediatedRustcCacheBackend,
     MediatorRole, RustCacheMediator, CONTAINER_RUSTC_WRAPPER_PATH, CONTAINER_RUST_CACHE_DIR,
@@ -55,11 +60,16 @@ use crate::rust_cache::{
 };
 use crate::rust_deps::{
     initial_rust_environment_status, initial_rust_environment_status_with_cache,
-    probe_rust_image_toolchain, verify_rust_dep_bundle, RustDependencyPolicy,
+    probe_rust_image_toolchain, remove_readonly_tree, verify_rust_dep_bundle, RustDependencyPolicy,
     VerifiedImageToolchain, CONTAINER_RUSTUP_HOME, CONTAINER_RUST_CARGO_CONFIG_DIR,
     CONTAINER_RUST_CARGO_HOME, CONTAINER_RUST_DEPS_DIR, CONTAINER_RUST_TARGET_DIR,
 };
-use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot};
+use crate::rust_warm_seed::{
+    apply_snapshot_diff_to_workspace, cloned_warm_seed_report, fallback_warm_seed_report,
+    read_overlay_file, verify_rust_warm_seed_for_clone, verify_rust_warm_seed_integrity,
+    OverlayStagingPlan, WarmSeedValidationOutcome, WorkspaceDiffStats,
+};
+use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot, SnapshotEntryKind};
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -214,7 +224,7 @@ pub struct VerifiedRustProfile {
     pub cache_backend: Option<Arc<MediatedRustcCacheBackend>>,
 }
 
-/// Read-only mounts attached to a Rust-profile container.
+/// Read-only mounts and validated build environment attached to a Rust-profile container.
 #[derive(Debug, Clone)]
 pub struct RustContainerMounts {
     pub readonly_deps_dir: PathBuf,
@@ -222,6 +232,17 @@ pub struct RustContainerMounts {
     pub toolchain: String,
     /// When `Some`, bind-mounted `ro=true` at `/mitibox/rust/cache` with `RUSTC_WRAPPER` enabled.
     pub compiler_cache_sock_dir: Option<PathBuf>,
+    pub build_rustflags: Option<String>,
+    pub build_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WarmSeedEnvStorage {
+    seed_id: RustWarmSeedId,
+    mechanism: CowMechanism,
+    build_settings: RustWarmBuildSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlay_spec_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +252,8 @@ struct EnvProfileMarker {
     rust: Option<RustEnvironmentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rust_status: Option<RustEnvironmentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warm_seed_storage: Option<WarmSeedEnvStorage>,
 }
 
 /// Configuration for `PodmanRuntime`.
@@ -248,6 +271,9 @@ pub struct PodmanRuntimeConfig {
     /// Optional explicit path to the `mitibox-quotafs` binary.
     pub quotafs_bin: Option<PathBuf>,
     pub limits: DaemonLimits,
+    /// Test-only override simulating unsupported CoW storage without requiring a separate filesystem.
+    #[doc(hidden)]
+    pub cow_override_for_tests: Option<CowCapabilities>,
 }
 
 impl PodmanRuntimeConfig {
@@ -260,6 +286,7 @@ impl PodmanRuntimeConfig {
             rust_profile: None,
             quotafs_bin: None,
             limits: DaemonLimits::default(),
+            cow_override_for_tests: None,
         }
     }
 }
@@ -272,6 +299,7 @@ pub struct PreflightReport {
     pub cgroup_controllers: Vec<String>,
     pub resolved_image_id: String,
     pub quotafs_bin: PathBuf,
+    pub cow_capabilities: CowCapabilities,
     pub rust_profile: Option<VerifiedRustProfile>,
 }
 
@@ -431,7 +459,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn locate_quotafs_bin(explicit: Option<&Path>) -> Result<PathBuf, ApiError> {
+pub fn locate_quotafs_bin(explicit: Option<&Path>) -> Result<PathBuf, ApiError> {
     if let Some(p) = explicit {
         return verify_executable(p);
     }
@@ -504,7 +532,7 @@ fn run_command(bin: &Path, args: &[&str]) -> Result<std::process::Output, ApiErr
         .map_err(|e| runtime_err(format!("failed to execute '{}': {e}", bin.display())))
 }
 
-fn resolve_local_pinned_image(podman_bin: &Path, image: &PinnedImageRef) -> Result<String, ApiError> {
+pub fn resolve_local_pinned_image(podman_bin: &Path, image: &PinnedImageRef) -> Result<String, ApiError> {
     // Attempt direct inspect by full `@sha256:` reference first.
     let out = run_command(podman_bin, &["image", "inspect", "--format", "json", image.as_str()])?;
     if out.status.success() {
@@ -761,6 +789,14 @@ pub fn build_podman_create_args_with_rust(
                 "CARGO_INCREMENTAL=0".to_string(),
             ]);
         }
+        if let Some(ref flags) = rust.build_rustflags {
+            args.push("-e".to_string());
+            args.push(format!("RUSTFLAGS={flags}"));
+        }
+        for (k, v) in &rust.build_env {
+            args.push("-e".to_string());
+            args.push(format!("{k}={v}"));
+        }
     } else {
         args.extend([
             "-e".to_string(),
@@ -930,13 +966,14 @@ pub fn parse_podman_inspect_json(bytes: &[u8]) -> Result<ObservedContainer, ApiE
     })
 }
 
-fn spawn_quotafs_persistent(
+pub(crate) fn spawn_quotafs_persistent(
     podman_bin: &Path,
     quotafs_bin: &Path,
     backing_dir: &Path,
     mountpoint: &Path,
     pid_file: &Path,
     budget_bytes: u64,
+    overlay_spec: Option<&Path>,
 ) -> Result<(), ApiError> {
     let mut cmd = Command::new(podman_bin);
     cmd.args([
@@ -959,10 +996,17 @@ fn spawn_quotafs_persistent(
         pid_file
             .to_str()
             .ok_or_else(|| runtime_err("pid-file path is not valid UTF-8"))?,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    ]);
+    if let Some(spec) = overlay_spec {
+        cmd.args([
+            "--overlay-spec",
+            spec.to_str()
+                .ok_or_else(|| runtime_err("overlay spec path is not valid UTF-8"))?,
+        ]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     // SAFETY: `setsid` is async-signal-safe and detaches the helper from daemon signals/tty so
     // persistent quota mounts survive daemon shutdown/crash/restart.
@@ -1087,14 +1131,16 @@ fn process_matches_quotafs(meta: &QuotaFsMeta) -> bool {
     text.contains("mitibox-quotafs") && text.contains(&meta.mountpoint)
 }
 
-fn shutdown_quotafs_for_env(podman_bin: &Path, env_dir: &Path) -> Result<(), String> {
+pub(crate) fn shutdown_quotafs_for_env(podman_bin: &Path, env_dir: &Path) -> Result<(), String> {
     let pid_file = env_dir.join(QUOTAFS_META_FILE);
     let mnt_dir = env_dir.join("mnt");
+    let mut extra_mountpoints: Vec<PathBuf> = Vec::new();
 
     if let Ok(meta_info) = fs::symlink_metadata(&pid_file) {
         if !meta_info.file_type().is_symlink() && meta_info.is_file() {
             if let Ok(bytes) = read_file_nofollow(&pid_file) {
                 if let Ok(meta) = serde_json::from_slice::<QuotaFsMeta>(&bytes) {
+                    extra_mountpoints = meta.extra_mountpoints.iter().map(PathBuf::from).collect();
                     if process_matches_quotafs(&meta) {
                         // SAFETY: verified exact PID + starttime ticks + cmdline match before SIGTERM.
                         unsafe {
@@ -1137,6 +1183,33 @@ fn shutdown_quotafs_for_env(podman_bin: &Path, env_dir: &Path) -> Result<(), Str
         }
         if is_mountpoint_mounted(podman_bin, &mnt_dir)? {
             return Err("quota mount remained active after unmount attempt".to_string());
+        }
+    }
+
+    // Also unmount any kernel overlayfs mounts composed under `backing/` in reverse order.
+    let mut overlay_targets = extra_mountpoints;
+    for fallback_rel in ["backing/data/cargo-target", "backing/project"] {
+        let p = env_dir.join(fallback_rel);
+        if !overlay_targets.contains(&p) {
+            overlay_targets.push(p);
+        }
+    }
+    for mp in overlay_targets.into_iter().rev() {
+        if is_mountpoint_mounted(podman_bin, &mp)? {
+            force_unmount(podman_bin, &mp);
+            let unmount_deadline = Instant::now() + Duration::from_millis(1000);
+            while Instant::now() < unmount_deadline {
+                if !is_mountpoint_mounted(podman_bin, &mp)? {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if is_mountpoint_mounted(podman_bin, &mp)? {
+                return Err(format!(
+                    "overlay mount '{}' remained active after unmount attempt",
+                    mp.display()
+                ));
+            }
         }
     }
 
@@ -1354,6 +1427,8 @@ impl PodmanRuntime {
             }
             ensure_private_dir(&config.state_dir.join("rust-deps"))?;
             ensure_private_dir(&config.state_dir.join("rust-deps").join("bundles"))?;
+            ensure_private_dir(&config.state_dir.join("rust-warm-seeds"))?;
+            ensure_private_dir(&config.state_dir.join("rust-warm-seeds").join("seeds"))?;
             let rust_image_id = resolve_local_pinned_image(&config.podman_bin, &rust_cfg.image)?;
             let toolchain = probe_rust_image_toolchain(&config.podman_bin, &rust_image_id)?;
             let cache_backend = if rust_cfg.compiler_cache_enabled {
@@ -1412,12 +1487,53 @@ impl PodmanRuntime {
             )));
         }
 
+        // Probe copy-on-write mechanisms honestly (FICLONE reflink first, else kernel overlayfs).
+        let cow_capabilities = if let Some(ref forced) = config.cow_override_for_tests {
+            forced.clone()
+        } else {
+            let fs_type = probe_filesystem_type(&config.state_dir)?;
+            let (reflink_ok, reflink_reason) = probe_reflink_support(&config.state_dir);
+            let ovl_probe_dir = config
+                .state_dir
+                .join(format!(".ovl-probe-{}-{nanos}", std::process::id()));
+            let (ovl_ok, ovl_reason) = match fs::DirBuilder::new().mode(0o700).create(&ovl_probe_dir) {
+                Ok(()) => {
+                    let out = run_command(
+                        &config.podman_bin,
+                        &[
+                            "unshare",
+                            quotafs_bin
+                                .to_str()
+                                .ok_or_else(|| runtime_err("quotafs path is not valid UTF-8"))?,
+                            "--probe-overlay",
+                            "--probe-dir",
+                            ovl_probe_dir
+                                .to_str()
+                                .ok_or_else(|| runtime_err("ovl probe dir path is not valid UTF-8"))?,
+                        ],
+                    );
+                    let _ = remove_readonly_tree(&ovl_probe_dir);
+                    match out {
+                        Ok(o) if o.status.success() => (true, None),
+                        Ok(o) => (
+                            false,
+                            Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                        ),
+                        Err(e) => (false, Some(e.message)),
+                    }
+                }
+                Err(e) => (false, Some(format!("failed to create overlay probe dir: {e}"))),
+            };
+            CowCapabilities::select_preferred(fs_type, reflink_ok, reflink_reason, ovl_ok, ovl_reason)
+        };
+
         Ok(PreflightReport {
             podman_version: validated_info.podman_version,
             cgroup_version: validated_info.cgroup_version,
             cgroup_controllers: validated_info.cgroup_controllers,
             resolved_image_id,
             quotafs_bin,
+            cow_capabilities,
             rust_profile,
         })
     }
@@ -1438,6 +1554,9 @@ impl PodmanRuntime {
             if rp.compiler_cache_enabled {
                 set.insert(Capability::RustCompilerCacheV1);
             }
+            if self.preflight.cow_capabilities.selected.is_some() {
+                set.insert(Capability::RustWarmSeedV1);
+            }
         }
         set
     }
@@ -1445,6 +1564,11 @@ impl PodmanRuntime {
     fn capability_set(&self) -> CapabilitySet {
         let supported = self.supported_capabilities();
         let mut unsupported = Vec::new();
+        let warm_reason = if self.preflight.rust_profile.is_none() {
+            "warm Cargo seeds require --rust-image <repo>@sha256:<digest>".to_string()
+        } else {
+            self.preflight.cow_capabilities.unsupported_summary(None)
+        };
         for &cap in Capability::ALL {
             if !supported.contains(&cap) {
                 let reason = match cap {
@@ -1460,6 +1584,7 @@ impl PodmanRuntime {
                     Capability::RustCompilerCacheV1 => {
                         "opt-in mediated Rust compiler cache is disabled; configure --rust-image and --rust-compiler-cache"
                     }
+                    Capability::RustWarmSeedV1 => warm_reason.as_str(),
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
                     Capability::StreamCancellationV1 => "stream cancellation disabled",
@@ -2080,15 +2205,9 @@ impl RuntimeAdapter for PodmanRuntime {
             create_dir_mode(&backing.join("data"), 0o700)?;
             create_dir_mode(&staging_dir.join("mnt"), 0o700)?;
 
-            let archive_bytes =
-                read_file_nofollow(&self.snapshot_archive_path(&snapshot.snapshot_id))
-                    .map_err(|e| runtime_err(format!("failed to read stored snapshot archive: {e}")))?;
-            extract_validated_ustar_snapshot(
-                &archive_bytes,
-                &snapshot.digest,
-                &self.config.limits.snapshot,
-                &backing.join("project"),
-            )?;
+            let snapshot_archive_path = self.snapshot_archive_path(&snapshot.snapshot_id);
+            let archive_bytes = read_file_nofollow(&snapshot_archive_path)
+                .map_err(|e| runtime_err(format!("failed to read stored snapshot archive: {e}")))?;
 
             if req.profile == EnvironmentProfile::RustShell {
                 let rust_profile = self.preflight.rust_profile.as_ref().ok_or_else(|| {
@@ -2098,8 +2217,21 @@ impl RuntimeAdapter for PodmanRuntime {
                     )
                 })?;
                 let rust_cfg = req.rust.as_ref().expect("validated rust config");
-                let lock_path = backing.join("project").join("Cargo.lock");
-                let lock_bytes = read_file_nofollow(&lock_path).map_err(|_| {
+                let validated_snap = validate_ustar_snapshot(
+                    &archive_bytes,
+                    Some(&snapshot.digest),
+                    &self.config.limits.snapshot,
+                )?;
+                let lock_bytes_opt = validated_snap.entries.iter().find_map(|entry| {
+                    if entry.path == "Cargo.lock" {
+                        if let SnapshotEntryKind::File { size } = entry.kind {
+                            let end = entry.data_offset.checked_add(usize::try_from(size).ok()?)?;
+                            return archive_bytes.get(entry.data_offset..end);
+                        }
+                    }
+                    None
+                });
+                let lock_bytes = lock_bytes_opt.ok_or_else(|| {
                     ApiError::new(
                         ErrorCode::InvalidRequest,
                         "project snapshot is missing Cargo.lock; offline Rust builds require a locked dependency graph",
@@ -2107,9 +2239,10 @@ impl RuntimeAdapter for PodmanRuntime {
                     .with_detail("reason", "missing_offline_rust_inputs")
                     .with_detail("network_mode", "offline")
                 })?;
-                let lock_str = std::str::from_utf8(&lock_bytes).map_err(|_| {
+                let lock_str = std::str::from_utf8(lock_bytes).map_err(|_| {
                     ApiError::new(ErrorCode::InvalidRequest, "Cargo.lock is not valid UTF-8")
                 })?;
+
                 let verified = verify_rust_dep_bundle(
                     &self.config.state_dir,
                     &rust_profile.policy,
@@ -2118,7 +2251,7 @@ impl RuntimeAdapter for PodmanRuntime {
                     rust_cfg,
                     lock_str,
                 )?;
-                let status = if rust_cfg.compiler_cache.is_enabled() {
+                let mut status = if rust_cfg.compiler_cache.is_enabled() {
                     create_dir_mode(&staging_dir.join(CACHE_MEDIATOR_DIR), 0o700)?;
                     initial_rust_environment_status_with_cache(verified.reuse_report)
                 } else {
@@ -2126,10 +2259,200 @@ impl RuntimeAdapter for PodmanRuntime {
                 };
                 create_dir_mode(&backing.join("home").join(".cargo"), 0o700)?;
                 create_dir_mode(&backing.join("data").join("cargo-target"), 0o700)?;
+
+                let mut warm_seed_storage: Option<WarmSeedEnvStorage> = None;
+                if let Some(ref ws_cfg) = rust_cfg.warm_seed {
+                    match verify_rust_warm_seed_for_clone(
+                        &self.config.state_dir,
+                        &rust_profile.policy,
+                        rust_profile.image.digest(),
+                        &rust_profile.toolchain,
+                        &self.preflight.cow_capabilities,
+                        rust_cfg,
+                        &validated_snap,
+                        &archive_bytes,
+                        lock_str,
+                    )? {
+                        WarmSeedValidationOutcome::Compatible(verified_seed) => {
+                            let (diff_stats, alloc_bytes, overlay_spec_file) = match verified_seed.cow_mechanism {
+                                CowMechanism::KernelOverlay => {
+                                    let ovl_root = staging_dir.join("ovl");
+                                    let upper_root = ovl_root.join("upper");
+                                    let work_root = ovl_root.join("work");
+                                    let upper_proj = upper_root.join("project");
+                                    let work_proj = work_root.join("project");
+                                    let upper_tgt = upper_root.join("cargo-target");
+                                    let work_tgt = work_root.join("cargo-target");
+                                    for d in [
+                                        &ovl_root,
+                                        &upper_root,
+                                        &work_root,
+                                        &upper_proj,
+                                        &work_proj,
+                                        &upper_tgt,
+                                        &work_tgt,
+                                    ] {
+                                        create_dir_mode(d, 0o700)?;
+                                    }
+
+                                    let plan_path = staging_dir.join(".staging-diff-plan.json");
+                                    let plan = OverlayStagingPlan {
+                                        lower_project_dir: verified_seed.project_payload_dir.clone(),
+                                        upper_project_dir: upper_proj.clone(),
+                                        work_project_dir: work_proj.clone(),
+                                        merged_project_dir: backing.join("project"),
+                                        snapshot_archive_path: snapshot_archive_path.clone(),
+                                        expected_snapshot_digest: snapshot.digest.clone(),
+                                        snapshot_limits: self.config.limits.snapshot.clone(),
+                                        seed_manifest_path: verified_seed.seed_dir.join("seed.manifest.json"),
+                                    };
+                                    let plan_bytes = serde_json::to_vec(&plan).map_err(|e| {
+                                        ApiError::new(
+                                            ErrorCode::Internal,
+                                            format!("failed to encode overlay staging plan: {e}"),
+                                        )
+                                    })?;
+                                    write_atomic_private(&plan_path, &plan_bytes)?;
+
+                                    let stage_out = run_command(
+                                        &self.config.podman_bin,
+                                        &[
+                                            "unshare",
+                                            self.preflight
+                                                .quotafs_bin
+                                                .to_str()
+                                                .ok_or_else(|| runtime_err("quotafs path not UTF-8"))?,
+                                            "--stage-overlay-diff",
+                                            plan_path
+                                                .to_str()
+                                                .ok_or_else(|| runtime_err("plan path not UTF-8"))?,
+                                        ],
+                                    );
+                                    let _ = fs::remove_file(&plan_path);
+                                    let stage_out = stage_out?;
+                                    if !stage_out.status.success() {
+                                        return Err(runtime_err(format!(
+                                            "failed to stage warm seed overlay diff: {}",
+                                            String::from_utf8_lossy(&stage_out.stderr).trim()
+                                        )));
+                                    }
+                                    let diff: WorkspaceDiffStats =
+                                        serde_json::from_slice(&stage_out.stdout).map_err(|e| {
+                                            runtime_err(format!(
+                                                "invalid overlay staging diff output: {e}"
+                                            ))
+                                        })?;
+
+                                    // Persist overlay specs pointing at the final env_dir paths.
+                                    let final_ovl = final_dir.join("ovl");
+                                    let specs = vec![
+                                        OverlayMountSpec {
+                                            rel_subdir: "project".to_string(),
+                                            lower_dir: verified_seed.project_payload_dir.clone(),
+                                            upper_dir: final_ovl.join("upper/project"),
+                                            work_dir: final_ovl.join("work/project"),
+                                        },
+                                        OverlayMountSpec {
+                                            rel_subdir: "data/cargo-target".to_string(),
+                                            lower_dir: verified_seed.target_payload_dir.clone(),
+                                            upper_dir: final_ovl.join("upper/cargo-target"),
+                                            work_dir: final_ovl.join("work/cargo-target"),
+                                        },
+                                    ];
+                                    let spec_file_name = "overlay-mounts.json".to_string();
+                                    let spec_bytes = serde_json::to_vec(&specs).map_err(|e| {
+                                        ApiError::new(
+                                            ErrorCode::Internal,
+                                            format!("failed to encode overlay spec: {e}"),
+                                        )
+                                    })?;
+                                    write_atomic_private(&staging_dir.join(&spec_file_name), &spec_bytes)?;
+
+                                    let delta = measure_env_private_delta_allocation(&staging_dir, true)?;
+                                    (diff, delta.allocated_bytes, Some(spec_file_name))
+                                }
+                                CowMechanism::Reflink => {
+                                    reflink_clone_tree(
+                                        &verified_seed.project_payload_dir,
+                                        &backing.join("project"),
+                                    )?;
+                                    reflink_clone_tree(
+                                        &verified_seed.target_payload_dir,
+                                        &backing.join("data/cargo-target"),
+                                    )?;
+                                    let diff = apply_snapshot_diff_to_workspace(
+                                        &backing.join("project"),
+                                        &verified_seed.manifest,
+                                        &validated_snap,
+                                        &archive_bytes,
+                                    )?;
+                                    let delta = measure_env_private_delta_allocation(&staging_dir, false)?;
+                                    (diff, delta.allocated_bytes, None)
+                                }
+                            };
+
+                            if alloc_bytes > split.persistent_bytes() {
+                                return Err(ApiError::new(
+                                    ErrorCode::ResourceLimitExceeded,
+                                    format!(
+                                        "warm seed clone private delta ({alloc_bytes} bytes) exceeds persistent budget {} bytes",
+                                        split.persistent_bytes()
+                                    ),
+                                ));
+                            }
+                            let report: RustWarmSeedReport = cloned_warm_seed_report(
+                                &verified_seed,
+                                ws_cfg.mode,
+                                &diff_stats,
+                                alloc_bytes,
+                            );
+                            status.warm_seed = Some(report);
+                            warm_seed_storage = Some(WarmSeedEnvStorage {
+                                seed_id: verified_seed.manifest.seed_id,
+                                mechanism: verified_seed.cow_mechanism,
+                                build_settings: verified_seed.manifest.build_settings,
+                                overlay_spec_file,
+                            });
+                        }
+                        WarmSeedValidationOutcome::Incompatible { reason, detail } => {
+                            if ws_cfg.mode == RustWarmSeedMode::Require {
+                                return Err(ApiError::new(ErrorCode::Conflict, detail)
+                                    .with_detail("reason", reason)
+                                    .with_detail("warm_seed_mode", "require")
+                                    .with_detail(
+                                        "backing_filesystem",
+                                        self.preflight.cow_capabilities.filesystem_type.clone(),
+                                    ));
+                            }
+                            extract_validated_ustar_snapshot(
+                                &archive_bytes,
+                                &snapshot.digest,
+                                &self.config.limits.snapshot,
+                                &backing.join("project"),
+                            )?;
+                            status.warm_seed = Some(fallback_warm_seed_report(
+                                &ws_cfg.seed_id,
+                                ws_cfg.mode,
+                                &self.preflight.cow_capabilities.filesystem_type,
+                                reason,
+                                detail,
+                            ));
+                        }
+                    }
+                } else {
+                    extract_validated_ustar_snapshot(
+                        &archive_bytes,
+                        &snapshot.digest,
+                        &self.config.limits.snapshot,
+                        &backing.join("project"),
+                    )?;
+                }
+
                 let profile_marker = EnvProfileMarker {
                     profile: EnvironmentProfile::RustShell,
                     rust: Some(rust_cfg.clone()),
                     rust_status: Some(status.clone()),
+                    warm_seed_storage,
                 };
                 let profile_bytes = serde_json::to_vec(&profile_marker).map_err(|e| {
                     ApiError::new(
@@ -2139,6 +2462,13 @@ impl RuntimeAdapter for PodmanRuntime {
                 })?;
                 write_atomic_private(&staging_dir.join(PROFILE_MARKER_FILE), &profile_bytes)?;
                 rust_status = Some(status);
+            } else {
+                extract_validated_ustar_snapshot(
+                    &archive_bytes,
+                    &snapshot.digest,
+                    &self.config.limits.snapshot,
+                    &backing.join("project"),
+                )?;
             }
 
             let marker_bytes = serde_json::to_vec(ownership).map_err(|e| {
@@ -2279,7 +2609,7 @@ impl RuntimeAdapter for PodmanRuntime {
                     )
                     .with_detail("ownership_status", "ambiguous"));
                 }
-                fs::remove_dir_all(&staging_dir).map_err(|e| {
+                remove_readonly_tree(&staging_dir).map_err(|e| {
                     runtime_err(format!("failed to remove environment staging storage: {e}"))
                 })
             }
@@ -2333,7 +2663,7 @@ impl RuntimeAdapter for PodmanRuntime {
             .expect("podman state lock")
             .retained_cache_reports
             .remove(&ownership.env_id);
-        fs::remove_dir_all(&env_dir)
+        remove_readonly_tree(&env_dir)
             .map_err(|e| runtime_err(format!("failed to remove environment private storage: {e}")))
     }
 
@@ -2362,7 +2692,7 @@ impl RuntimeAdapter for PodmanRuntime {
         // Read optional private profile marker (outside `backing/`, unreadable by container).
         let profile_marker_path = env_dir.join(PROFILE_MARKER_FILE);
         let mut cache_mediator: Option<RustCacheMediator> = None;
-        let (target_image_id, rust_mounts) = match fs::symlink_metadata(&profile_marker_path) {
+        let (target_image_id, rust_mounts, overlay_spec_path) = match fs::symlink_metadata(&profile_marker_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(StartContainerError::FailedCleanedUp(
@@ -2411,9 +2741,63 @@ impl RuntimeAdapter for PodmanRuntime {
                             )));
                         }
                     };
-                    let lock_bytes = match read_file_nofollow(
-                        &backing_dir.join("project").join("Cargo.lock"),
-                    ) {
+                    let (build_rustflags, build_env, overlay_spec_opt, lock_bytes_res) =
+                        if let Some(ref ws) = marker.warm_seed_storage {
+                            let (seed_dir, seed_manifest) =
+                                match verify_rust_warm_seed_integrity(
+                                    &self.config.state_dir,
+                                    &ws.seed_id,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
+                                };
+                            if let Err(e) = rust_profile
+                                .policy
+                                .authorize(&rust_cfg.project_id, &rust_cfg.trust_boundary)
+                            {
+                                return Err(StartContainerError::FailedCleanedUp(e));
+                            }
+                            if seed_manifest.project_id != rust_cfg.project_id
+                                || seed_manifest.trust_boundary != rust_cfg.trust_boundary
+                            {
+                                return Err(StartContainerError::FailedCleanedUp(
+                                    ApiError::new(
+                                        ErrorCode::Conflict,
+                                        "warm seed is not authorized for this project or trust boundary",
+                                    )
+                                    .with_detail("reason", "project_or_trust_boundary_denied"),
+                                ));
+                            }
+                            let (spec_path, lock_res) = if ws.mechanism == CowMechanism::KernelOverlay {
+                                let spec_name = ws
+                                    .overlay_spec_file
+                                    .as_deref()
+                                    .unwrap_or("overlay-mounts.json");
+                                let sp = env_dir.join(spec_name);
+                                let lr = read_overlay_file(
+                                    &env_dir.join("ovl/upper/project"),
+                                    &seed_dir.join("payload/project"),
+                                    "Cargo.lock",
+                                );
+                                (Some(sp), lr)
+                            } else {
+                                (None, read_file_nofollow(&backing_dir.join("project").join("Cargo.lock")))
+                            };
+                            (
+                                ws.build_settings.rustflags.clone(),
+                                ws.build_settings.build_env.clone(),
+                                spec_path,
+                                lock_res,
+                            )
+                        } else {
+                            (
+                                None,
+                                BTreeMap::new(),
+                                None,
+                                read_file_nofollow(&backing_dir.join("project").join("Cargo.lock")),
+                            )
+                        };
+                    let lock_bytes = match lock_bytes_res {
                         Ok(b) => b,
                         Err(_) => {
                             return Err(StartContainerError::FailedCleanedUp(
@@ -2490,14 +2874,17 @@ impl RuntimeAdapter for PodmanRuntime {
                             dot_cargo_dir: verified.dot_cargo_dir,
                             toolchain: verified.manifest.toolchain.toolchain,
                             compiler_cache_sock_dir: cache_sock_dir,
+                            build_rustflags,
+                            build_env,
                         }),
+                        overlay_spec_opt,
                     )
                 } else {
-                    (self.preflight.resolved_image_id.as_str(), None)
+                    (self.preflight.resolved_image_id.as_str(), None, None)
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (self.preflight.resolved_image_id.as_str(), None)
+                (self.preflight.resolved_image_id.as_str(), None, None)
             }
             Err(e) => {
                 return Err(StartContainerError::FailedCleanedUp(runtime_err(format!(
@@ -2513,6 +2900,7 @@ impl RuntimeAdapter for PodmanRuntime {
             &mnt_dir,
             &pid_file,
             split.persistent_bytes(),
+            overlay_spec_path.as_deref(),
         ) {
             return Err(self.rollback_failed_start(ownership, &env_dir, e));
         }
@@ -3554,6 +3942,8 @@ mod tests {
             dot_cargo_dir: PathBuf::from("/state/rust-deps/bundles/rdep_0123/readonly/dot-cargo"),
             toolchain: "1.100.1-x86_64-unknown-linux-gnu".to_string(),
             compiler_cache_sock_dir: None,
+            build_rustflags: None,
+            build_env: BTreeMap::new(),
         };
         let args = build_podman_create_args_with_rust(
             &ownership,

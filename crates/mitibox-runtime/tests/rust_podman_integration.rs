@@ -428,6 +428,7 @@ async fn two_fresh_rust_envs_build_locked_registry_and_git_deps_offline_without_
         toolchain: None,
         target: None,
         compiler_cache: RustCompilerCacheMode::Off,
+        warm_seed: None,
     };
 
     let env_a = client
@@ -697,6 +698,7 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
         toolchain: None,
         target: None,
         compiler_cache: RustCompilerCacheMode::Off,
+        warm_seed: None,
     };
 
     // 1. Missing offline inputs fail without enabling networking.
@@ -715,6 +717,7 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await
@@ -746,6 +749,7 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await
@@ -977,6 +981,7 @@ async fn rust_env_retains_cpu_memory_pids_and_writable_disk_limits_without_alter
                 toolchain: None,
                 target: None,
                 compiler_cache: RustCompilerCacheMode::Off,
+                warm_seed: None,
             }),
         })
         .await

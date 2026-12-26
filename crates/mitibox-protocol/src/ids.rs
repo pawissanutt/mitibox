@@ -142,6 +142,14 @@ define_prefixed_hex_id!(
     "Content-addressed immutable Rust dependency bundle identifier (`rdep_<16..=64 lowercase hex>`)."
 );
 
+define_prefixed_hex_id!(
+    RustWarmSeedId,
+    "rseed_",
+    16,
+    64,
+    "Versioned immutable trusted warm Cargo seed identifier (`rseed_<16..=64 lowercase hex>`)."
+);
+
 fn validate_scope_id(value: &str, kind: &'static str) -> Result<(), ValidationError> {
     if value.is_empty() || value.len() > 64 {
         return Err(ValidationError::InvalidId {
@@ -411,5 +419,11 @@ mod tests {
         }
         assert!(ProjectId::parse("a".repeat(65)).is_err());
         assert!(TrustBoundaryId::parse("a".repeat(65)).is_err());
+
+        assert!(RustWarmSeedId::parse("rseed_0123456789abcdef").is_ok());
+        assert!(RustWarmSeedId::parse("rseed_0123456789abcdef0123456789abcdef").is_ok());
+        assert!(RustWarmSeedId::parse("rseed_short").is_err());
+        assert!(RustWarmSeedId::parse("rseed_0123456789ABCDEF").is_err());
+        assert!(RustWarmSeedId::parse("rdep_0123456789abcdef").is_err());
     }
 }

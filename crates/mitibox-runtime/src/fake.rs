@@ -8,6 +8,7 @@ use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
     ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport, RustEnvironmentStatus,
+    RustWarmSeedMode,
     ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId,
     SnapshotMetadata, UnsupportedCapability,
 };
@@ -18,6 +19,7 @@ use crate::adapter::{
     RuntimeOpenServiceStream, RuntimeOpenShell, RuntimeServiceStreamHandle,
     RuntimeServiceTransport, RuntimeShellHandle, StartContainerError,
 };
+use crate::cow::CowCapabilities;
 use crate::ownership::{
     generate_random_hex_16, ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId,
     StorageInspection, StorageOwnership, StorageToken,
@@ -26,6 +28,10 @@ use crate::pty::{RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
 use crate::rust_deps::{
     initial_rust_environment_status, initial_rust_environment_status_with_cache,
     verify_rust_dep_bundle, RustDependencyPolicy, VerifiedImageToolchain,
+};
+use crate::rust_warm_seed::{
+    cloned_warm_seed_report, fallback_warm_seed_report, verify_rust_warm_seed_for_clone,
+    WarmSeedValidationOutcome, WorkspaceDiffStats,
 };
 use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind};
 
@@ -61,6 +67,19 @@ pub struct FakeRustConfig {
     pub toolchain: VerifiedImageToolchain,
     pub policy: RustDependencyPolicy,
     pub compiler_cache_enabled: bool,
+    pub cow_capabilities: CowCapabilities,
+}
+
+impl FakeRustConfig {
+    pub fn default_cow_capabilities() -> CowCapabilities {
+        CowCapabilities::select_preferred(
+            "ext4".to_string(),
+            false,
+            Some("ioctl(FICLONE) not supported on ext4".to_string()),
+            true,
+            None,
+        )
+    }
 }
 
 /// Configuration for the in-memory `FakeRuntime`.
@@ -128,6 +147,24 @@ impl FakeRuntimeConfig {
         rust.compiler_cache_enabled = true;
         Self::with_rust_offline_deps(rust)
     }
+
+    /// Configuration enabling opt-in `RustOfflineDepsV1` and `RustWarmSeedV1` backed by real
+    /// seed verification without Podman.
+    pub fn with_rust_warm_seeds(rust: FakeRustConfig) -> Self {
+        let mut cfg = Self::default();
+        cfg.supported_capabilities
+            .insert(Capability::RustOfflineDepsV1);
+        if rust.compiler_cache_enabled {
+            cfg.supported_capabilities
+                .insert(Capability::RustCompilerCacheV1);
+        }
+        if rust.cow_capabilities.selected.is_some() {
+            cfg.supported_capabilities
+                .insert(Capability::RustWarmSeedV1);
+        }
+        cfg.rust = Some(rust);
+        cfg
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +229,7 @@ struct FakeState {
     snapshots: BTreeMap<SnapshotId, SnapshotMetadata>,
     snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
     snapshot_lockfiles: BTreeMap<SnapshotId, String>,
+    snapshot_archives: BTreeMap<SnapshotId, Vec<u8>>,
     environments: BTreeMap<EnvironmentId, FakeEnvRecord>,
     storage: BTreeMap<EnvironmentId, FakeStorage>,
     containers: BTreeMap<String, ObservedContainer>,
@@ -271,6 +309,9 @@ impl FakeRuntime {
                     }
                     Capability::RustCompilerCacheV1 => {
                         "opt-in mediated Rust compiler cache is not enabled in fake runtime config"
+                    }
+                    Capability::RustWarmSeedV1 => {
+                        "warm Cargo seeds are not enabled in fake runtime config"
                     }
                     Capability::LifecycleV1 => "lifecycle disabled in fake runtime config",
                     Capability::SnapshotImportV1 => {
@@ -1075,6 +1116,9 @@ impl RuntimeAdapter for FakeRuntime {
         if let Some(lockfile) = lockfile_opt {
             state.snapshot_lockfiles.insert(snapshot_id.clone(), lockfile);
         }
+        state
+            .snapshot_archives
+            .insert(snapshot_id.clone(), req.archive_bytes);
         state.snapshots.insert(snapshot_id, meta.clone());
         Ok(meta)
     }
@@ -1162,13 +1206,64 @@ impl RuntimeAdapter for FakeRuntime {
                     rust_cfg,
                     lockfile,
                 )?;
-                if rust_cfg.compiler_cache.is_enabled() {
-                    Some(initial_rust_environment_status_with_cache(
-                        verified.reuse_report,
-                    ))
+                let mut status = if rust_cfg.compiler_cache.is_enabled() {
+                    initial_rust_environment_status_with_cache(verified.reuse_report)
                 } else {
-                    Some(initial_rust_environment_status(verified.reuse_report))
+                    initial_rust_environment_status(verified.reuse_report)
+                };
+                if let Some(ref ws_cfg) = rust_cfg.warm_seed {
+                    let archive = state
+                        .snapshot_archives
+                        .get(&req.snapshot_id)
+                        .ok_or_else(|| {
+                            ApiError::new(ErrorCode::Internal, "stored fake snapshot archive missing")
+                        })?;
+                    let validated = validate_ustar_snapshot(
+                        archive,
+                        Some(&snapshot.digest),
+                        &self.config.limits.snapshot,
+                    )?;
+                    match verify_rust_warm_seed_for_clone(
+                        &rust_fake.state_dir,
+                        &rust_fake.policy,
+                        &rust_fake.image_digest,
+                        &rust_fake.toolchain,
+                        &rust_fake.cow_capabilities,
+                        rust_cfg,
+                        &validated,
+                        archive,
+                        lockfile,
+                    )? {
+                        WarmSeedValidationOutcome::Compatible(verified_seed) => {
+                            let diff = WorkspaceDiffStats::default();
+                            status.warm_seed = Some(cloned_warm_seed_report(
+                                &verified_seed,
+                                ws_cfg.mode,
+                                &diff,
+                                0,
+                            ));
+                        }
+                        WarmSeedValidationOutcome::Incompatible { reason, detail } => {
+                            if ws_cfg.mode == RustWarmSeedMode::Require {
+                                return Err(ApiError::new(ErrorCode::Conflict, detail)
+                                    .with_detail("reason", reason)
+                                    .with_detail("warm_seed_mode", "require")
+                                    .with_detail(
+                                        "backing_filesystem",
+                                        rust_fake.cow_capabilities.filesystem_type.clone(),
+                                    ));
+                            }
+                            status.warm_seed = Some(fallback_warm_seed_report(
+                                &ws_cfg.seed_id,
+                                ws_cfg.mode,
+                                &rust_fake.cow_capabilities.filesystem_type,
+                                reason,
+                                detail,
+                            ));
+                        }
+                    }
                 }
+                Some(status)
             }
         };
 

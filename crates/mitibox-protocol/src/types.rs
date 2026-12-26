@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{ApiError, ErrorCode, ValidationError};
 use crate::ids::{
-    EnvironmentId, ProjectId, RunGeneration, RustDepBundleId, SnapshotDigest, SnapshotId,
-    TrustBoundaryId,
+    EnvironmentId, ProjectId, RunGeneration, RustDepBundleId, RustWarmSeedId, SnapshotDigest,
+    SnapshotId, TrustBoundaryId,
 };
 use crate::version::ProtocolVersion;
 
@@ -32,6 +33,8 @@ pub enum Capability {
     RustOfflineDepsV1,
     /// Opt-in host-mediated read-only Rust compiler result cache for fresh private targets.
     RustCompilerCacheV1,
+    /// Opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write.
+    RustWarmSeedV1,
 }
 
 impl Capability {
@@ -43,6 +46,7 @@ impl Capability {
         Capability::StreamCancellationV1,
         Capability::RustOfflineDepsV1,
         Capability::RustCompilerCacheV1,
+        Capability::RustWarmSeedV1,
     ];
 }
 
@@ -56,6 +60,7 @@ impl fmt::Display for Capability {
             Self::StreamCancellationV1 => "stream_cancellation_v1",
             Self::RustOfflineDepsV1 => "rust_offline_deps_v1",
             Self::RustCompilerCacheV1 => "rust_compiler_cache_v1",
+            Self::RustWarmSeedV1 => "rust_warm_seed_v1",
         };
         f.write_str(s)
     }
@@ -121,6 +126,368 @@ impl RustCompilerCacheMode {
     }
 }
 
+/// Behavior when a requested warm Cargo seed is incompatible or CoW storage is unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustWarmSeedMode {
+    /// Report the reason and fall back to a safe private build with an empty target.
+    #[default]
+    FallbackToPrivate,
+    /// Refuse environment creation if the warm seed cannot be cloned safely with CoW.
+    Require,
+}
+
+/// Supported copy-on-write cloning mechanism (never writable hard links).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CowMechanism {
+    Reflink,
+    KernelOverlay,
+}
+
+/// Outcome of requesting a warm Cargo build seed for a new environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustWarmSeedOutcome {
+    Cloned,
+    FallbackPrivate,
+}
+
+fn is_forbidden_build_env_key(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "SHELL",
+        "TMPDIR",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_NET_OFFLINE",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "MITIBOX_RUST_CACHE_SOCK",
+        "MITIBOX_RUST_CACHE_ROLE",
+        "MITIBOX_RUST_DEPS_DIR",
+    ];
+    if EXACT.contains(&key) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "SSH_",
+        "AWS_",
+        "GITHUB_",
+        "GIT_",
+        "CARGO_REGISTRY_",
+        "CARGO_REGISTRIES_",
+    ];
+    if PREFIXES.iter().any(|p| key.starts_with(p)) {
+        return true;
+    }
+    const SUBSTRINGS: &[&str] = &[
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "API_KEY",
+        "AUTH",
+    ];
+    SUBSTRINGS.iter().any(|s| key.contains(s))
+}
+
+/// Explicit build settings pinned to a warm Cargo seed and validated before cloning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustWarmBuildSettings {
+    pub cargo_profile: String,
+    pub target: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub all_features: bool,
+    #[serde(default)]
+    pub no_default_features: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustflags: Option<String>,
+    #[serde(default)]
+    pub cargo_args: Vec<String>,
+    #[serde(default)]
+    pub build_env: BTreeMap<String, String>,
+}
+
+impl RustWarmBuildSettings {
+    pub fn default_for_target(target: impl Into<String>) -> Self {
+        Self {
+            cargo_profile: "dev".to_string(),
+            target: target.into(),
+            features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+            rustflags: None,
+            cargo_args: vec![
+                "build".to_string(),
+                "--offline".to_string(),
+                "--locked".to_string(),
+            ],
+            build_env: BTreeMap::new(),
+        }
+    }
+
+    /// Return a canonicalized copy with deduplicated sorted features and default `cargo_args` if empty.
+    pub fn canonicalized(&self) -> Self {
+        let mut features = self.features.clone();
+        features.sort();
+        features.dedup();
+        let cargo_args = if self.cargo_args.is_empty() {
+            vec![
+                "build".to_string(),
+                "--offline".to_string(),
+                "--locked".to_string(),
+            ]
+        } else {
+            self.cargo_args.clone()
+        };
+        Self {
+            cargo_profile: self.cargo_profile.clone(),
+            target: self.target.clone(),
+            features,
+            all_features: self.all_features,
+            no_default_features: self.no_default_features,
+            rustflags: self.rustflags.clone(),
+            cargo_args,
+            build_env: self.build_env.clone(),
+        }
+    }
+
+    /// Compute the deterministic SHA-256 digest of the canonicalized build settings.
+    pub fn canonical_sha256(&self) -> SnapshotDigest {
+        let encoded = serde_json::to_vec(&self.canonicalized())
+            .expect("RustWarmBuildSettings serialization is infallible");
+        let hex_digest = hex::encode(Sha256::digest(&encoded));
+        SnapshotDigest::parse(format!("sha256:{hex_digest}"))
+            .expect("sha256 hex digest always matches format")
+    }
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.cargo_profile.is_empty() || self.cargo_profile.len() > 64 {
+            return Err(ValidationError::OutOfBounds {
+                field: "warm_seed.build_settings.cargo_profile",
+                reason: "length must be 1..=64 bytes".to_string(),
+            });
+        }
+        if !self
+            .cargo_profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(ValidationError::OutOfBounds {
+                field: "warm_seed.build_settings.cargo_profile",
+                reason: "must contain only ASCII [A-Za-z0-9_-]".to_string(),
+            });
+        }
+        validate_rust_ident_field("warm_seed.build_settings.target", &self.target)?;
+        if self.features.len() > 64 {
+            return Err(ValidationError::OutOfBounds {
+                field: "warm_seed.build_settings.features",
+                reason: "at most 64 features are permitted".to_string(),
+            });
+        }
+        for feat in &self.features {
+            if feat.is_empty() || feat.len() > 128 {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.features",
+                    reason: "feature length must be 1..=128 bytes".to_string(),
+                });
+            }
+            if !feat
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+            {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.features",
+                    reason: format!("invalid feature name '{feat}'"),
+                });
+            }
+        }
+        if let Some(ref flags) = self.rustflags {
+            if flags.len() > 1024 {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.rustflags",
+                    reason: "length must be <= 1024 bytes".to_string(),
+                });
+            }
+            if flags.bytes().any(|b| b.is_ascii_control()) {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.rustflags",
+                    reason: "must not contain control characters or newlines".to_string(),
+                });
+            }
+        }
+        if self.cargo_args.len() > 32 {
+            return Err(ValidationError::OutOfBounds {
+                field: "warm_seed.build_settings.cargo_args",
+                reason: "at most 32 cargo_args are permitted".to_string(),
+            });
+        }
+        if !self.cargo_args.is_empty() {
+            let first = self.cargo_args[0].as_str();
+            if !matches!(first, "build" | "check" | "test" | "bench") {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.cargo_args",
+                    reason: format!(
+                        "first cargo arg must be one of build|check|test|bench (got '{first}')"
+                    ),
+                });
+            }
+            for arg in &self.cargo_args {
+                if arg.is_empty() || arg.len() > 256 || arg.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(ValidationError::OutOfBounds {
+                        field: "warm_seed.build_settings.cargo_args",
+                        reason: "cargo arg is empty, too long, or contains control characters"
+                            .to_string(),
+                    });
+                }
+                if arg == "--target-dir"
+                    || arg.starts_with("--target-dir=")
+                    || arg == "--manifest-path"
+                    || arg.starts_with("--manifest-path=")
+                    || arg == "--config"
+                    || arg.starts_with("--config=")
+                    || arg == "-Z"
+                    || arg.starts_with("-Z")
+                    || arg == "--offline=false"
+                    || arg == "--frozen=false"
+                {
+                    return Err(ValidationError::OutOfBounds {
+                        field: "warm_seed.build_settings.cargo_args",
+                        reason: format!("forbidden cargo argument '{arg}'"),
+                    });
+                }
+                if arg.contains("..") {
+                    return Err(ValidationError::OutOfBounds {
+                        field: "warm_seed.build_settings.cargo_args",
+                        reason: "cargo arguments must not contain '..' path traversal".to_string(),
+                    });
+                }
+            }
+        }
+        if self.build_env.len() > 32 {
+            return Err(ValidationError::OutOfBounds {
+                field: "warm_seed.build_settings.build_env",
+                reason: "at most 32 build_env entries are permitted".to_string(),
+            });
+        }
+        for (key, val) in &self.build_env {
+            if key.is_empty() || key.len() > 64 {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.build_env",
+                    reason: "env key length must be 1..=64 bytes".to_string(),
+                });
+            }
+            if !key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || key.as_bytes()[0].is_ascii_digit()
+            {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.build_env",
+                    reason: format!("env key '{key}' must match [A-Z_][A-Z0-9_]*"),
+                });
+            }
+            if is_forbidden_build_env_key(key) {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.build_env",
+                    reason: format!("env key '{key}' is reserved or secret-like and forbidden"),
+                });
+            }
+            if val.len() > 512 || val.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.build_settings.build_env",
+                    reason: format!("env value for '{key}' is too long or contains NUL/newlines"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Request configuration for cloning a trusted warm Cargo seed into a private CoW environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustWarmSeedConfig {
+    pub seed_id: RustWarmSeedId,
+    #[serde(default)]
+    pub mode: RustWarmSeedMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_snapshot_digest: Option<SnapshotDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_settings: Option<RustWarmBuildSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_cow_mechanism: Option<CowMechanism>,
+}
+
+impl RustWarmSeedConfig {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(ref rev) = self.expected_base_revision {
+            if rev.is_empty() || rev.len() > 128 {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.expected_base_revision",
+                    reason: "length must be 1..=128 bytes".to_string(),
+                });
+            }
+            if !rev.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+            }) {
+                return Err(ValidationError::OutOfBounds {
+                    field: "warm_seed.expected_base_revision",
+                    reason: "must contain only ASCII [A-Za-z0-9._:/-]".to_string(),
+                });
+            }
+        }
+        if let Some(ref settings) = self.build_settings {
+            settings.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Diagnostic report describing warm Cargo seed cloning or safe fallback behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustWarmSeedReport {
+    pub seed_id: RustWarmSeedId,
+    pub schema_version: u32,
+    pub outcome: RustWarmSeedOutcome,
+    pub mode: RustWarmSeedMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cow_mechanism: Option<CowMechanism>,
+    pub backing_filesystem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot_digest: Option<SnapshotDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_detail: Option<String>,
+    pub unchanged_files: u32,
+    pub modified_files: u32,
+    pub added_files: u32,
+    pub deleted_files: u32,
+    pub seed_logical_bytes: u64,
+    pub seed_allocated_bytes: u64,
+    pub clone_initial_allocated_bytes: u64,
+    pub private_target_verified: bool,
+}
+
 /// Request configuration for an opt-in offline Rust environment.
 ///
 /// Project and trust-boundary scoping are verified strictly outside the guest against host policy.
@@ -137,6 +504,8 @@ pub struct RustEnvironmentConfig {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "RustCompilerCacheMode::is_off")]
     pub compiler_cache: RustCompilerCacheMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_seed: Option<Box<RustWarmSeedConfig>>,
 }
 
 impl RustEnvironmentConfig {
@@ -146,6 +515,9 @@ impl RustEnvironmentConfig {
         }
         if let Some(ref target) = self.target {
             validate_rust_ident_field("rust.target", target)?;
+        }
+        if let Some(ref ws) = self.warm_seed {
+            ws.validate()?;
         }
         Ok(())
     }
@@ -253,6 +625,8 @@ pub struct RustEnvironmentStatus {
     pub dependency_reuse: RustDependencyReuseReport,
     pub compiler_cache: RustCompilerReuseReport,
     pub internal_paths: RustInternalPaths,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_seed: Option<RustWarmSeedReport>,
 }
 
 /// Explanation for a capability that is explicitly unavailable on the current daemon/runtime.
@@ -787,5 +1161,65 @@ mod tests {
             ShellCloseReason::from_api_error(&ApiError::new(ErrorCode::Internal, "other")),
             None
         );
+    }
+
+    #[test]
+    fn warm_seed_build_settings_and_v1_compat() {
+        // Legacy RustEnvironmentConfig JSON without `warm_seed` still deserializes cleanly.
+        let raw = r#"{
+            "project_id": "demo-app",
+            "trust_boundary": "local-trusted",
+            "dep_bundle_id": "rdep_0123456789abcdef"
+        }"#;
+        let cfg: RustEnvironmentConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.compiler_cache, RustCompilerCacheMode::Off);
+        assert!(cfg.warm_seed.is_none());
+        assert!(cfg.validate().is_ok());
+        let reencoded = serde_json::to_value(&cfg).unwrap();
+        assert!(reencoded.get("compiler_cache").is_none());
+        assert!(reencoded.get("warm_seed").is_none());
+
+        let mut settings = RustWarmBuildSettings::default_for_target("x86_64-unknown-linux-gnu");
+        settings.features = vec!["beta".to_string(), "alpha".to_string(), "beta".to_string()];
+        settings
+            .build_env
+            .insert("WARM_BUILD_TAG".to_string(), "base".to_string());
+        assert!(settings.validate().is_ok());
+        let canon = settings.canonicalized();
+        assert_eq!(canon.features, vec!["alpha", "beta"]);
+        let mut settings2 = settings.clone();
+        settings2.features = vec!["alpha".to_string(), "beta".to_string()];
+        assert_eq!(settings.canonical_sha256(), settings2.canonical_sha256());
+
+        for bad_key in [
+            "HOME",
+            "PATH",
+            "RUSTFLAGS",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "MITIBOX_RUST_CACHE_SOCK",
+            "MITIBOX_RUST_CACHE_ROLE",
+            "MITIBOX_RUST_DEPS_DIR",
+            "CARGO_TARGET_DIR",
+            "SSH_AUTH_SOCK",
+            "AWS_SECRET_ACCESS_KEY",
+            "MY_TOKEN",
+            "GITHUB_PAT",
+            "DB_PASSWORD",
+            "API_KEY",
+            "CARGO_REGISTRY_TOKEN",
+            "GIT_CONFIG_GLOBAL",
+            "1BAD",
+        ] {
+            let mut s = RustWarmBuildSettings::default_for_target("x86_64-unknown-linux-gnu");
+            s.build_env.insert(bad_key.to_string(), "x".to_string());
+            assert!(s.validate().is_err(), "expected env key '{bad_key}' to be rejected");
+        }
+
+        for bad_arg in ["--target-dir", "--target-dir=/tmp/x", "--manifest-path", "--config=a", "-Zunstable-options", "--offline=false"] {
+            let mut s = RustWarmBuildSettings::default_for_target("x86_64-unknown-linux-gnu");
+            s.cargo_args = vec!["build".to_string(), bad_arg.to_string()];
+            assert!(s.validate().is_err(), "expected cargo arg '{bad_arg}' to be rejected");
+        }
     }
 }

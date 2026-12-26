@@ -13,11 +13,15 @@ use std::mem;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+/// Composite inode identity `(st_dev, st_ino)` required so files on distinct mounted
+/// filesystems (such as kernel overlayfs `merged` mounts inside `backing/`) never collide.
+pub type InodeKey = (u64, u64);
 
 /// Fixed metadata charge per directory entry (file, directory, or symlink) so an environment
 /// cannot exhaust host inodes/blocks using millions of zero-byte entries.
@@ -108,13 +112,31 @@ struct InodeUsage {
 
 /// Pure-Rust byte quota accounting tracker enforcing a single persistent disk budget.
 ///
-/// Tracks open-unlinked files so an attacker/process cannot bypass the disk cap by holding an
-/// open fd to an unlinked file while continuing to write.
+/// Tracks open-unlinked files and composite `(st_dev, st_ino)` keys so kernel overlayfs
+/// copy-up, whiteouts, and open-unlinked files cannot bypass the disk cap.
 #[derive(Debug)]
 pub struct QuotaTracker {
     budget_bytes: u64,
     used_bytes: u64,
-    inodes: HashMap<u64, InodeUsage>,
+    inodes: HashMap<InodeKey, InodeUsage>,
+}
+
+/// Specification of one kernel overlayfs mount composed inside an environment's `backing/` dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayMountSpec {
+    pub rel_subdir: String,
+    pub lower_dir: PathBuf,
+    pub upper_dir: PathBuf,
+    pub work_dir: PathBuf,
+}
+
+/// Mounted overlayfs metadata used during initial quota scanning.
+#[derive(Debug, Clone)]
+pub struct MountedOverlayInfo {
+    pub dev: u64,
+    pub upper_dir: PathBuf,
+    pub merged_dir: PathBuf,
 }
 
 impl QuotaTracker {
@@ -138,13 +160,53 @@ impl QuotaTracker {
         self.budget_bytes.saturating_sub(self.used_bytes)
     }
 
+    pub fn is_tracked(&self, key: InodeKey) -> bool {
+        self.inodes.contains_key(&key)
+    }
+
     /// Recursively scan `backing_root` without following symlinks and account all existing
     /// persisted entries and regular file sizes against `budget_bytes`.
     pub fn scan_backing_dir(backing_root: &Path, budget_bytes: u64) -> io::Result<Self> {
+        Self::scan_backing_with_overlays(backing_root, &[], budget_bytes)
+    }
+
+    /// Scan `backing_root` while skipping kernel overlayfs mountpoints and instead accounting
+    /// only each overlay's private `upper_dir` entries (including whiteouts).
+    ///
+    /// Read-only `lowerdir` seed bytes are intentionally NOT charged to the clone's writable
+    /// delta budget, while every copy-up, new file, or whiteout IS registered under its
+    /// `(merged_dev, merged_ino)` key so subsequent mutations are charged accurately.
+    pub fn scan_backing_with_overlays(
+        backing_root: &Path,
+        overlays: &[MountedOverlayInfo],
+        budget_bytes: u64,
+    ) -> io::Result<Self> {
         let mut tracker = Self::new(budget_bytes);
         let mut seen_regular_inodes = BTreeSet::new();
-        scan_dir_recursive(backing_root, &mut tracker, &mut seen_regular_inodes)?;
+        let skip_devs: BTreeSet<u64> = overlays.iter().map(|o| o.dev).collect();
+        scan_dir_recursive(
+            backing_root,
+            &skip_devs,
+            &mut tracker,
+            &mut seen_regular_inodes,
+        )?;
+        for ovl in overlays {
+            let mut seen_upper_regular = BTreeSet::new();
+            scan_overlay_upper_recursive(
+                &ovl.upper_dir,
+                &ovl.merged_dir,
+                Path::new(""),
+                ovl.dev,
+                &mut tracker,
+                &mut seen_upper_regular,
+            )?;
+        }
         Ok(tracker)
+    }
+
+    /// Charge metadata overhead for a newly created overlayfs whiteout entry hiding a lower file.
+    pub fn charge_whiteout(&mut self) {
+        self.used_bytes = self.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
     }
 
     /// Check whether creating one new directory entry (+ optional payload bytes) fits in budget.
@@ -160,14 +222,14 @@ impl QuotaTracker {
         Ok(())
     }
 
-    /// Record a newly created inode (regular file, directory, symlink, or FIFO).
-    pub fn register_new_inode(&mut self, ino: u64, size: u64, is_regular: bool, open: bool) {
+    /// Record a newly created (or newly copied-up) inode.
+    pub fn register_new_inode(&mut self, key: InodeKey, size: u64, is_regular: bool, open: bool) {
         self.used_bytes = self
             .used_bytes
             .saturating_add(ENTRY_OVERHEAD_BYTES)
             .saturating_add(if is_regular { size } else { 0 });
         self.inodes.insert(
-            ino,
+            key,
             InodeUsage {
                 size: if is_regular { size } else { 0 },
                 nlink: 1,
@@ -178,8 +240,8 @@ impl QuotaTracker {
     }
 
     /// Ensure an inode discovered on lookup/open is tracked and increment its open reference count.
-    pub fn on_open(&mut self, ino: u64, size: u64, nlink: u64, is_regular: bool) {
-        let entry = self.inodes.entry(ino).or_insert(InodeUsage {
+    pub fn on_open(&mut self, key: InodeKey, size: u64, nlink: u64, is_regular: bool) {
+        let entry = self.inodes.entry(key).or_insert(InodeUsage {
             size: if is_regular { size } else { 0 },
             nlink: nlink.max(1),
             open_count: 0,
@@ -189,9 +251,9 @@ impl QuotaTracker {
     }
 
     /// Decrement open reference count; reclaim bytes only if the inode is also unlinked.
-    pub fn on_release(&mut self, ino: u64) {
+    pub fn on_release(&mut self, key: InodeKey) {
         let mut reclaim = None;
-        if let Some(entry) = self.inodes.get_mut(&ino) {
+        if let Some(entry) = self.inodes.get_mut(&key) {
             entry.open_count = entry.open_count.saturating_sub(1);
             if entry.nlink == 0 && entry.open_count == 0 {
                 reclaim = Some(if entry.is_regular {
@@ -202,7 +264,7 @@ impl QuotaTracker {
             }
         }
         if let Some(size) = reclaim {
-            self.inodes.remove(&ino);
+            self.inodes.remove(&key);
             self.used_bytes = self.used_bytes.saturating_sub(size);
         }
     }
@@ -210,10 +272,10 @@ impl QuotaTracker {
     /// Decrement link count on unlink/overwrite. Always releases the directory-entry overhead
     /// immediately; releases regular file payload bytes only when both `nlink == 0` and
     /// `open_count == 0`.
-    pub fn on_unlink(&mut self, ino: u64, fallback_size: u64, is_regular: bool) {
+    pub fn on_unlink(&mut self, key: InodeKey, fallback_size: u64, is_regular: bool) {
         self.used_bytes = self.used_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES);
         let mut reclaim = None;
-        if let Some(entry) = self.inodes.get_mut(&ino) {
+        if let Some(entry) = self.inodes.get_mut(&key) {
             entry.nlink = entry.nlink.saturating_sub(1);
             if entry.nlink == 0 && entry.open_count == 0 {
                 reclaim = Some(if entry.is_regular {
@@ -226,22 +288,22 @@ impl QuotaTracker {
             reclaim = Some(fallback_size);
         }
         if let Some(size) = reclaim {
-            self.inodes.remove(&ino);
+            self.inodes.remove(&key);
             self.used_bytes = self.used_bytes.saturating_sub(size);
         }
     }
 
     /// Release overhead for a removed empty directory.
-    pub fn on_rmdir(&mut self, ino: u64) {
-        self.inodes.remove(&ino);
+    pub fn on_rmdir(&mut self, key: InodeKey) {
+        self.inodes.remove(&key);
         self.used_bytes = self.used_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES);
     }
 
     /// Charge overhead for a new hardlink to an existing inode.
-    pub fn on_link(&mut self, ino: u64, current_size: u64, nlink_before: u64) -> Result<(), i32> {
+    pub fn on_link(&mut self, key: InodeKey, current_size: u64, nlink_before: u64) -> Result<(), i32> {
         self.try_reserve_entry(0)?;
         self.used_bytes = self.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
-        let entry = self.inodes.entry(ino).or_insert(InodeUsage {
+        let entry = self.inodes.entry(key).or_insert(InodeUsage {
             size: current_size,
             nlink: nlink_before,
             open_count: 0,
@@ -258,7 +320,7 @@ impl QuotaTracker {
     /// When zero growth fits, returns `Err(ENOSPC)`.
     pub fn allowed_write_len(
         &self,
-        _ino: u64,
+        _key: InodeKey,
         current_size: u64,
         offset: u64,
         requested_len: usize,
@@ -301,17 +363,17 @@ impl QuotaTracker {
     }
 
     /// Update accounting after a regular file's size changed from `old_size` to `new_size`.
-    pub fn commit_size_change(&mut self, ino: u64, old_size: u64, new_size: u64) {
+    pub fn commit_size_change(&mut self, key: InodeKey, old_size: u64, new_size: u64) {
         if new_size > old_size {
             self.used_bytes = self.used_bytes.saturating_add(new_size - old_size);
         } else if old_size > new_size {
             self.used_bytes = self.used_bytes.saturating_sub(old_size - new_size);
         }
-        if let Some(entry) = self.inodes.get_mut(&ino) {
+        if let Some(entry) = self.inodes.get_mut(&key) {
             entry.size = new_size;
         } else {
             self.inodes.insert(
-                ino,
+                key,
                 InodeUsage {
                     size: new_size,
                     nlink: 1,
@@ -325,19 +387,23 @@ impl QuotaTracker {
 
 fn scan_dir_recursive(
     dir: &Path,
+    skip_devs: &BTreeSet<u64>,
     tracker: &mut QuotaTracker,
-    seen_regular: &mut BTreeSet<u64>,
+    seen_regular: &mut BTreeSet<InodeKey>,
 ) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         let ft = meta.file_type();
-        let ino = meta.ino();
+        let key: InodeKey = (meta.dev(), meta.ino());
+        if ft.is_dir() && skip_devs.contains(&meta.dev()) {
+            continue;
+        }
         tracker.used_bytes = tracker.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
         if ft.is_dir() {
             tracker.inodes.insert(
-                ino,
+                key,
                 InodeUsage {
                     size: 0,
                     nlink: meta.nlink(),
@@ -345,14 +411,14 @@ fn scan_dir_recursive(
                     is_regular: false,
                 },
             );
-            scan_dir_recursive(&path, tracker, seen_regular)?;
+            scan_dir_recursive(&path, skip_devs, tracker, seen_regular)?;
         } else if ft.is_file() {
             let size = meta.len();
-            if seen_regular.insert(ino) {
+            if seen_regular.insert(key) {
                 tracker.used_bytes = tracker.used_bytes.saturating_add(size);
             }
             tracker.inodes.insert(
-                ino,
+                key,
                 InodeUsage {
                     size,
                     nlink: meta.nlink(),
@@ -362,10 +428,94 @@ fn scan_dir_recursive(
             );
         } else {
             tracker.inodes.insert(
-                ino,
+                key,
                 InodeUsage {
                     size: 0,
                     nlink: meta.nlink(),
+                    open_count: 0,
+                    is_regular: false,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn scan_overlay_upper_recursive(
+    upper_dir: &Path,
+    merged_dir: &Path,
+    rel: &Path,
+    merged_dev: u64,
+    tracker: &mut QuotaTracker,
+    seen_upper_regular: &mut BTreeSet<InodeKey>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(upper_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let upper_path = entry.path();
+        let rel_path = if rel.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel.join(&name)
+        };
+        let upper_meta = fs::symlink_metadata(&upper_path)?;
+        let mode = upper_meta.mode();
+        // Overlayfs whiteout: character device with rdev (0, 0).
+        if (mode & libc::S_IFMT) == libc::S_IFCHR && upper_meta.rdev() == 0 {
+            tracker.used_bytes = tracker.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+            continue;
+        }
+        let merged_path = merged_dir.join(&rel_path);
+        let merged_key: InodeKey = match fs::symlink_metadata(&merged_path) {
+            Ok(mm) => (mm.dev(), mm.ino()),
+            Err(_) => (merged_dev, upper_meta.ino()),
+        };
+        let ft = upper_meta.file_type();
+        tracker.used_bytes = tracker.used_bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+        if ft.is_dir() {
+            tracker.inodes.insert(
+                merged_key,
+                InodeUsage {
+                    size: 0,
+                    nlink: upper_meta.nlink(),
+                    open_count: 0,
+                    is_regular: false,
+                },
+            );
+            scan_overlay_upper_recursive(
+                &upper_path,
+                merged_dir,
+                &rel_path,
+                merged_dev,
+                tracker,
+                seen_upper_regular,
+            )?;
+        } else if ft.is_file() {
+            let size = upper_meta.len();
+            let upper_key = (upper_meta.dev(), upper_meta.ino());
+            if seen_upper_regular.insert(upper_key) {
+                tracker.used_bytes = tracker.used_bytes.saturating_add(size);
+            }
+            tracker.inodes.insert(
+                merged_key,
+                InodeUsage {
+                    size,
+                    nlink: upper_meta.nlink(),
+                    open_count: 0,
+                    is_regular: true,
+                },
+            );
+        } else {
+            tracker.inodes.insert(
+                merged_key,
+                InodeUsage {
+                    size: 0,
+                    nlink: upper_meta.nlink(),
                     open_count: 0,
                     is_regular: false,
                 },
@@ -759,17 +909,170 @@ fn is_dir_mode(mode: u32) -> bool {
     (mode & libc::S_IFMT) == libc::S_IFDIR
 }
 
+fn stat_key(st: &libc::stat) -> InodeKey {
+    (st.st_dev, st.st_ino)
+}
+
+fn validate_overlay_path(p: &Path, label: &str) -> Result<CString, String> {
+    if !p.is_absolute() {
+        return Err(format!("overlay {label} path must be absolute: {}", p.display()));
+    }
+    let bytes = p.as_os_str().as_bytes();
+    if bytes.contains(&0) || bytes.contains(&b',') || bytes.contains(&b':') {
+        return Err(format!(
+            "overlay {label} path contains forbidden ',', ':', or NUL character: {}",
+            p.display()
+        ));
+    }
+    CString::new(bytes).map_err(|_| format!("overlay {label} path contains NUL"))
+}
+
+fn validate_rel_subdir(rel: &str) -> Result<(), String> {
+    if rel.is_empty() || rel.starts_with('/') {
+        return Err(format!("invalid overlay rel_subdir '{rel}'"));
+    }
+    for comp in Path::new(rel).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!(
+                "overlay rel_subdir '{rel}' contains non-normal path component"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Mount an unprivileged kernel `overlayfs` using `userxattr` and return the mounted `st_dev`.
+pub fn mount_kernel_overlay(
+    lower: &Path,
+    upper: &Path,
+    work: &Path,
+    target: &Path,
+) -> Result<u64, String> {
+    validate_overlay_path(lower, "lowerdir")?;
+    validate_overlay_path(upper, "upperdir")?;
+    validate_overlay_path(work, "workdir")?;
+    let target_cstr = validate_overlay_path(target, "target")?;
+
+    let opts = format!(
+        "userxattr,lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    let opts_cstr =
+        CString::new(opts).map_err(|_| "overlay mount options contain NUL byte".to_string())?;
+    // SAFETY: valid NUL-terminated strings for kernel overlayfs mount inside user namespace.
+    let rc = unsafe {
+        libc::mount(
+            c"overlay".as_ptr(),
+            target_cstr.as_ptr(),
+            c"overlay".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            opts_cstr.as_ptr() as *const libc::c_void,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "mount -t overlay (userxattr) failed at '{}': {}",
+            target.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let meta = fs::symlink_metadata(target).map_err(|e| {
+        // SAFETY: clean up mount if stat fails.
+        unsafe {
+            libc::umount2(target_cstr.as_ptr(), libc::MNT_DETACH);
+        }
+        format!("failed to stat mounted overlay '{}': {e}", target.display())
+    })?;
+    Ok(meta.dev())
+}
+
+/// Unmount a previously mounted overlayfs path lazily.
+pub fn unmount_overlay_path(target: &Path) {
+    if let Ok(c) = CString::new(target.as_os_str().as_bytes()) {
+        // SAFETY: valid NUL-terminated path string.
+        unsafe {
+            libc::umount2(c.as_ptr(), libc::MNT_DETACH);
+        }
+    }
+}
+
+/// Probe unprivileged kernel `overlayfs` (`userxattr`) inside `podman unshare` for exact
+/// unchanged mtime preservation, copy-up isolation, whiteout deletion, and opaque dir recreation.
+pub fn probe_kernel_overlay(probe_dir: &Path) -> Result<(), String> {
+    let lower = probe_dir.join("lower");
+    let upper = probe_dir.join("upper");
+    let work = probe_dir.join("work");
+    let merged = probe_dir.join("merged");
+    let sub_lower = lower.join("sub");
+    for d in [&sub_lower, &upper, &work, &merged] {
+        fs::create_dir_all(d).map_err(|e| format!("overlay probe mkdir failed: {e}"))?;
+    }
+    let keep = sub_lower.join("keep.txt");
+    let edit = sub_lower.join("edit.txt");
+    let del = sub_lower.join("del.txt");
+    fs::write(&keep, b"keep-seed").map_err(|e| format!("overlay probe write failed: {e}"))?;
+    fs::write(&edit, b"edit-seed").map_err(|e| format!("overlay probe write failed: {e}"))?;
+    fs::write(&del, b"del-seed").map_err(|e| format!("overlay probe write failed: {e}"))?;
+    let keep_lower_meta =
+        fs::symlink_metadata(&keep).map_err(|e| format!("overlay probe stat failed: {e}"))?;
+
+    let probe_res = (|| -> Result<(), String> {
+        mount_kernel_overlay(&lower, &upper, &work, &merged)?;
+        let ops_res = (|| -> Result<(), String> {
+            let keep_merged_meta = fs::symlink_metadata(merged.join("sub/keep.txt"))
+                .map_err(|e| format!("merged keep stat failed: {e}"))?;
+            if keep_merged_meta.mtime() != keep_lower_meta.mtime()
+                || keep_merged_meta.mtime_nsec() != keep_lower_meta.mtime_nsec()
+            {
+                return Err("overlayfs did not preserve exact nanosecond mtime".to_string());
+            }
+            fs::write(merged.join("sub/edit.txt"), b"edited")
+                .map_err(|e| format!("overlay copy-up write failed: {e}"))?;
+            if fs::read(&edit).map_err(|e| e.to_string())? != b"edit-seed" {
+                return Err("overlay copy-up mutated lowerdir".to_string());
+            }
+            fs::remove_file(merged.join("sub/del.txt"))
+                .map_err(|e| format!("overlay whiteout unlink failed: {e}"))?;
+            if merged.join("sub/del.txt").exists() {
+                return Err("overlay whiteout failed to hide deleted file".to_string());
+            }
+            if fs::read(&del).map_err(|e| e.to_string())? != b"del-seed" {
+                return Err("overlay whiteout mutated lowerdir".to_string());
+            }
+            fs::remove_dir_all(merged.join("sub"))
+                .map_err(|e| format!("overlay rmdir failed: {e}"))?;
+            fs::create_dir(merged.join("sub"))
+                .map_err(|e| format!("overlay opaque mkdir failed: {e}"))?;
+            if merged.join("sub/keep.txt").exists() {
+                return Err("overlay opaque dir leaked lower entry".to_string());
+            }
+            Ok(())
+        })();
+        unmount_overlay_path(&merged);
+        ops_res
+    })();
+
+    let _ = crate::rust_deps::remove_readonly_tree(&upper);
+    let _ = crate::rust_deps::remove_readonly_tree(&work);
+    let _ = crate::rust_deps::remove_readonly_tree(&lower);
+    let _ = fs::remove_dir(&merged);
+    probe_res
+}
+
 struct NodeEntry {
     path_fd: RawFd,
-    backing_ino: u64,
+    backing_key: InodeKey,
     nlookup: u64,
     generation: u64,
 }
 
 struct OpenFile {
     fd: RawFd,
-    backing_ino: u64,
+    backing_key: InodeKey,
     is_regular: bool,
+    tracked: bool,
 }
 
 struct CachedDirEntry {
@@ -827,6 +1130,8 @@ pub struct QuotaFsMeta {
     pub pid: u32,
     pub start_time_ticks: u64,
     pub mountpoint: String,
+    #[serde(default)]
+    pub extra_mountpoints: Vec<String>,
 }
 
 /// Options controlling `mitibox-quotafs` lifetime and metadata persistence.
@@ -837,6 +1142,9 @@ pub struct QuotaFsOptions {
     /// Optional metadata file path written atomically (`0600`) after `mount(2)` succeeds and
     /// before emitting `READY\n`.
     pub pid_file: Option<PathBuf>,
+    /// Optional JSON file containing `Vec<OverlayMountSpec>` to mount inside `backing/` before
+    /// starting FUSE and unmount in reverse order after FUSE exits.
+    pub overlay_spec: Option<PathBuf>,
 }
 
 /// Parse field 22 (`starttime` in clock ticks since boot) from `/proc/<pid>/stat`,
@@ -901,8 +1209,88 @@ pub fn run_quotafs_with_options(
     let mnt_cstr = CString::new(mountpoint.as_os_str().as_bytes())
         .map_err(|_| "mountpoint contains NUL byte".to_string())?;
 
-    let quota = QuotaTracker::scan_backing_dir(backing_dir, budget_bytes)
-        .map_err(|e| format!("failed to scan backing directory {}: {e}", backing_dir.display()))?;
+    // Mount any requested kernel overlayfs layers inside `backing_dir` BEFORE scanning quota
+    // and opening the FUSE mount, so `crun` and FUSE share the exact same mounted overlays.
+    let mut mounted_overlays: Vec<MountedOverlayInfo> = Vec::new();
+    let mut extra_mountpoints_str: Vec<String> = Vec::new();
+    let mut extra_mountpoints_cstr: Vec<CString> = Vec::new();
+    if let Some(ref spec_path) = opts.overlay_spec {
+        let raw = fs::read(spec_path).map_err(|e| {
+            format!(
+                "failed to read overlay spec '{}': {e}",
+                spec_path.display()
+            )
+        })?;
+        let specs: Vec<OverlayMountSpec> = serde_json::from_slice(&raw)
+            .map_err(|e| format!("failed to parse overlay spec JSON: {e}"))?;
+        for spec in specs {
+            if let Err(err) = validate_rel_subdir(&spec.rel_subdir) {
+                for mp in extra_mountpoints_cstr.iter().rev() {
+                    unsafe {
+                        libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+                    }
+                }
+                return Err(err);
+            }
+            let merged_dir = backing_dir.join(&spec.rel_subdir);
+            let target_cstr = match validate_overlay_path(&merged_dir, "merged") {
+                Ok(c) => c,
+                Err(err) => {
+                    for mp in extra_mountpoints_cstr.iter().rev() {
+                        unsafe {
+                            libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            match mount_kernel_overlay(&spec.lower_dir, &spec.upper_dir, &spec.work_dir, &merged_dir)
+            {
+                Ok(dev) => {
+                    extra_mountpoints_str.push(merged_dir.to_string_lossy().into_owned());
+                    extra_mountpoints_cstr.push(target_cstr);
+                    mounted_overlays.push(MountedOverlayInfo {
+                        dev,
+                        upper_dir: spec.upper_dir,
+                        merged_dir,
+                    });
+                }
+                Err(err) => {
+                    for mp in extra_mountpoints_cstr.iter().rev() {
+                        unsafe {
+                            libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let unmount_overlays = |mps: &[CString]| {
+        for mp in mps.iter().rev() {
+            // SAFETY: valid NUL-terminated path strings.
+            unsafe {
+                libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    };
+
+    let overlay_devs: BTreeSet<u64> = mounted_overlays.iter().map(|o| o.dev).collect();
+    let quota = match QuotaTracker::scan_backing_with_overlays(
+        backing_dir,
+        &mounted_overlays,
+        budget_bytes,
+    ) {
+        Ok(q) => q,
+        Err(e) => {
+            unmount_overlays(&extra_mountpoints_cstr);
+            return Err(format!(
+                "failed to scan backing directory {}: {e}",
+                backing_dir.display()
+            ));
+        }
+    };
 
     // SAFETY: opening backing root with O_PATH | O_DIRECTORY | O_CLOEXEC.
     let root_fd = unsafe {
@@ -912,16 +1300,18 @@ pub fn run_quotafs_with_options(
         )
     };
     if root_fd < 0 {
+        let err = io::Error::last_os_error();
+        unmount_overlays(&extra_mountpoints_cstr);
         return Err(format!(
-            "failed to open backing directory {}: {}",
-            backing_dir.display(),
-            io::Error::last_os_error()
+            "failed to open backing directory {}: {err}",
+            backing_dir.display()
         ));
     }
     let root_st = fstat_fd(root_fd).map_err(|errno| {
         unsafe {
             libc::close(root_fd);
         }
+        unmount_overlays(&extra_mountpoints_cstr);
         format!("failed to stat backing root: errno {errno}")
     })?;
 
@@ -936,10 +1326,12 @@ pub fn run_quotafs_with_options(
     // SAFETY: open `/dev/fuse`.
     let fuse_fd = unsafe { libc::open(c"/dev/fuse".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fuse_fd < 0 {
+        let err = io::Error::last_os_error();
         unsafe {
             libc::close(root_fd);
         }
-        return Err(format!("failed to open /dev/fuse: {}", io::Error::last_os_error()));
+        unmount_overlays(&extra_mountpoints_cstr);
+        return Err(format!("failed to open /dev/fuse: {err}"));
     }
 
     let opts_str = format!(
@@ -962,10 +1354,18 @@ pub fn run_quotafs_with_options(
             libc::close(fuse_fd);
             libc::close(root_fd);
         }
+        unmount_overlays(&extra_mountpoints_cstr);
         return Err(format!("failed to mount fuse.mitibox at {}: {err}", mountpoint.display()));
     }
 
-    let mut server = QuotaFsServer::new(fuse_fd, root_fd, root_st.st_ino, quota);
+    let mut server = QuotaFsServer::new(
+        fuse_fd,
+        root_fd,
+        stat_key(&root_st),
+        quota,
+        overlay_devs,
+        extra_mountpoints_cstr,
+    );
 
     if let Some(ref pid_file) = opts.pid_file {
         let pid = std::process::id();
@@ -980,6 +1380,7 @@ pub fn run_quotafs_with_options(
             pid,
             start_time_ticks,
             mountpoint: mountpoint.to_string_lossy().into_owned(),
+            extra_mountpoints: extra_mountpoints_str,
         };
         if let Err(err) = write_quotafs_meta_atomic(pid_file, &meta) {
             server.cleanup_and_unmount(&mnt_cstr);
@@ -1008,44 +1409,59 @@ pub fn run_quotafs_with_options(
 struct QuotaFsServer {
     fuse_fd: RawFd,
     nodes: HashMap<u64, NodeEntry>,
-    ino_to_nodeid: HashMap<u64, u64>,
+    key_to_nodeid: HashMap<InodeKey, u64>,
     next_nodeid: u64,
     next_generation: u64,
     files: HashMap<u64, OpenFile>,
     dirs: HashMap<u64, Vec<CachedDirEntry>>,
     next_fh: u64,
     quota: QuotaTracker,
+    overlay_devs: BTreeSet<u64>,
+    extra_mountpoints: Vec<CString>,
     dont_mask: bool,
     cleaned_up: bool,
 }
 
 impl QuotaFsServer {
-    fn new(fuse_fd: RawFd, root_fd: RawFd, root_ino: u64, quota: QuotaTracker) -> Self {
+    fn new(
+        fuse_fd: RawFd,
+        root_fd: RawFd,
+        root_key: InodeKey,
+        quota: QuotaTracker,
+        overlay_devs: BTreeSet<u64>,
+        extra_mountpoints: Vec<CString>,
+    ) -> Self {
         let mut nodes = HashMap::new();
         nodes.insert(
             FUSE_ROOT_ID,
             NodeEntry {
                 path_fd: root_fd,
-                backing_ino: root_ino,
+                backing_key: root_key,
                 nlookup: 1,
                 generation: 1,
             },
         );
-        let mut ino_to_nodeid = HashMap::new();
-        ino_to_nodeid.insert(root_ino, FUSE_ROOT_ID);
+        let mut key_to_nodeid = HashMap::new();
+        key_to_nodeid.insert(root_key, FUSE_ROOT_ID);
         Self {
             fuse_fd,
             nodes,
-            ino_to_nodeid,
+            key_to_nodeid,
             next_nodeid: FUSE_ROOT_ID + 1,
             next_generation: 2,
             files: HashMap::new(),
             dirs: HashMap::new(),
             next_fh: 1,
             quota,
+            overlay_devs,
+            extra_mountpoints,
             dont_mask: false,
             cleaned_up: false,
         }
+    }
+
+    fn is_overlay_dev(&self, dev: u64) -> bool {
+        self.overlay_devs.contains(&dev)
     }
 
     fn serve_loop(&mut self, watch_stdin: bool) {
@@ -1144,9 +1560,13 @@ impl QuotaFsServer {
                 libc::close(node.path_fd);
             }
         }
-        // SAFETY: lazily detach mountpoint and close `/dev/fuse`.
+        // SAFETY: lazily detach FUSE mountpoint first, then underlying overlayfs mounts in reverse
+        // order, and close `/dev/fuse`.
         unsafe {
             libc::umount2(mnt_cstr.as_ptr(), libc::MNT_DETACH);
+            for mp in self.extra_mountpoints.iter().rev() {
+                libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+            }
             libc::close(self.fuse_fd);
         }
     }
@@ -1210,7 +1630,8 @@ impl QuotaFsServer {
             }
         };
 
-        let (nodeid, generation) = if let Some(&existing_id) = self.ino_to_nodeid.get(&st.st_ino) {
+        let key = stat_key(&st);
+        let (nodeid, generation) = if let Some(&existing_id) = self.key_to_nodeid.get(&key) {
             // Keep existing nodeid and bump lookup count; close duplicate path_fd.
             unsafe {
                 libc::close(child_fd);
@@ -1223,12 +1644,12 @@ impl QuotaFsServer {
             self.next_nodeid += 1;
             let generation = self.next_generation;
             self.next_generation += 1;
-            self.ino_to_nodeid.insert(st.st_ino, nodeid);
+            self.key_to_nodeid.insert(key, nodeid);
             self.nodes.insert(
                 nodeid,
                 NodeEntry {
                     path_fd: child_fd,
-                    backing_ino: st.st_ino,
+                    backing_key: key,
                     nlookup: 1,
                     generation,
                 },
@@ -1259,7 +1680,7 @@ impl QuotaFsServer {
         };
         if remove {
             if let Some(node) = self.nodes.remove(&nodeid) {
-                self.ino_to_nodeid.remove(&node.backing_ino);
+                self.key_to_nodeid.remove(&node.backing_key);
                 // SAFETY: closing dropped node's O_PATH fd.
                 unsafe {
                     libc::close(node.path_fd);
@@ -1428,6 +1849,24 @@ impl QuotaFsServer {
             Ok(s) => s,
             Err(e) => return self.reply_err(unique, e),
         };
+        let before_key = stat_key(&before);
+        let is_lower_copy_up = self.is_overlay_dev(before_key.0) && !self.quota.is_tracked(before_key);
+        let mut copy_up_registered = false;
+        if is_lower_copy_up {
+            let is_reg = is_regular_mode(before.st_mode);
+            let target_size = if is_reg {
+                if req.valid & FATTR_SIZE != 0 {
+                    req.size
+                } else {
+                    before.st_size.max(0) as u64
+                }
+            } else {
+                0
+            };
+            if let Err(e) = self.quota.try_reserve_entry(target_size) {
+                return self.reply_err(unique, e);
+            }
+        }
 
         if req.valid & FATTR_MODE != 0 {
             let mode = (req.mode & !0o6000) as libc::mode_t;
@@ -1435,6 +1874,12 @@ impl QuotaFsServer {
             let rc = unsafe { libc::chmod(proc_path.as_ptr(), mode) };
             if rc != 0 {
                 return self.reply_err(unique, last_errno());
+            }
+            if is_lower_copy_up && !copy_up_registered {
+                let is_reg = is_regular_mode(before.st_mode);
+                let sz = if is_reg { before.st_size.max(0) as u64 } else { 0 };
+                self.quota.register_new_inode(before_key, sz, is_reg, false);
+                copy_up_registered = true;
             }
         }
 
@@ -1454,6 +1899,12 @@ impl QuotaFsServer {
             if rc != 0 {
                 return self.reply_err(unique, last_errno());
             }
+            if is_lower_copy_up && !copy_up_registered {
+                let is_reg = is_regular_mode(before.st_mode);
+                let sz = if is_reg { before.st_size.max(0) as u64 } else { 0 };
+                self.quota.register_new_inode(before_key, sz, is_reg, false);
+                copy_up_registered = true;
+            }
         }
 
         if req.valid & FATTR_SIZE != 0 {
@@ -1461,8 +1912,10 @@ impl QuotaFsServer {
                 return self.reply_err(unique, libc::EINVAL);
             }
             let old_size = before.st_size.max(0) as u64;
-            if let Err(e) = self.quota.check_resize(old_size, req.size) {
-                return self.reply_err(unique, e);
+            if !is_lower_copy_up || copy_up_registered {
+                if let Err(e) = self.quota.check_resize(old_size, req.size) {
+                    return self.reply_err(unique, e);
+                }
             }
             let new_len = match i64::try_from(req.size) {
                 Ok(n) => n,
@@ -1483,7 +1936,12 @@ impl QuotaFsServer {
             if rc != 0 {
                 return self.reply_err(unique, last_errno());
             }
-            self.quota.commit_size_change(before.st_ino, old_size, req.size);
+            if is_lower_copy_up && !copy_up_registered {
+                self.quota.register_new_inode(before_key, req.size, true, false);
+                copy_up_registered = true;
+            } else {
+                self.quota.commit_size_change(before_key, old_size, req.size);
+            }
         }
 
         if req.valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW) != 0 {
@@ -1524,6 +1982,11 @@ impl QuotaFsServer {
             let rc = unsafe { libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0) };
             if rc != 0 {
                 return self.reply_err(unique, last_errno());
+            }
+            if is_lower_copy_up && !copy_up_registered {
+                let is_reg = is_regular_mode(before.st_mode);
+                let sz = if is_reg { before.st_size.max(0) as u64 } else { 0 };
+                self.quota.register_new_inode(before_key, sz, is_reg, false);
             }
         }
 
@@ -1589,7 +2052,8 @@ impl QuotaFsServer {
         }
         match self.register_or_lookup_child(parent_fd, &name) {
             Ok(entry) => {
-                self.quota.register_new_inode(entry.attr.ino, 0, false, false);
+                let key = (self.node_dev(entry.nodeid), entry.attr.ino);
+                self.quota.register_new_inode(key, 0, false, false);
                 self.reply_ok(unique, as_bytes(&entry));
             }
             Err(e) => self.reply_err(unique, e),
@@ -1624,8 +2088,9 @@ impl QuotaFsServer {
         }
         match self.register_or_lookup_child(parent_fd, &name) {
             Ok(entry) => {
+                let key = (self.node_dev(entry.nodeid), entry.attr.ino);
                 self.quota.register_new_inode(
-                    entry.attr.ino,
+                    key,
                     entry.attr.size,
                     is_regular_mode(entry.attr.mode),
                     false,
@@ -1660,7 +2125,8 @@ impl QuotaFsServer {
         }
         match self.register_or_lookup_child(parent_fd, &name) {
             Ok(entry) => {
-                self.quota.register_new_inode(entry.attr.ino, 0, false, false);
+                let key = (self.node_dev(entry.nodeid), entry.attr.ino);
+                self.quota.register_new_inode(key, 0, false, false);
                 self.reply_ok(unique, as_bytes(&entry));
             }
             Err(e) => self.reply_err(unique, e),
@@ -1680,16 +2146,28 @@ impl QuotaFsServer {
             Ok(s) => s,
             Err(e) => return self.reply_err(unique, e),
         };
+        let before_key = stat_key(&before);
+        let is_lower_whiteout =
+            self.is_overlay_dev(before_key.0) && !self.quota.is_tracked(before_key);
+        if is_lower_whiteout {
+            if let Err(e) = self.quota.try_reserve_entry(0) {
+                return self.reply_err(unique, e);
+            }
+        }
         // SAFETY: valid parent fd and name.
         let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) };
         if rc != 0 {
             return self.reply_err(unique, last_errno());
         }
-        self.quota.on_unlink(
-            before.st_ino,
-            before.st_size.max(0) as u64,
-            is_regular_mode(before.st_mode),
-        );
+        if is_lower_whiteout {
+            self.quota.charge_whiteout();
+        } else {
+            self.quota.on_unlink(
+                before_key,
+                before.st_size.max(0) as u64,
+                is_regular_mode(before.st_mode),
+            );
+        }
         self.reply_ok(unique, &[]);
     }
 
@@ -1706,12 +2184,24 @@ impl QuotaFsServer {
             Ok(s) => s,
             Err(e) => return self.reply_err(unique, e),
         };
+        let before_key = stat_key(&before);
+        let is_lower_whiteout =
+            self.is_overlay_dev(before_key.0) && !self.quota.is_tracked(before_key);
+        if is_lower_whiteout {
+            if let Err(e) = self.quota.try_reserve_entry(0) {
+                return self.reply_err(unique, e);
+            }
+        }
         // SAFETY: valid parent fd and name with AT_REMOVEDIR.
         let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
         if rc != 0 {
             return self.reply_err(unique, last_errno());
         }
-        self.quota.on_rmdir(before.st_ino);
+        if is_lower_whiteout {
+            self.quota.charge_whiteout();
+        } else {
+            self.quota.on_rmdir(before_key);
+        }
         self.reply_ok(unique, &[]);
     }
 
@@ -1762,6 +2252,16 @@ impl QuotaFsServer {
             Ok(s) => s,
             Err(e) => return self.reply_err(unique, e),
         };
+        let src_key = stat_key(&src_st);
+        let src_copy_up = self.is_overlay_dev(src_key.0)
+            && !self.quota.is_tracked(src_key)
+            && is_regular_mode(src_st.st_mode);
+        let src_size = src_st.st_size.max(0) as u64;
+        if src_copy_up {
+            if let Err(e) = self.quota.try_reserve_entry(src_size) {
+                return self.reply_err(unique, e);
+            }
+        }
         let dst_st = fstatat_nofollow(new_parent_fd, &new_name).ok();
 
         let rc = if flags == 0 {
@@ -1791,13 +2291,18 @@ impl QuotaFsServer {
             return self.reply_err(unique, last_errno());
         }
 
+        if src_copy_up {
+            self.quota.register_new_inode(src_key, src_size, true, false);
+        }
+
         if let Some(replaced) = dst_st {
-            if replaced.st_ino != src_st.st_ino {
+            let replaced_key = stat_key(&replaced);
+            if replaced_key != src_key && self.quota.is_tracked(replaced_key) {
                 if is_dir_mode(replaced.st_mode) {
-                    self.quota.on_rmdir(replaced.st_ino);
+                    self.quota.on_rmdir(replaced_key);
                 } else {
                     self.quota.on_unlink(
-                        replaced.st_ino,
+                        replaced_key,
                         replaced.st_size.max(0) as u64,
                         is_regular_mode(replaced.st_mode),
                     );
@@ -1831,7 +2336,18 @@ impl QuotaFsServer {
         if is_dir_mode(st.st_mode) {
             return self.reply_err(unique, libc::EPERM);
         }
-        if let Err(e) = self.quota.on_link(st.st_ino, st.st_size.max(0) as u64, st.st_nlink) {
+        let key = stat_key(&st);
+        let size = st.st_size.max(0) as u64;
+        let is_lower_copy_up = self.is_overlay_dev(key.0) && !self.quota.is_tracked(key);
+        if is_lower_copy_up {
+            // Reserve copy-up entry + payload plus the new hardlink directory entry.
+            if let Err(e) = self
+                .quota
+                .try_reserve_entry(size.saturating_add(ENTRY_OVERHEAD_BYTES))
+            {
+                return self.reply_err(unique, e);
+            }
+        } else if let Err(e) = self.quota.on_link(key, size, st.st_nlink) {
             return self.reply_err(unique, e);
         }
         let proc_path = open_proc_fd_path(old_fd);
@@ -1846,8 +2362,14 @@ impl QuotaFsServer {
             )
         };
         if rc != 0 {
-            self.quota.on_unlink(st.st_ino, 0, false);
+            if !is_lower_copy_up {
+                self.quota.on_unlink(key, 0, false);
+            }
             return self.reply_err(unique, last_errno());
+        }
+        if is_lower_copy_up {
+            self.quota.register_new_inode(key, size, true, false);
+            let _ = self.quota.on_link(key, size, st.st_nlink.max(1));
         }
         match self.register_or_lookup_child(new_parent_fd, &name) {
             Ok(entry) => self.reply_ok(unique, as_bytes(&entry)),
@@ -1866,6 +2388,25 @@ impl QuotaFsServer {
         };
         let wants_trunc = (req.flags as libc::c_int) & libc::O_TRUNC != 0;
         let flags = Self::sanitize_open_flags(req.flags);
+        let is_readonly = (flags & libc::O_ACCMODE) == libc::O_RDONLY && !wants_trunc;
+        let pre_st = match fstat_fd(path_fd) {
+            Ok(s) => s,
+            Err(e) => return self.reply_err(unique, e),
+        };
+        let pre_key = stat_key(&pre_st);
+        let is_lower_file = self.is_overlay_dev(pre_key.0) && !self.quota.is_tracked(pre_key);
+        if is_lower_file && !is_readonly {
+            let extra = if wants_trunc {
+                0
+            } else if is_regular_mode(pre_st.st_mode) {
+                pre_st.st_size.max(0) as u64
+            } else {
+                0
+            };
+            if let Err(e) = self.quota.try_reserve_entry(extra) {
+                return self.reply_err(unique, e);
+            }
+        }
         let proc_path = open_proc_fd_path(path_fd);
         // SAFETY: opening backing file through `/proc/self/fd/<path_fd>`.
         let fd = unsafe { libc::open(proc_path.as_ptr(), flags) };
@@ -1881,6 +2422,7 @@ impl QuotaFsServer {
                 return self.reply_err(unique, e);
             }
         };
+        let key = stat_key(&st);
         let is_reg = is_regular_mode(st.st_mode);
         let mut size = st.st_size.max(0) as u64;
         if wants_trunc && is_reg {
@@ -1893,18 +2435,29 @@ impl QuotaFsServer {
                 }
                 return self.reply_err(unique, e);
             }
-            self.quota.commit_size_change(st.st_ino, size, 0);
+            if !is_lower_file {
+                self.quota.commit_size_change(key, size, 0);
+            }
             size = 0;
         }
-        self.quota.on_open(st.st_ino, size, st.st_nlink, is_reg);
+        let tracked = if is_lower_file && is_readonly {
+            false
+        } else if is_lower_file {
+            self.quota.register_new_inode(key, size, is_reg, true);
+            true
+        } else {
+            self.quota.on_open(key, size, st.st_nlink, is_reg);
+            true
+        };
         let fh = self.next_fh;
         self.next_fh += 1;
         self.files.insert(
             fh,
             OpenFile {
                 fd,
-                backing_ino: st.st_ino,
+                backing_key: key,
                 is_regular: is_reg,
+                tracked,
             },
         );
         let out = FuseOpenOut {
@@ -1930,8 +2483,18 @@ impl QuotaFsServer {
         };
 
         let existing = fstatat_nofollow(parent_fd, &name).ok();
-        if existing.is_none() {
-            if let Err(e) = self.quota.try_reserve_entry(0) {
+        let existing_key = existing.as_ref().map(stat_key);
+        let needs_reserve = match existing_key {
+            None => true,
+            Some(k) => self.is_overlay_dev(k.0) && !self.quota.is_tracked(k),
+        };
+        let wants_trunc = (req.flags as libc::c_int) & libc::O_TRUNC != 0;
+        if needs_reserve {
+            let extra = match (&existing, wants_trunc) {
+                (Some(st), false) if is_regular_mode(st.st_mode) => st.st_size.max(0) as u64,
+                _ => 0,
+            };
+            if let Err(e) = self.quota.try_reserve_entry(extra) {
                 return self.reply_err(unique, e);
             }
         }
@@ -1942,7 +2505,6 @@ impl QuotaFsServer {
             flags |= libc::O_EXCL;
         }
         let mode = self.sanitize_mode(req.mode, req.umask);
-        let wants_trunc = (req.flags as libc::c_int) & libc::O_TRUNC != 0;
 
         // SAFETY: valid parent fd, name, sanitized flags and mode.
         let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags, mode as libc::c_uint) };
@@ -1968,20 +2530,28 @@ impl QuotaFsServer {
             }
         };
 
+        let key = stat_key(&st);
         let is_reg = is_regular_mode(st.st_mode);
         let mut size = st.st_size.max(0) as u64;
-        if existing.is_none() {
-            self.quota.register_new_inode(st.st_ino, size, is_reg, true);
+        if needs_reserve {
+            if wants_trunc && is_reg && existing.is_some() {
+                // SAFETY: truncate existing file to 0 bytes.
+                let rc = unsafe { libc::ftruncate(fd, 0) };
+                if rc == 0 {
+                    size = 0;
+                }
+            }
+            self.quota.register_new_inode(key, size, is_reg, true);
         } else {
             if wants_trunc && is_reg {
                 // SAFETY: truncate existing file to 0 bytes.
                 let rc = unsafe { libc::ftruncate(fd, 0) };
                 if rc == 0 {
-                    self.quota.commit_size_change(st.st_ino, size, 0);
+                    self.quota.commit_size_change(key, size, 0);
                     size = 0;
                 }
             }
-            self.quota.on_open(st.st_ino, size, st.st_nlink, is_reg);
+            self.quota.on_open(key, size, st.st_nlink, is_reg);
         }
 
         let fh = self.next_fh;
@@ -1990,8 +2560,9 @@ impl QuotaFsServer {
             fh,
             OpenFile {
                 fd,
-                backing_ino: st.st_ino,
+                backing_key: key,
                 is_regular: is_reg,
+                tracked: true,
             },
         );
         let open_out = FuseOpenOut {
@@ -2036,6 +2607,13 @@ impl QuotaFsServer {
         self.reply_ok(unique, &buf[..n as usize]);
     }
 
+    fn node_dev(&self, nodeid: u64) -> u64 {
+        self.nodes
+            .get(&nodeid)
+            .map(|n| n.backing_key.0)
+            .unwrap_or(0)
+    }
+
     fn op_write(&mut self, unique: u64, body: &[u8]) {
         let req = match read_struct::<FuseWriteIn>(body) {
             Ok(r) => r,
@@ -2050,7 +2628,7 @@ impl QuotaFsServer {
             return self.reply_err(unique, libc::EBADF);
         };
         let fd = open_file.fd;
-        let ino = open_file.backing_ino;
+        let key = open_file.backing_key;
         let is_reg = open_file.is_regular;
 
         let allowed = if is_reg {
@@ -2061,7 +2639,7 @@ impl QuotaFsServer {
             let current_size = st.st_size.max(0) as u64;
             let len = match self
                 .quota
-                .allowed_write_len(ino, current_size, req.offset, req_len)
+                .allowed_write_len(key, current_size, req.offset, req_len)
             {
                 Ok(l) => l,
                 Err(e) => return self.reply_err(unique, e),
@@ -2092,7 +2670,7 @@ impl QuotaFsServer {
         if let Some(old_size) = allowed.1 {
             let new_size = old_size.max(req.offset.saturating_add(written));
             if new_size != old_size {
-                self.quota.commit_size_change(ino, old_size, new_size);
+                self.quota.commit_size_change(key, old_size, new_size);
             }
         }
         let out = FuseWriteOut {
@@ -2134,7 +2712,9 @@ impl QuotaFsServer {
             unsafe {
                 libc::close(open_file.fd);
             }
-            self.quota.on_release(open_file.backing_ino);
+            if open_file.tracked {
+                self.quota.on_release(open_file.backing_key);
+            }
         }
         self.reply_ok(unique, &[]);
     }
@@ -2292,7 +2872,8 @@ impl QuotaFsServer {
         if rc != 0 {
             return self.reply_err(unique, rc);
         }
-        self.quota.commit_size_change(open_file.backing_ino, old_size, new_size);
+        self.quota
+            .commit_size_change(open_file.backing_key, old_size, new_size);
         self.reply_ok(unique, &[]);
     }
 
@@ -2332,44 +2913,93 @@ mod tests {
         let budget = ENTRY_OVERHEAD_BYTES + 100;
         let mut q = QuotaTracker::new(budget);
         q.try_reserve_entry(0).unwrap();
-        q.register_new_inode(10, 0, true, true);
+        q.register_new_inode((1, 10), 0, true, true);
         assert_eq!(q.remaining_bytes(), 100);
 
         // Fit 60 bytes cleanly.
-        assert_eq!(q.allowed_write_len(10, 0, 0, 60).unwrap(), 60);
-        q.commit_size_change(10, 0, 60);
+        assert_eq!(q.allowed_write_len((1, 10), 0, 0, 60).unwrap(), 60);
+        q.commit_size_change((1, 10), 0, 60);
         assert_eq!(q.remaining_bytes(), 40);
 
         // Growing by 70 bytes truncates to exact remaining 40 bytes (POSIX short write).
-        assert_eq!(q.allowed_write_len(10, 60, 60, 70).unwrap(), 40);
-        q.commit_size_change(10, 60, 100);
+        assert_eq!(q.allowed_write_len((1, 10), 60, 60, 70).unwrap(), 40);
+        q.commit_size_change((1, 10), 60, 100);
         assert_eq!(q.remaining_bytes(), 0);
 
         // Any further growth fails with ENOSPC.
-        assert_eq!(q.allowed_write_len(10, 100, 100, 1), Err(libc::ENOSPC));
+        assert_eq!(q.allowed_write_len((1, 10), 100, 100, 1), Err(libc::ENOSPC));
         assert_eq!(q.check_resize(100, 101), Err(libc::ENOSPC));
 
         // Overwriting wholly inside existing file size succeeds even at 100% full.
-        assert_eq!(q.allowed_write_len(10, 100, 20, 50).unwrap(), 50);
+        assert_eq!(q.allowed_write_len((1, 10), 100, 20, 50).unwrap(), 50);
 
         // Shrinking releases quota for new writes.
-        q.commit_size_change(10, 100, 25);
+        q.commit_size_change((1, 10), 100, 25);
         assert_eq!(q.remaining_bytes(), 75);
-        assert_eq!(q.allowed_write_len(10, 25, 25, 75).unwrap(), 75);
+        assert_eq!(q.allowed_write_len((1, 10), 25, 25, 75).unwrap(), 75);
+    }
+
+    #[test]
+    fn quota_tracker_separates_identical_inos_on_different_devices() {
+        let mut q = QuotaTracker::new(100_000);
+        q.register_new_inode((1, 7), 100, true, false);
+        q.register_new_inode((2, 7), 250, true, false);
+        assert!(q.is_tracked((1, 7)));
+        assert!(q.is_tracked((2, 7)));
+        assert_eq!(q.used_bytes(), 2 * ENTRY_OVERHEAD_BYTES + 350);
+
+        q.on_unlink((1, 7), 100, true);
+        assert!(q.is_tracked((2, 7)));
+        assert_eq!(q.used_bytes(), ENTRY_OVERHEAD_BYTES + 250);
+    }
+
+    #[test]
+    fn scan_backing_with_overlays_ignores_lower_and_counts_upper_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("backing");
+        let home = backing.join("home");
+        let upper = dir.path().join("upper");
+        let merged = dir.path().join("merged");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&merged).unwrap();
+
+        fs::write(home.join("h.txt"), vec![b'h'; 20]).unwrap();
+        let u1 = upper.join("u1.txt");
+        fs::write(&u1, vec![b'u'; 50]).unwrap();
+        fs::hard_link(&u1, upper.join("u2.txt")).unwrap();
+        // Pretend merged has u1/u2 too with a distinct dev if mounted, otherwise same dev.
+        fs::write(merged.join("u1.txt"), vec![b'u'; 50]).unwrap();
+        fs::write(merged.join("u2.txt"), vec![b'u'; 50]).unwrap();
+
+        let ovl = MountedOverlayInfo {
+            dev: 999999,
+            upper_dir: upper,
+            merged_dir: merged,
+        };
+        let q = QuotaTracker::scan_backing_with_overlays(&backing, &[ovl], 1024 * 1024).unwrap();
+        // home (dir) + home/h.txt (20) + u1.txt (50 once) + u2.txt (overhead only, hardlinked in upper)
+        assert_eq!(q.used_bytes(), 4 * ENTRY_OVERHEAD_BYTES + 20 + 50);
+
+        // Whiteout adds entry overhead and fails if over budget.
+        let mut tight = QuotaTracker::new(ENTRY_OVERHEAD_BYTES);
+        assert!(tight.try_reserve_entry(0).is_ok());
+        tight.charge_whiteout();
+        assert_eq!(tight.try_reserve_entry(0), Err(libc::ENOSPC));
     }
 
     #[test]
     fn open_unlinked_file_holds_quota_until_release() {
         let mut q = QuotaTracker::new(ENTRY_OVERHEAD_BYTES * 2 + 1000);
-        q.register_new_inode(42, 600, true, true);
+        q.register_new_inode((1, 42), 600, true, true);
         assert_eq!(q.used_bytes(), ENTRY_OVERHEAD_BYTES + 600);
 
         // Unlink releases directory entry overhead but retains payload while still open.
-        q.on_unlink(42, 600, true);
+        q.on_unlink((1, 42), 600, true);
         assert_eq!(q.used_bytes(), 600);
 
         // Releasing final open handle reclaims payload bytes.
-        q.on_release(42);
+        q.on_release((1, 42));
         assert_eq!(q.used_bytes(), 0);
     }
 

@@ -1,23 +1,33 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mitibox_runtime::quotafs::{probe_fuse_mount, run_quotafs_with_options, QuotaFsOptions};
+use mitibox_runtime::quotafs::{
+    probe_fuse_mount, probe_kernel_overlay, run_quotafs_with_options, QuotaFsOptions,
+};
+use mitibox_runtime::rust_warm_seed::execute_overlay_staging_plan;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut probe = false;
+    let mut probe_overlay = false;
     let mut probe_dir: Option<PathBuf> = None;
     let mut backing: Option<PathBuf> = None;
     let mut mountpoint: Option<PathBuf> = None;
     let mut budget_bytes: Option<u64> = None;
     let mut persist = false;
     let mut pid_file: Option<PathBuf> = None;
+    let mut overlay_spec: Option<PathBuf> = None;
+    let mut stage_overlay_diff: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--probe" => {
                 probe = true;
+                i += 1;
+            }
+            "--probe-overlay" => {
+                probe_overlay = true;
                 i += 1;
             }
             "--persist" => {
@@ -30,6 +40,22 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 pid_file = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--overlay-spec" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --overlay-spec requires a path");
+                    return ExitCode::from(2);
+                };
+                overlay_spec = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--stage-overlay-diff" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --stage-overlay-diff requires a path");
+                    return ExitCode::from(2);
+                };
+                stage_overlay_diff = Some(PathBuf::from(v));
                 i += 2;
             }
             "--probe-dir" => {
@@ -83,15 +109,34 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         probe_fuse_mount(&dir)
+    } else if probe_overlay {
+        let Some(dir) = probe_dir else {
+            eprintln!("error: --probe-overlay requires --probe-dir <path>");
+            return ExitCode::from(2);
+        };
+        probe_kernel_overlay(&dir)
+    } else if let Some(plan_path) = stage_overlay_diff {
+        execute_overlay_staging_plan(&plan_path).and_then(|stats| {
+            let json = serde_json::to_string(&stats)
+                .map_err(|e| format!("failed to serialize staging diff stats: {e}"))?;
+            println!("{json}");
+            Ok(())
+        })
     } else {
         let (Some(b), Some(m), Some(budget)) = (backing, mountpoint, budget_bytes) else {
             eprintln!(
-                "usage: mitibox-quotafs --backing <dir> --mountpoint <dir> --budget-bytes <bytes> [--persist] [--pid-file <path>]\n\
-                 \x20      mitibox-quotafs --probe --probe-dir <dir>"
+                "usage: mitibox-quotafs --backing <dir> --mountpoint <dir> --budget-bytes <bytes> [--persist] [--pid-file <path>] [--overlay-spec <path>]\n\
+                 \x20      mitibox-quotafs --probe --probe-dir <dir>\n\
+                 \x20      mitibox-quotafs --probe-overlay --probe-dir <dir>\n\
+                 \x20      mitibox-quotafs --stage-overlay-diff <plan-json-path>"
             );
             return ExitCode::from(2);
         };
-        let opts = QuotaFsOptions { persist, pid_file };
+        let opts = QuotaFsOptions {
+            persist,
+            pid_file,
+            overlay_spec,
+        };
         run_quotafs_with_options(&b, &m, budget, &opts)
     };
 

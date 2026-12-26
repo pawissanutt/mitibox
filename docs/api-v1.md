@@ -83,6 +83,7 @@ Capabilities are enumerated in `Capability`:
 - `stream_cancellation_v1` — explicit cancellation of in-flight operations and streams
 - `rust_offline_deps_v1` — opt-in offline Rust profile with pinned toolchain and immutable vendored Cargo dependencies
 - `rust_compiler_cache_v1` — opt-in host-mediated read-only Rust compiler result cache for fresh private targets
+- `rust_warm_seed_v1` — opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write (additive optional `warm_seed` fields on `RustEnvironmentConfig` and `RustEnvironmentStatus`; omitted when unset)
 
 `ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
 - If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.
@@ -104,6 +105,8 @@ Podman container IDs, OCI bundle paths, image references, and host storage paths
 | `OperationId` | `1..=128` ASCII `[A-Za-z0-9._:-]` (not `.` or `..`) | Client-supplied idempotency key for mutating operations |
 | `ShellId` | `sh_<16..=64 lowercase hex>` | Opaque interactive shell session identifier |
 | `ServiceStreamId` | `svc_<16..=64 lowercase hex>` | Opaque internal loopback service stream identifier |
+| `RustDepBundleId` | `rdep_<16..=64 lowercase hex>` | Content-addressed immutable Rust dependency bundle identifier |
+| `RustWarmSeedId` | `rseed_<16..=64 lowercase hex>` | Versioned immutable trusted warm Cargo build seed identifier |
 
 ### 4.2 Resource Profile
 `ResourceProfile` specifies bounded per-environment budgets and uses `#[serde(deny_unknown_fields)]` so no host bind mounts or runtime passthrough options can sneak in:

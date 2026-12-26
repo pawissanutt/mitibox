@@ -4,6 +4,7 @@
 //! host storage directories) stay strictly private behind `RuntimeAdapter`.
 
 pub mod adapter;
+pub mod cow;
 pub mod fake;
 pub mod netns;
 pub mod ownership;
@@ -13,12 +14,18 @@ pub mod quotafs;
 pub mod rust_cache;
 pub mod rust_cache_wire;
 pub mod rust_deps;
+pub mod rust_warm_seed;
 pub mod snapshot;
 
 pub use adapter::{
     ProvisionedStorage, RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo,
     RuntimeOpenServiceStream, RuntimeOpenShell, RuntimeServiceStreamHandle,
     RuntimeServiceTransport, RuntimeShellHandle, StartContainerError,
+};
+pub use cow::{
+    measure_disk_allocation, measure_env_private_delta_allocation, probe_filesystem_type,
+    probe_reflink_support, reflink_clone_tree, CowCapabilities, DiskAllocationStats,
+    ReflinkCloneStats,
 };
 pub use fake::{
     FakeRuntime, FakeRuntimeConfig, FakeRustConfig, FakeServiceHandler, FakeStartFault,
@@ -31,10 +38,10 @@ pub use ownership::{
     StorageToken,
 };
 pub use podman::{
-    build_podman_create_args, build_podman_create_args_with_rust, parse_podman_inspect_json,
-    parse_podman_ps_json, ExecOutput, PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig,
-    PreflightReport, RustContainerMounts, RustProfileConfig, StartFaultStage,
-    VerifiedRustProfile, WritableBudgetSplit,
+    build_podman_create_args, build_podman_create_args_with_rust, locate_quotafs_bin,
+    parse_podman_inspect_json, parse_podman_ps_json, resolve_local_pinned_image, ExecOutput,
+    PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, PreflightReport, RustContainerMounts,
+    RustProfileConfig, StartFaultStage, VerifiedRustProfile, WritableBudgetSplit,
 };
 pub use pty::{build_podman_exec_pty_args, PodmanPty, RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
 pub use rust_cache::{
@@ -58,6 +65,15 @@ pub use rust_deps::{
     CONTAINER_RUSTUP_HOME, CONTAINER_RUST_CARGO_CONFIG_DIR, CONTAINER_RUST_CARGO_CONFIG_FILE,
     CONTAINER_RUST_CARGO_HOME, CONTAINER_RUST_DEPS_DIR, CONTAINER_RUST_TARGET_DIR,
     CONTAINER_RUST_VENDOR_DIR, CONTAINER_RUST_WORKSPACE_DIR, RUST_DEP_BUNDLE_SCHEMA_VERSION,
+};
+pub use rust_warm_seed::{
+    apply_snapshot_diff_to_workspace, build_rust_warm_seed, cloned_warm_seed_report,
+    execute_overlay_staging_plan, fallback_warm_seed_report, inspect_rust_warm_seed,
+    list_rust_warm_seeds, read_overlay_file, verify_rust_warm_seed_for_clone,
+    verify_rust_warm_seed_integrity, warm_seed_dir_path, BuildRustWarmSeedRequest,
+    BuiltRustWarmSeed, OverlayStagingPlan, RustWarmSeedManifest, SeedWorkspaceEntry,
+    SeedWorkspaceEntryKind, VerifiedWarmSeed, WarmSeedValidationOutcome, WorkspaceDiffStats,
+    RUST_WARM_SEED_SCHEMA_VERSION,
 };
 pub use snapshot::{
     compute_snapshot_digest, extract_validated_ustar_snapshot, pack_directory_snapshot,

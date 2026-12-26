@@ -10,11 +10,13 @@ MitiBox is a standalone local Linux development environment service, Rust client
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
 - [`docs/rust-compiler-cache.md`](docs/rust-compiler-cache.md): Opt-in host-mediated read-only Rust compiler result cache (`mediated_rustc_v1`), `mbx` evaluation, trust/HMAC boundary, and test results.
+- [`docs/rust-warm-seeds.md`](docs/rust-warm-seeds.md): Opt-in versioned immutable trusted warm Cargo seeds, rootless CoW proof (`FICLONE` vs kernel `overlayfs` + overlay-aware `mitibox-quotafs`), validation matrix, and measured disk/compile results.
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
 - [`profiles/rust-shell/`](profiles/rust-shell/): Opt-in reproducible offline Rust OCI profile (`Containerfile` and digest-pinned `build-local-profile.sh`).
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
 - [`examples/offline-rust-app/`](examples/offline-rust-app/): Minimal offline Rust app template and dependency preparation guide.
 - [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`).
+- [`fixtures/rust-warm-seed/`](fixtures/rust-warm-seed/): Self-contained multi-crate Rust regression fixture (local path crate, build script file/env tracking, removable module) for warm seed CoW tests.
 - [`scripts/package-client.sh`](scripts/package-client.sh): Reproducible local packaging script producing versioned `.crate` archives, an offline Cargo directory-source bundle, `fixtures/protocol/v1/`, and `SHA256SUMS` (no external publishing, zero relative path dependencies).
 
 ---
@@ -202,6 +204,7 @@ cargo test -p mitibox-daemon --test shell_pty                   # Resumable PTYs
 cargo test -p mitibox-daemon --test rust_offline_deps           # Opt-in offline Rust policy, lockfile, and reuse reports
 cargo test -p mitibox-daemon --test rust_compiler_cache         # Opt-in mediated compiler cache capability and reporting
 cargo test -p mitibox-runtime --test rust_compiler_cache_host   # Real-Cargo host compiler cache reuse, isolation & rejection
+cargo test -p mitibox-daemon --test rust_warm_seeds             # Opt-in warm Cargo seed trust, policy, fallback, and refusal rules
 cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, errors
 cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check
 ```
@@ -225,4 +228,7 @@ cargo test -p mitibox-runtime --test rust_podman_integration -- --ignored --test
 
 # Opt-in mediated Rust compiler cache rootless Podman E2E suite:
 cargo test -p mitibox-runtime --test rust_compiler_cache_podman -- --ignored --test-threads=1 --nocapture
+
+# Opt-in trusted warm Cargo seed CoW suite (unchanged, edit, deletion, build script, toolchain, isolation, quota, unsupported CoW):
+cargo test -p mitibox-runtime --test rust_warm_seed_podman_integration -- --ignored --test-threads=1 --nocapture
 ```

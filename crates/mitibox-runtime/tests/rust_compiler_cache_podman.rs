@@ -422,6 +422,7 @@ async fn podman_mediated_compiler_cache_concurrent_isolation_parity_and_rejectio
         toolchain: None,
         target: None,
         compiler_cache: mode,
+        warm_seed: None,
     };
 
     let env_a = client
