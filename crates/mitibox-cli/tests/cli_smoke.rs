@@ -992,7 +992,33 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
     let live_text = String::from_utf8_lossy(&live_st.stdout);
     assert!(live_text.contains("governance_version: 1"));
     assert!(live_text.contains("rdep_1234567890abcdef"));
+    assert!(
+        live_text.contains("inactive-over-budget")
+            && live_text.contains("compiler-cache")
+            && live_text.contains("warm-seeds"),
+        "human-readable status must print directly usable kebab-case CLI names: {live_text}"
+    );
+    assert!(!live_text.contains("inactive_over_budget"));
     assert!(!live_text.contains(state_dir.to_str().unwrap()));
+
+    let live_gc_human = Command::new(bin)
+        .args([
+            "--socket",
+            &sock_str,
+            "cache",
+            "cleanup",
+            "--mode",
+            "inactive-over-budget",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(live_gc_human.status.success());
+    let gc_human_text = String::from_utf8_lossy(&live_gc_human.stdout);
+    assert!(
+        gc_human_text.contains("mode=inactive-over-budget"),
+        "human-readable cleanup must print usable kebab-case mode: {gc_human_text}"
+    );
 
     let live_gc = Command::new(bin)
         .args([

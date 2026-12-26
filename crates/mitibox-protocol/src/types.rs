@@ -821,6 +821,10 @@ pub struct RustCacheStoreStatus {
     pub incomplete_write_count: u32,
     #[serde(default)]
     pub entries: Vec<RustCacheEntrySummary>,
+    #[serde(default)]
+    pub entries_truncated: bool,
+    #[serde(default)]
+    pub omitted_entry_count: u32,
 }
 
 /// Per-project aggregated storage accounting across all three Rust cache stores.
@@ -890,6 +894,12 @@ pub struct RustCacheStatusReport {
     pub supported_cleanup_modes: Vec<RustCacheCleanupMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_reservations: Vec<RustCacheReservationSummary>,
+    #[serde(default)]
+    pub details_truncated: bool,
+    #[serde(default)]
+    pub omitted_project_count: u32,
+    #[serde(default)]
+    pub omitted_reservation_count: u32,
 }
 
 /// Record of one cache entry reclaimed (or planned for reclamation in dry-run) during cleanup.

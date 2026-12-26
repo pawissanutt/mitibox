@@ -26,13 +26,14 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rust_cache_wire::{
-    classify_and_plan_rustc_call, compute_action_key, file_is_executable,
+    classify_and_plan_rustc_call, compute_action_key, decode_string_payload, file_is_executable,
     is_safe_single_filename, parse_and_template_dep_info, parse_and_template_stderr_artifacts,
     read_wire_frame, rewrite_and_validate_stderr_artifacts, rewrite_paths, sha256_hex,
     write_wire_frame, ActionResp, CachePlan, FetchActionReq, LookupManifestReq, ManifestResp,
     ReportEventReq, StoreActionReq, WireActionStatus, WireArtifactPayload, WireEventKind,
     WireManifestStatus, MAX_ACTION_FRAME_BYTES, MAX_META_FRAME_BYTES, MSG_ACK_RESP,
-    MSG_ACTION_RESP, MSG_FETCH_ACTION_REQ, MSG_LOOKUP_MANIFEST_REQ, MSG_MANIFEST_RESP,
+    MSG_ACTION_RESP, MSG_ERROR_RESP, MSG_FETCH_ACTION_REQ, MSG_LOOKUP_MANIFEST_REQ,
+    MSG_MANIFEST_RESP,
     MSG_REPORT_EVENT_REQ, MSG_STORE_ACTION_REQ,
 };
 
@@ -83,7 +84,12 @@ fn main() -> ExitCode {
     // 1. Lookup manifest candidates by primary_key.
     let manifest_resp = match query_manifest(&sock_path, &primary_key) {
         Ok(resp) => resp,
-        Err(_) => {
+        Err(MediatorCallError::AlreadyBypassed) => {
+            // Host mediator already recorded the bypass with its authoritative reason
+            // (e.g., cache_store_disabled, cache_policy_corrupt, cache_lease_unavailable).
+            return exec_passthrough(rustc_path, rustc_args);
+        }
+        Err(MediatorCallError::Unavailable) => {
             report_event(
                 &sock_path,
                 WireEventKind::Bypass,
@@ -166,7 +172,11 @@ fn main() -> ExitCode {
                     reject_before_compile = true;
                 }
             },
-            Err(_) => {
+            Err(MediatorCallError::AlreadyBypassed) => {
+                // Host mediator already recorded the bypass reason once.
+                return exec_passthrough(rustc_path, rustc_args);
+            }
+            Err(MediatorCallError::Unavailable) => {
                 report_event(
                     &sock_path,
                     WireEventKind::Bypass,
@@ -207,7 +217,7 @@ fn main() -> ExitCode {
 
     // 4. Only explicit producer runs attempt to publish compiled outputs.
     if is_producer {
-        if let Err(reason) = try_store_action(
+        match try_store_action(
             &sock_path,
             &primary_key,
             &out_dir,
@@ -216,11 +226,19 @@ fn main() -> ExitCode {
             &output.stdout,
             &output.stderr,
         ) {
-            if !reject_before_compile {
-                report_event(&sock_path, WireEventKind::Miss, "", 0, 0);
+            StoreOutcome::Stored => {}
+            StoreOutcome::AlreadyAccountedByMediator => {
+                // Mediator already counted the bypass once with its exact reason
+                // (e.g., `cache_budget_exceeded` or `cache_store_disabled`).
+                return ExitCode::SUCCESS;
             }
-            report_event(&sock_path, WireEventKind::Bypass, reason, 0, 0);
-            return ExitCode::SUCCESS;
+            StoreOutcome::Bypass(reason) => {
+                if !reject_before_compile {
+                    report_event(&sock_path, WireEventKind::Miss, "", 0, 0);
+                }
+                report_event(&sock_path, WireEventKind::Bypass, reason, 0, 0);
+                return ExitCode::SUCCESS;
+            }
         }
     }
 
@@ -243,19 +261,50 @@ fn connect_sock(sock_path: &str) -> std::io::Result<UnixStream> {
     Ok(s)
 }
 
-fn query_manifest(sock_path: &str, primary_key: &str) -> std::io::Result<ManifestResp> {
-    let mut s = connect_sock(sock_path)?;
+enum MediatorCallError {
+    AlreadyBypassed,
+    Unavailable,
+}
+
+enum StoreOutcome {
+    Stored,
+    AlreadyAccountedByMediator,
+    Bypass(&'static str),
+}
+
+fn is_mediator_accounted_bypass(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cache_store_disabled"
+            | "cache_budget_exceeded"
+            | "cache_policy_corrupt"
+            | "cache_lease_unavailable"
+    )
+}
+
+fn query_manifest(sock_path: &str, primary_key: &str) -> Result<ManifestResp, MediatorCallError> {
+    let mut s = connect_sock(sock_path).map_err(|_| MediatorCallError::Unavailable)?;
     let payload = LookupManifestReq {
         primary_key: primary_key.to_string(),
     }
     .encode();
-    write_wire_frame(&mut s, MSG_LOOKUP_MANIFEST_REQ, &payload, MAX_META_FRAME_BYTES)?;
-    match read_wire_frame(&mut s, MAX_META_FRAME_BYTES)? {
-        Some((MSG_MANIFEST_RESP, bytes)) => ManifestResp::decode(&bytes),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unexpected response to LookupManifest",
-        )),
+    write_wire_frame(&mut s, MSG_LOOKUP_MANIFEST_REQ, &payload, MAX_META_FRAME_BYTES)
+        .map_err(|_| MediatorCallError::Unavailable)?;
+    match read_wire_frame(&mut s, MAX_META_FRAME_BYTES)
+        .map_err(|_| MediatorCallError::Unavailable)?
+    {
+        Some((MSG_MANIFEST_RESP, bytes)) => {
+            ManifestResp::decode(&bytes).map_err(|_| MediatorCallError::Unavailable)
+        }
+        Some((MSG_ERROR_RESP, bytes)) => {
+            if let Ok(code) = decode_string_payload(&bytes) {
+                if is_mediator_accounted_bypass(&code) {
+                    return Err(MediatorCallError::AlreadyBypassed);
+                }
+            }
+            Err(MediatorCallError::Unavailable)
+        }
+        _ => Err(MediatorCallError::Unavailable),
     }
 }
 
@@ -263,20 +312,30 @@ fn fetch_action(
     sock_path: &str,
     primary_key: &str,
     action_key: &str,
-) -> std::io::Result<ActionResp> {
-    let mut s = connect_sock(sock_path)?;
+) -> Result<ActionResp, MediatorCallError> {
+    let mut s = connect_sock(sock_path).map_err(|_| MediatorCallError::Unavailable)?;
     let payload = FetchActionReq {
         primary_key: primary_key.to_string(),
         action_key: action_key.to_string(),
     }
     .encode();
-    write_wire_frame(&mut s, MSG_FETCH_ACTION_REQ, &payload, MAX_META_FRAME_BYTES)?;
-    match read_wire_frame(&mut s, MAX_ACTION_FRAME_BYTES)? {
-        Some((MSG_ACTION_RESP, bytes)) => ActionResp::decode(&bytes),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unexpected response to FetchAction",
-        )),
+    write_wire_frame(&mut s, MSG_FETCH_ACTION_REQ, &payload, MAX_META_FRAME_BYTES)
+        .map_err(|_| MediatorCallError::Unavailable)?;
+    match read_wire_frame(&mut s, MAX_ACTION_FRAME_BYTES)
+        .map_err(|_| MediatorCallError::Unavailable)?
+    {
+        Some((MSG_ACTION_RESP, bytes)) => {
+            ActionResp::decode(&bytes).map_err(|_| MediatorCallError::Unavailable)
+        }
+        Some((MSG_ERROR_RESP, bytes)) => {
+            if let Ok(code) = decode_string_payload(&bytes) {
+                if is_mediator_accounted_bypass(&code) {
+                    return Err(MediatorCallError::AlreadyBypassed);
+                }
+            }
+            Err(MediatorCallError::Unavailable)
+        }
+        _ => Err(MediatorCallError::Unavailable),
     }
 }
 
@@ -415,7 +474,28 @@ fn try_store_action(
     build_out_dir: Option<&Path>,
     stdout: &[u8],
     stderr: &[u8],
-) -> Result<(), &'static str> {
+) -> StoreOutcome {
+    match build_store_action_req(
+        primary_key,
+        out_dir,
+        cwd,
+        build_out_dir,
+        stdout,
+        stderr,
+    ) {
+        Ok(req) => send_store_action_req(sock_path, req),
+        Err(reason) => StoreOutcome::Bypass(reason),
+    }
+}
+
+fn build_store_action_req(
+    primary_key: &str,
+    out_dir: &Path,
+    cwd: &Path,
+    build_out_dir: Option<&Path>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<StoreActionReq, &'static str> {
     let out_dir_str = out_dir.to_str().ok_or("unsafe_outputs")?;
     let cwd_str = cwd.to_str().ok_or("unsafe_outputs")?;
     let build_out_str = build_out_dir.and_then(|p| p.to_str());
@@ -466,7 +546,7 @@ fn try_store_action(
         });
     }
 
-    let req = StoreActionReq {
+    Ok(StoreActionReq {
         primary_key: primary_key.to_string(),
         action_key,
         file_deps: parsed_dep.file_deps,
@@ -476,13 +556,29 @@ fn try_store_action(
         dep_info_template: parsed_dep.dep_info_template,
         stdout: stdout.to_vec(),
         stderr_template: parsed_stderr.stderr_template,
-    };
+    })
+}
+
+fn send_store_action_req(sock_path: &str, req: StoreActionReq) -> StoreOutcome {
     let payload = req.encode();
-    let mut s = connect_sock(sock_path).map_err(|_| "mediator_unavailable")?;
-    write_wire_frame(&mut s, MSG_STORE_ACTION_REQ, &payload, MAX_ACTION_FRAME_BYTES)
-        .map_err(|_| "mediator_unavailable")?;
-    match read_wire_frame(&mut s, MAX_META_FRAME_BYTES).map_err(|_| "mediator_unavailable")? {
-        Some((MSG_ACK_RESP, _)) => Ok(()),
-        _ => Err("store_rejected"),
+    let mut s = match connect_sock(sock_path) {
+        Ok(s) => s,
+        Err(_) => return StoreOutcome::Bypass("mediator_unavailable"),
+    };
+    if write_wire_frame(&mut s, MSG_STORE_ACTION_REQ, &payload, MAX_ACTION_FRAME_BYTES).is_err() {
+        return StoreOutcome::Bypass("mediator_unavailable");
+    }
+    match read_wire_frame(&mut s, MAX_META_FRAME_BYTES) {
+        Ok(Some((MSG_ACK_RESP, _))) => StoreOutcome::Stored,
+        Ok(Some((MSG_ERROR_RESP, bytes))) => {
+            if let Ok(code) = decode_string_payload(&bytes) {
+                if is_mediator_accounted_bypass(&code) {
+                    return StoreOutcome::AlreadyAccountedByMediator;
+                }
+            }
+            StoreOutcome::Bypass("store_rejected")
+        }
+        Ok(_) => StoreOutcome::Bypass("store_rejected"),
+        Err(_) => StoreOutcome::Bypass("mediator_unavailable"),
     }
 }

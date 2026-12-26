@@ -44,14 +44,24 @@ use sha2::{Digest, Sha256};
 
 use crate::cow::probe_filesystem_type;
 use crate::rust_cache::{inspect_signed_action_bytes, inspect_signed_manifest_bytes};
-use crate::rust_cache_wire::{is_lower_hex_64, sha256_hex, RUST_CACHE_SCHEMA_VERSION};
+use crate::rust_cache_wire::{is_lower_hex_64, RUST_CACHE_SCHEMA_VERSION};
 use crate::rust_deps::{
-    current_euid, remove_readonly_tree, write_file_atomic, RustDepBundleManifest,
-    RUST_DEP_BUNDLE_SCHEMA_VERSION,
+    current_euid, remove_readonly_tree, verify_dep_bundle_payload_integrity, write_file_atomic,
+    RustDepBundleManifest, RUST_DEP_BUNDLE_SCHEMA_VERSION,
 };
-use crate::rust_warm_seed::{RustWarmSeedManifest, RUST_WARM_SEED_SCHEMA_VERSION};
+use crate::rust_warm_seed::{
+    verify_warm_seed_payload_integrity, RustWarmSeedManifest, RUST_WARM_SEED_SCHEMA_VERSION,
+};
 
 pub const RUST_CACHE_GOVERNANCE_SCHEMA_VERSION: u32 = 1;
+
+/// Safe JSON budget for cache status and cleanup control responses so they always fit inside
+/// `mitibox_protocol::MAX_FRAME_PAYLOAD_BYTES` (256 KiB) with comfortable envelope headroom.
+const MAX_CACHE_RESPONSE_WIRE_BYTES: usize = 200 * 1024;
+
+const DEPS_BUNDLES_COMPONENTS: &[&str] = &["rust-deps", "bundles"];
+const COMPILER_NAMESPACES_COMPONENTS: &[&str] = &["rust-cache", "namespaces"];
+const WARM_SEEDS_COMPONENTS: &[&str] = &["rust-warm-seeds", "seeds"];
 
 const META_SUBDIR: &str = "rust-cache-meta";
 const LEASES_SUBDIR: &str = "leases";
@@ -62,10 +72,7 @@ const VERSIONS_FILE: &str = "store-versions.json";
 const BUDGETS_FILE: &str = "budgets.json";
 const TELEMETRY_FILE: &str = "telemetry.json";
 
-const DEPS_BUNDLES_REL: &str = "rust-deps/bundles";
 const COMPILER_CACHE_ROOT_REL: &str = "rust-cache";
-const COMPILER_NAMESPACES_REL: &str = "rust-cache/namespaces";
-const WARM_SEEDS_REL: &str = "rust-warm-seeds/seeds";
 
 static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -206,10 +213,14 @@ struct ReservationRecord {
 /// Kernel-backed shared lease (`flock(LOCK_SH)`) protecting an active cache entry from eviction.
 ///
 /// While this guard is held, any eviction or cleanup attempt across threads or processes will see
-/// `EWOULDBLOCK` on `flock(LOCK_EX | LOCK_NB)` and skip the entry safely. If the owning process
-/// crashes (`SIGKILL`), the OS kernel immediately releases the lock.
+/// `EWOULDBLOCK` on `flock(LOCK_EX | LOCK_NB)` and skip the entry safely. For compiler cache
+/// action-level leases (`<ns_id>:<action_key>`), this guard ALSO holds `flock(LOCK_SH)` on the
+/// parent namespace's `.actions.lock` so whole-namespace eviction can never delete the namespace
+/// while an action lease is active. If the owning process crashes (`SIGKILL`), the OS kernel
+/// immediately releases all locks.
 #[derive(Debug)]
 pub struct CacheLeaseGuard {
+    _ns_actions_lock_file: Option<File>,
     _entry_lock_file: File,
     meta_file: Option<File>,
     meta_path: PathBuf,
@@ -220,6 +231,14 @@ impl Drop for CacheLeaseGuard {
         let _ = fs::remove_file(&self.meta_path);
         drop(self.meta_file.take());
     }
+}
+
+/// Exclusive non-blocking eviction lock(s) proving zero live readers/writers/action-pin holders
+/// exist before deleting an entry or namespace.
+#[derive(Debug, Default)]
+struct EvictionLockGuard {
+    _primary: Option<File>,
+    _secondary: Option<File>,
 }
 
 /// Crash-safe budget reservation (`flock(LOCK_EX)`) preventing concurrent writers from
@@ -397,6 +416,217 @@ fn read_regular_nofollow_small(path: &Path, max_bytes: usize) -> Option<Vec<u8>>
     Some(buf)
 }
 
+/// Stream-verify a regular non-symlink file's size and SHA-256 without imposing an artificial
+/// small-buffer limit (supports large compiler artifacts up to the wire protocol limit).
+fn verify_regular_nofollow_sha256(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+    let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.uid() != current_euid() || meta.len() != expected_size {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > expected_size {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    if total != expected_size {
+        return false;
+    }
+    hex::encode(hasher.finalize()) == expected_sha256
+}
+
+fn is_safe_single_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Walk `rel_components` starting from `base`, checking EVERY directory component via
+/// `symlink_metadata` so no symlink or foreign-owned directory is ever traversed.
+///
+/// Returns `Ok(None)` when a component does not exist, `Ok(Some(path))` when every component is a
+/// verified non-symlink directory owned by `current_euid()`, or `Err(reason)` if a symlink,
+/// non-directory, or foreign-owned directory is encountered.
+fn verify_non_symlink_owned_dir(base: &Path, rel_components: &[&str]) -> Result<Option<PathBuf>, String> {
+    let base_meta = match fs::symlink_metadata(base) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to stat base dir: {e}")),
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err("base path is a symlink or non-directory".to_string());
+    }
+    if base_meta.uid() != current_euid() {
+        return Err("base path owner UID mismatch".to_string());
+    }
+    let mut cur = base.to_path_buf();
+    for &comp in rel_components {
+        if !is_safe_single_component(comp) {
+            return Err(format!("unsafe path component '{comp}'"));
+        }
+        cur = cur.join(comp);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("failed to stat directory component '{comp}': {e}")),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("directory component '{comp}' is a symlink or non-directory"));
+        }
+        if meta.uid() != current_euid() {
+            return Err(format!("directory component '{comp}' owner UID mismatch"));
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn store_root_components(store: RustCacheStoreKind) -> &'static [&'static str] {
+    match store {
+        RustCacheStoreKind::Dependencies => DEPS_BUNDLES_COMPONENTS,
+        RustCacheStoreKind::CompilerCache => COMPILER_NAMESPACES_COMPONENTS,
+        RustCacheStoreKind::WarmSeeds => WARM_SEEDS_COMPONENTS,
+    }
+}
+
+/// Acquire an inode-verified shared `flock(LOCK_SH)` on `lock_path`.
+///
+/// Re-checks `(st_dev, st_ino)` against `symlink_metadata(lock_path)` after acquiring the lock so
+/// concurrent GC unlinking an unlocked lock file can never split a live lock across two inodes.
+fn acquire_inode_verified_flock_sh(lock_path: &Path) -> Result<File, ApiError> {
+    for _ in 0..32 {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to open cache lease lock: {e}"),
+                )
+            })?;
+        flock_blocking(&file, false).map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("failed to acquire shared cache lease: {e}"),
+            )
+        })?;
+        if let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), fs::symlink_metadata(lock_path)) {
+            if !path_meta.file_type().is_symlink()
+                && fd_meta.dev() == path_meta.dev()
+                && fd_meta.ino() == path_meta.ino()
+            {
+                return Ok(file);
+            }
+        }
+        // Lock file was unlinked by GC while we waited; retry on the live path.
+    }
+    Err(ApiError::new(
+        ErrorCode::Internal,
+        "failed to acquire stable inode-verified shared cache lease after retries",
+    ))
+}
+
+/// Acquire an inode-verified non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on `lock_path`.
+///
+/// When `dry_run` is true, NEVER creates a new lock file on disk; a missing lock file immediately
+/// proves zero live holders.
+fn try_acquire_inode_verified_flock_ex(
+    lock_path: &Path,
+    dry_run: bool,
+) -> Result<Option<File>, ApiError> {
+    if dry_run {
+        let f = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to open entry eviction lock: {e}"),
+                ));
+            }
+        };
+        return match try_flock_nonblocking(&f, true) {
+            Ok(true) => Ok(Some(f)),
+            Ok(false) => Err(ApiError::new(ErrorCode::Conflict, "entry_locked")),
+            Err(e) => Err(ApiError::new(
+                ErrorCode::Internal,
+                format!("failed to test entry eviction lock: {e}"),
+            )),
+        };
+    }
+
+    for _ in 0..32 {
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to open entry eviction lock: {e}"),
+                )
+            })?;
+        match try_flock_nonblocking(&f, true) {
+            Ok(true) => {
+                if let (Ok(fd_meta), Ok(path_meta)) =
+                    (f.metadata(), fs::symlink_metadata(lock_path))
+                {
+                    if !path_meta.file_type().is_symlink()
+                        && fd_meta.dev() == path_meta.dev()
+                        && fd_meta.ino() == path_meta.ino()
+                    {
+                        return Ok(Some(f));
+                    }
+                }
+                continue;
+            }
+            Ok(false) => return Err(ApiError::new(ErrorCode::Conflict, "entry_locked")),
+            Err(e) => {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to test entry eviction lock: {e}"),
+                ));
+            }
+        }
+    }
+    Err(ApiError::new(ErrorCode::Conflict, "entry_locked"))
+}
+
 fn try_flock_nonblocking(file: &File, exclusive: bool) -> io::Result<bool> {
     let op = if exclusive {
         libc::LOCK_EX | libc::LOCK_NB
@@ -478,29 +708,38 @@ fn measure_tree_recursive(
     }
 }
 
-/// Safely remove one direct child inside `parent_store_dir`.
+/// Safely remove one direct child inside a verified store root under `state_dir`.
 ///
 /// Security invariants:
+/// - Verifies EVERY directory component from `state_dir` down to the store root without following
+///   symlinks and checks owner UID.
 /// - Rejects path traversal or multi-component names.
-/// - Never follows symlinks: if the child is a symlink, unlinks only the symlink itself so private
-///   source trees or retained environment directories can never be deleted via symlink tricks.
-/// - For real directories, atomically renames to `.evicting-...` inside `parent_store_dir` first
+/// - Never follows symlinks and never chmods non-directory children.
+/// - For real directories, atomically renames to `.evicting-...` inside the verified store root
 ///   before removing recursively so crashes leave clean reclaimable tombstones.
-fn safe_remove_store_child(parent_store_dir: &Path, child_name: &str) -> Result<(), ApiError> {
-    if child_name.is_empty()
-        || child_name == "."
-        || child_name == ".."
-        || child_name.contains('/')
-        || child_name.contains('\\')
-        || child_name.contains('\0')
-    {
+fn safe_remove_store_child(
+    state_dir: &Path,
+    store_rel_components: &[&str],
+    child_name: &str,
+) -> Result<(), ApiError> {
+    if !is_safe_single_component(child_name) {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
             format!("refusing unsafe cache child name '{child_name}'"),
         ));
     }
+    let parent_store_dir = match verify_non_symlink_owned_dir(state_dir, store_rel_components) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(()),
+        Err(reason) => {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("refusing cache deletion inside unverified store root: {reason}"),
+            ));
+        }
+    };
     let target = parent_store_dir.join(child_name);
-    if target.parent() != Some(parent_store_dir) {
+    if target.parent() != Some(parent_store_dir.as_path()) {
         return Err(ApiError::new(
             ErrorCode::Conflict,
             "refusing cache deletion outside expected store root",
@@ -538,7 +777,7 @@ fn safe_remove_store_child(parent_store_dir: &Path, child_name: &str) -> Result<
                 "refusing to remove cache directory not owned by current user",
             ));
         }
-        // Make outer dir writable before rename if read-only (0500).
+        // Make outer verified directory writable before rename if read-only (0500).
         let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
         let evicting_name = format!(".evicting-{}", next_unique_token());
         let evicting_path = parent_store_dir.join(evicting_name);
@@ -563,14 +802,83 @@ fn safe_remove_store_child(parent_store_dir: &Path, child_name: &str) -> Result<
     })
 }
 
+/// Safely remove one regular file or symlink inside a verified chain of non-symlink directories
+/// starting at `state_dir`. Returns `Ok(true)` if removed, `Ok(false)` if already absent.
+fn safe_remove_verified_file(
+    state_dir: &Path,
+    dir_rel_components: &[&str],
+    filename: &str,
+) -> Result<bool, ApiError> {
+    if !is_safe_single_component(filename) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("refusing unsafe cache filename '{filename}'"),
+        ));
+    }
+    let dir = match verify_non_symlink_owned_dir(state_dir, dir_rel_components) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(false),
+        Err(reason) => {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("refusing file removal inside unverified cache directory: {reason}"),
+            ));
+        }
+    };
+    let target = dir.join(filename);
+    if target.parent() != Some(dir.as_path()) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "refusing cache file deletion outside verified parent directory",
+        ));
+    }
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!("failed to stat cache file before removal: {e}"),
+            ));
+        }
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "refusing to unlink directory via file removal helper",
+        ));
+    }
+    if !meta.file_type().is_symlink() && meta.uid() != current_euid() {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "refusing to remove cache file not owned by current user",
+        ));
+    }
+    fs::remove_file(&target).map_err(|e| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("failed to remove verified cache file: {e}"),
+        )
+    })?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone)]
+struct CompilerBadFile {
+    subdir: &'static str,
+    filename: String,
+    path: PathBuf,
+    health: RustCacheEntryHealth,
+}
+
 #[derive(Debug, Clone)]
 struct ScannedEntry {
     store: RustCacheStoreKind,
     entry_id: String,
     dir_name: String,
-    path: PathBuf,
     project_id: Option<ProjectId>,
     trust_boundary: Option<TrustBoundaryId>,
+    toolchain: Option<String>,
     schema_version: Option<u32>,
     health: RustCacheEntryHealth,
     health_detail: Option<String>,
@@ -581,8 +889,10 @@ struct ScannedEntry {
     ns_level_pinned: bool,
     pin_reasons: Vec<String>,
     is_incomplete_artifact: bool,
-    orphan_blobs: Vec<PathBuf>,
-    bad_compiler_files: Vec<(PathBuf, RustCacheEntryHealth, String)>,
+    valid_action_count: u32,
+    live_action_keys: Vec<String>,
+    orphan_blobs: Vec<(String, PathBuf)>,
+    bad_compiler_files: Vec<CompilerBadFile>,
 }
 
 /// Unified storage governance manager across the dependency, compiler-cache, and warm-seed stores.
@@ -594,7 +904,50 @@ pub struct RustCacheStoreManager {
     reservations_dir: PathBuf,
     lru_dir: PathBuf,
     budgets: Mutex<RustCacheBudgetConfig>,
+    follow_persisted_budgets: bool,
     expected_versions: StoreVersionsRecord,
+}
+
+fn load_persisted_budgets_strict(meta_dir: &Path) -> Result<RustCacheBudgetConfig, ApiError> {
+    let budgets_path = meta_dir.join(BUDGETS_FILE);
+    let meta = match fs::symlink_metadata(&budgets_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RustCacheBudgetConfig::default()),
+        Err(e) => {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "failed to stat persisted Rust cache budget policy; refusing to fall back to defaults: {e}"
+                ),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "persisted Rust cache budget policy is a symlink or non-regular file; refusing to fall back to defaults",
+        ));
+    }
+    if meta.uid() != current_euid() {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "persisted Rust cache budget policy owner UID mismatch; refusing to fall back to defaults",
+        ));
+    }
+    let bytes = read_regular_nofollow_small(&budgets_path, 256 * 1024).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Conflict,
+            "persisted Rust cache budget policy is unreadable; refusing to fall back to defaults",
+        )
+    })?;
+    serde_json::from_slice::<RustCacheBudgetConfig>(&bytes).map_err(|e| {
+        ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "persisted Rust cache budget policy is malformed; refusing to fall back to defaults: {e}"
+            ),
+        )
+    })
 }
 
 impl RustCacheStoreManager {
@@ -603,14 +956,20 @@ impl RustCacheStoreManager {
         Self::open_with_versions(state_dir, budgets, StoreVersionsRecord::default())
     }
 
-    /// Open governance metadata loading `<state_dir>/rust-cache-meta/budgets.json` if present,
-    /// falling back to `RustCacheBudgetConfig::default()`.
+    /// Open governance metadata loading `<state_dir>/rust-cache-meta/budgets.json` if present.
+    ///
+    /// Fails closed if `budgets.json` exists but is unreadable, symlinked, foreign-owned, or
+    /// malformed — never silently lifting configured limits or re-enabling disabled stores.
     pub fn open_with_persisted_budgets(state_dir: &Path) -> Result<Self, ApiError> {
+        ensure_private_dir(state_dir)?;
         let meta_dir = state_dir.join(META_SUBDIR);
-        let persisted = read_regular_nofollow_small(&meta_dir.join(BUDGETS_FILE), 256 * 1024)
-            .and_then(|b| serde_json::from_slice::<RustCacheBudgetConfig>(&b).ok())
-            .unwrap_or_default();
-        Self::open(state_dir, persisted)
+        if meta_dir.exists() {
+            ensure_private_dir(&meta_dir)?;
+        }
+        let persisted = load_persisted_budgets_strict(&meta_dir)?;
+        let mut mgr = Self::open(state_dir, persisted)?;
+        mgr.follow_persisted_budgets = true;
+        Ok(mgr)
     }
 
     /// Open governance metadata with explicit expected store versions (supports version-change
@@ -636,6 +995,7 @@ impl RustCacheStoreManager {
             reservations_dir,
             lru_dir,
             budgets: Mutex::new(budgets),
+            follow_persisted_budgets: false,
             expected_versions,
         };
         let _ = mgr.write_versions_file();
@@ -647,7 +1007,20 @@ impl RustCacheStoreManager {
     }
 
     pub fn budgets(&self) -> RustCacheBudgetConfig {
-        self.budgets.lock().expect("cache budgets lock").clone()
+        self.effective_budgets()
+            .unwrap_or_else(|_| self.budgets.lock().expect("cache budgets lock").clone())
+    }
+
+    /// Return the authoritative budget configuration, re-reading persisted `budgets.json` when
+    /// opened via `open_with_persisted_budgets` and failing closed if the file is corrupt.
+    pub fn effective_budgets(&self) -> Result<RustCacheBudgetConfig, ApiError> {
+        if self.follow_persisted_budgets {
+            let loaded = load_persisted_budgets_strict(&self.meta_dir)?;
+            *self.budgets.lock().expect("cache budgets lock") = loaded.clone();
+            Ok(loaded)
+        } else {
+            Ok(self.budgets.lock().expect("cache budgets lock").clone())
+        }
     }
 
     pub fn set_budgets(&self, budgets: RustCacheBudgetConfig) -> Result<(), ApiError> {
@@ -701,6 +1074,10 @@ impl RustCacheStoreManager {
 
     /// Acquire a kernel-backed shared lease (`flock(LOCK_SH)`) protecting `(store, entry_id)` from
     /// eviction across threads and processes until the returned guard is dropped.
+    ///
+    /// For compiler cache action-scoped keys (`<ns_id>:<action_key>`), also acquires `flock(LOCK_SH)`
+    /// on the parent namespace's `.actions.lock` so whole-namespace eviction cannot delete the
+    /// namespace even if the lease is acquired after a cleanup scan completes.
     pub fn acquire_lease(
         &self,
         store: RustCacheStoreKind,
@@ -709,27 +1086,20 @@ impl RustCacheStoreManager {
         owner_tag: impl Into<String>,
     ) -> Result<CacheLeaseGuard, ApiError> {
         ensure_private_dir(&self.leases_dir)?;
+        let ns_actions_lock_file = if store == RustCacheStoreKind::CompilerCache {
+            if let Some((ns_id, _)) = entry_id.split_once(':') {
+                let ns_key = lease_key_filename(store, ns_id);
+                let ns_actions_path = self.leases_dir.join(format!("{ns_key}.actions.lock"));
+                Some(acquire_inode_verified_flock_sh(&ns_actions_path)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let key = lease_key_filename(store, entry_id);
         let lock_path = self.leases_dir.join(format!("{key}.lock"));
-        let entry_lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::Internal,
-                    format!("failed to open cache lease lock: {e}"),
-                )
-            })?;
-        flock_blocking(&entry_lock_file, false).map_err(|e| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("failed to acquire shared cache lease: {e}"),
-            )
-        })?;
+        let entry_lock_file = acquire_inode_verified_flock_sh(&lock_path)?;
 
         let lease_id = next_unique_token();
         let meta_path = self.leases_dir.join(format!("{key}.{lease_id}.meta"));
@@ -778,6 +1148,7 @@ impl RustCacheStoreManager {
             })?;
 
         Ok(CacheLeaseGuard {
+            _ns_actions_lock_file: ns_actions_lock_file,
             _entry_lock_file: entry_lock_file,
             meta_file: Some(meta_file),
             meta_path,
@@ -858,6 +1229,13 @@ impl RustCacheStoreManager {
 
     pub fn record_budget_bypass(&self, reason: &str) {
         self.update_telemetry(|t| {
+            t.budget_bypasses = t.budget_bypasses.saturating_add(1);
+            *t.fallback_reasons.entry(reason.to_string()).or_insert(0) += 1;
+        });
+    }
+
+    fn record_budget_bypass_locked(&self, gov_lock: &File, reason: &str) {
+        self.update_telemetry_locked(gov_lock, |t| {
             t.budget_bypasses = t.budget_bypasses.saturating_add(1);
             *t.fallback_reasons.entry(reason.to_string()).or_insert(0) += 1;
         });
@@ -947,37 +1325,198 @@ impl RustCacheStoreManager {
         (is_locked, reasons, cleaned_stale)
     }
 
-    /// Try to acquire a non-blocking exclusive `flock` on `(store, entry_id)` to prove zero live
-    /// readers/writers/clones/prebuilt-output holders exist before evicting.
+    /// Try to acquire non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on `(store, entry_id)` to
+    /// prove zero live readers/writers/clones/prebuilt-output holders exist before evicting.
+    ///
+    /// For whole-namespace `CompilerCache` eviction (`!entry_id.contains(':')`), ALSO tests
+    /// `<ns_key>.actions.lock` so an action-level lease acquired after scanning still blocks
+    /// whole-namespace deletion. When `dry_run` is true, creates ZERO lock files on disk.
     fn try_acquire_eviction_lock(
         &self,
         store: RustCacheStoreKind,
         entry_id: &str,
-    ) -> Result<Option<File>, ApiError> {
+        dry_run: bool,
+    ) -> Result<Option<EvictionLockGuard>, ApiError> {
         ensure_private_dir(&self.leases_dir)?;
         let key = lease_key_filename(store, entry_id);
         let lock_path = self.leases_dir.join(format!("{key}.lock"));
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::Internal,
-                    format!("failed to open entry eviction lock: {e}"),
-                )
-            })?;
-        match try_flock_nonblocking(&f, true) {
-            Ok(true) => Ok(Some(f)),
-            Ok(false) => Ok(None),
-            Err(e) => Err(ApiError::new(
-                ErrorCode::Internal,
-                format!("failed to test entry eviction lock: {e}"),
-            )),
+        let primary = match try_acquire_inode_verified_flock_ex(&lock_path, dry_run) {
+            Ok(opt) => opt,
+            Err(e) if e.code == ErrorCode::Conflict => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let secondary = if store == RustCacheStoreKind::CompilerCache && !entry_id.contains(':') {
+            let ns_actions_path = self.leases_dir.join(format!("{key}.actions.lock"));
+            match try_acquire_inode_verified_flock_ex(&ns_actions_path, dry_run) {
+                Ok(opt) => opt,
+                Err(e) if e.code == ErrorCode::Conflict => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        Ok(Some(EvictionLockGuard {
+            _primary: primary,
+            _secondary: secondary,
+        }))
+    }
+
+    /// Acquire non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on ONLY the namespace-level lock
+    /// (excluding `.actions.lock`) so unpinned sibling actions can still be evicted while another
+    /// action in the same namespace holds an action-level lease.
+    fn try_acquire_ns_only_eviction_lock(
+        &self,
+        ns_id: &str,
+        dry_run: bool,
+    ) -> Result<Option<EvictionLockGuard>, ApiError> {
+        ensure_private_dir(&self.leases_dir)?;
+        let key = lease_key_filename(RustCacheStoreKind::CompilerCache, ns_id);
+        let lock_path = self.leases_dir.join(format!("{key}.lock"));
+        match try_acquire_inode_verified_flock_ex(&lock_path, dry_run) {
+            Ok(opt) => Ok(Some(EvictionLockGuard {
+                _primary: opt,
+                _secondary: None,
+            })),
+            Err(e) if e.code == ErrorCode::Conflict => Ok(None),
+            Err(e) => Err(e),
         }
+    }
+
+    /// Reconcile abandoned `.meta`, `.lock`, and `.atime` governance files independently of whether
+    /// a matching store entry still exists. Must be called under `governance.lock`.
+    ///
+    /// Lock files are unlinked ONLY while holding an inode-verified `flock(LOCK_EX | LOCK_NB)` so
+    /// concurrent `acquire_inode_verified_flock_sh` callers never split a live lock across inodes.
+    fn reap_abandoned_governance_metadata(
+        &self,
+        _gov_lock: &File,
+        live_lru_keys: Option<&BTreeSet<String>>,
+    ) -> u32 {
+        let mut cleaned_stale_meta = 0u32;
+
+        if let Ok(rd) = fs::read_dir(&self.leases_dir) {
+            let mut lock_candidates = Vec::new();
+            for ent in rd.flatten() {
+                let fname = ent.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                let p = ent.path();
+                if name.ends_with(".meta") {
+                    if let Ok(mf) = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&p)
+                    {
+                        if matches!(try_flock_nonblocking(&mf, true), Ok(true)) {
+                            drop(mf);
+                            if fs::remove_file(&p).is_ok() {
+                                cleaned_stale_meta += 1;
+                            }
+                        }
+                    }
+                } else if name.ends_with(".lock") {
+                    lock_candidates.push(p);
+                }
+            }
+
+            for lock_path in lock_candidates {
+                if let Ok(f) = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&lock_path)
+                {
+                    if matches!(try_flock_nonblocking(&f, true), Ok(true)) {
+                        if let (Ok(fd_meta), Ok(path_meta)) =
+                            (f.metadata(), fs::symlink_metadata(&lock_path))
+                        {
+                            if !path_meta.file_type().is_symlink()
+                                && fd_meta.dev() == path_meta.dev()
+                                && fd_meta.ino() == path_meta.ino()
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(live_keys) = live_lru_keys {
+            if let Ok(rd) = fs::read_dir(&self.lru_dir) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name();
+                    let Some(name) = fname.to_str() else {
+                        continue;
+                    };
+                    let Some(stem) = name.strip_suffix(".atime") else {
+                        continue;
+                    };
+                    if !live_keys.contains(stem) {
+                        let _ = fs::remove_file(ent.path());
+                    }
+                }
+            }
+        }
+
+        cleaned_stale_meta
+    }
+
+    fn collect_live_lru_keys(entries: &[ScannedEntry]) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for e in entries {
+            keys.insert(lease_key_filename(e.store, &e.entry_id));
+            if e.store == RustCacheStoreKind::CompilerCache {
+                for ak in &e.live_action_keys {
+                    keys.insert(lease_key_filename(
+                        RustCacheStoreKind::CompilerCache,
+                        &format!("{}:{ak}", e.entry_id),
+                    ));
+                }
+            }
+        }
+        keys
+    }
+
+    /// Infer project_id from active lease metadata for an in-progress staging directory so
+    /// concurrent staging bytes are attributed to their owning project.
+    fn inspect_staging_project_id(
+        &self,
+        store: RustCacheStoreKind,
+        entry_id: &str,
+    ) -> Option<ProjectId> {
+        let key = lease_key_filename(store, entry_id);
+        let meta_prefix = format!("{key}.");
+        let rd = fs::read_dir(&self.leases_dir).ok()?;
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !name.starts_with(&meta_prefix) || !name.ends_with(".meta") {
+                continue;
+            }
+            if let Ok(mut mf) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(ent.path())
+            {
+                if matches!(try_flock_nonblocking(&mf, true), Ok(false)) {
+                    let mut buf = Vec::new();
+                    if mf.read_to_end(&mut buf).is_ok() {
+                        if let Ok(rec) = serde_json::from_slice::<LeaseMetaRecord>(&buf) {
+                            if let Ok(pid) = ProjectId::parse(&rec.owner_tag) {
+                                return Some(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Scan live reservations and reap any unlocked reservations from crashed processes.
@@ -1036,9 +1575,19 @@ impl RustCacheStoreManager {
     }
 
     /// Discover durable environment pins from `<state_dir>/daemon/state.json` and
-    /// `<state_dir>/envs/*/profile.marker.json`, merged with any caller-supplied live pins.
-    fn collect_environment_pins(&self, extra_pins: &[EnvironmentCachePin]) -> Vec<EnvironmentCachePin> {
+    /// `<state_dir>/envs/*/.mitibox-profile.json` (plus legacy `profile.marker.json`), merged with
+    /// any caller-supplied live pins.
+    ///
+    /// Returns `(pins, ownership_state_uncertain)`. When durable daemon state or an environment
+    /// profile/ownership marker exists on disk but is unreadable, symlinked, or malformed,
+    /// `ownership_state_uncertain` is `true` so callers fail closed rather than treating unreadable
+    /// state as proof that cache entries are unused.
+    fn collect_environment_pins(
+        &self,
+        extra_pins: &[EnvironmentCachePin],
+    ) -> (Vec<EnvironmentCachePin>, bool) {
         let mut by_env: BTreeMap<EnvironmentId, EnvironmentCachePin> = BTreeMap::new();
+        let mut ownership_state_uncertain = false;
 
         // 1. Read persisted daemon state.json (non-destructively) so offline CLI cleanup respects
         //    all retained/running/uncertain environments even when mitiboxd is stopped or crashed.
@@ -1057,91 +1606,124 @@ impl RustCacheStoreManager {
             #[serde(default)]
             rust_status: Option<mitibox_protocol::RustEnvironmentStatus>,
         }
-        let daemon_state_path = self.state_dir.join("daemon/state.json");
-        if let Some(bytes) = read_regular_nofollow_small(&daemon_state_path, 32 * 1024 * 1024) {
-            if let Ok(parsed) = serde_json::from_slice::<PartialDaemonState>(&bytes) {
-                for (env_id, rec) in parsed.environments {
-                    if rec.profile != EnvironmentProfile::RustShell {
-                        continue;
+        match verify_non_symlink_owned_dir(&self.state_dir, &["daemon"]) {
+            Err(_) => {
+                ownership_state_uncertain = true;
+            }
+            Ok(Some(daemon_dir)) => {
+                let daemon_state_path = daemon_dir.join("state.json");
+                match fs::symlink_metadata(&daemon_state_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => {
+                        ownership_state_uncertain = true;
                     }
-                    let (state_label, is_active) = env_state_pin_class(&rec.state);
-                    let dep_bundle_id = rec
-                        .rust_status
-                        .as_ref()
-                        .map(|s| s.dependency_reuse.bundle_id.to_string())
-                        .or_else(|| {
-                            rec.rust_config
-                                .as_ref()
-                                .and_then(|c| c.dep_bundle_id.as_ref().map(ToString::to_string))
-                        });
-                    let warm_seed_id = rec
-                        .rust_status
-                        .as_ref()
-                        .and_then(|s| s.warm_seed.as_ref())
-                        .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
-                        .map(|ws| ws.seed_id.to_string())
-                        .or_else(|| {
-                            if is_active {
-                                rec.rust_config
-                                    .as_ref()
-                                    .and_then(|c| c.warm_seed.as_ref())
-                                    .map(|ws| ws.seed_id.to_string())
+                    Ok(_) => {
+                        if let Some(bytes) =
+                            read_regular_nofollow_small(&daemon_state_path, 32 * 1024 * 1024)
+                        {
+                            if let Ok(parsed) = serde_json::from_slice::<PartialDaemonState>(&bytes)
+                            {
+                                for (env_id, rec) in parsed.environments {
+                                    if rec.profile != EnvironmentProfile::RustShell {
+                                        continue;
+                                    }
+                                    let (state_label, is_active) = env_state_pin_class(&rec.state);
+                                    let dep_bundle_id = rec
+                                        .rust_status
+                                        .as_ref()
+                                        .map(|s| s.dependency_reuse.bundle_id.to_string())
+                                        .or_else(|| {
+                                            rec.rust_config.as_ref().and_then(|c| {
+                                                c.dep_bundle_id.as_ref().map(ToString::to_string)
+                                            })
+                                        });
+                                    // If `rust_status` is absent (e.g., interrupted creation
+                                    // recovered to Stopped), conservatively retain the configured
+                                    // warm-seed pin rather than assuming it fell back.
+                                    let warm_seed_id = rec
+                                        .rust_status
+                                        .as_ref()
+                                        .and_then(|s| s.warm_seed.as_ref())
+                                        .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
+                                        .map(|ws| ws.seed_id.to_string())
+                                        .or_else(|| {
+                                            if is_active || rec.rust_status.is_none() {
+                                                rec.rust_config.as_ref().and_then(|c| {
+                                                    c.warm_seed
+                                                        .as_ref()
+                                                        .map(|ws| ws.seed_id.to_string())
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    let project_id = rec
+                                        .rust_config
+                                        .as_ref()
+                                        .map(|c| c.project_id.clone())
+                                        .or_else(|| {
+                                            rec.rust_status
+                                                .as_ref()
+                                                .map(|s| s.dependency_reuse.project_id.clone())
+                                        });
+                                    let trust_boundary = rec
+                                        .rust_config
+                                        .as_ref()
+                                        .map(|c| c.trust_boundary.clone())
+                                        .or_else(|| {
+                                            rec.rust_status
+                                                .as_ref()
+                                                .map(|s| s.dependency_reuse.trust_boundary.clone())
+                                        });
+                                    let toolchain = rec
+                                        .rust_status
+                                        .as_ref()
+                                        .map(|s| s.dependency_reuse.toolchain.clone())
+                                        .or_else(|| {
+                                            rec.rust_config
+                                                .as_ref()
+                                                .and_then(|c| c.toolchain.clone())
+                                        });
+                                    let compiler_cache_enabled = rec
+                                        .rust_config
+                                        .as_ref()
+                                        .is_some_and(|c| c.compiler_cache.is_enabled())
+                                        || rec
+                                            .rust_status
+                                            .as_ref()
+                                            .is_some_and(|s| s.compiler_cache.enabled);
+                                    by_env.insert(
+                                        env_id.clone(),
+                                        EnvironmentCachePin {
+                                            env_id,
+                                            state_label,
+                                            is_active,
+                                            project_id,
+                                            trust_boundary,
+                                            toolchain,
+                                            dep_bundle_id,
+                                            warm_seed_id,
+                                            compiler_cache_enabled,
+                                            compiler_cache_namespace_id: None,
+                                        },
+                                    );
+                                }
                             } else {
-                                None
+                                ownership_state_uncertain = true;
                             }
-                        });
-                    let project_id = rec
-                        .rust_config
-                        .as_ref()
-                        .map(|c| c.project_id.clone())
-                        .or_else(|| {
-                            rec.rust_status
-                                .as_ref()
-                                .map(|s| s.dependency_reuse.project_id.clone())
-                        });
-                    let trust_boundary = rec
-                        .rust_config
-                        .as_ref()
-                        .map(|c| c.trust_boundary.clone())
-                        .or_else(|| {
-                            rec.rust_status
-                                .as_ref()
-                                .map(|s| s.dependency_reuse.trust_boundary.clone())
-                        });
-                    let toolchain = rec
-                        .rust_status
-                        .as_ref()
-                        .map(|s| s.dependency_reuse.toolchain.clone())
-                        .or_else(|| rec.rust_config.as_ref().and_then(|c| c.toolchain.clone()));
-                    let compiler_cache_enabled = rec
-                        .rust_config
-                        .as_ref()
-                        .is_some_and(|c| c.compiler_cache.is_enabled())
-                        || rec
-                            .rust_status
-                            .as_ref()
-                            .is_some_and(|s| s.compiler_cache.enabled);
-                    by_env.insert(
-                        env_id.clone(),
-                        EnvironmentCachePin {
-                            env_id,
-                            state_label,
-                            is_active,
-                            project_id,
-                            trust_boundary,
-                            toolchain,
-                            dep_bundle_id,
-                            warm_seed_id,
-                            compiler_cache_enabled,
-                            compiler_cache_namespace_id: None,
-                        },
-                    );
+                        } else {
+                            ownership_state_uncertain = true;
+                        }
+                    }
                 }
             }
+            Ok(None) => {}
         }
 
-        // 2. Also scan `<state_dir>/envs/*/profile.marker.json` in case an environment directory
-        //    exists on disk during crash/recovery before daemon state was saved.
+        // 2. Scan `<state_dir>/envs/*/.mitibox-profile.json` (real Podman profile marker, with
+        //    fallback to legacy `profile.marker.json`) for ALL environments — merging into
+        //    existing daemon records so interrupted creation or missing `rust_status` still
+        //    recovers retained warm-seed and bundle pins from disk!
         #[derive(Deserialize)]
         struct PartialWarmSeedStorage {
             seed_id: mitibox_protocol::RustWarmSeedId,
@@ -1156,99 +1738,189 @@ impl RustCacheStoreManager {
             #[serde(default)]
             warm_seed_storage: Option<PartialWarmSeedStorage>,
         }
-        let envs_dir = self.state_dir.join("envs");
-        if let Ok(rd) = fs::read_dir(&envs_dir) {
-            for ent in rd.flatten() {
-                let fname = ent.file_name();
-                let Some(name) = fname.to_str() else {
-                    continue;
-                };
-                let Ok(env_id) = EnvironmentId::parse(name) else {
-                    continue;
-                };
-                if by_env.contains_key(&env_id) {
-                    continue;
+        match verify_non_symlink_owned_dir(&self.state_dir, &["envs"]) {
+            Err(_) => {
+                ownership_state_uncertain = true;
+            }
+            Ok(Some(envs_dir)) => match fs::read_dir(&envs_dir) {
+                Err(_) => {
+                    ownership_state_uncertain = true;
                 }
-                let marker_path = ent.path().join("profile.marker.json");
-                let Some(bytes) = read_regular_nofollow_small(&marker_path, 4 * 1024 * 1024) else {
-                    continue;
-                };
-                let Ok(marker) = serde_json::from_slice::<PartialProfileMarker>(&bytes) else {
-                    continue;
-                };
-                if marker.profile != EnvironmentProfile::RustShell {
-                    continue;
-                }
-                let dep_bundle_id = marker
-                    .rust_status
-                    .as_ref()
-                    .map(|s| s.dependency_reuse.bundle_id.to_string())
-                    .or_else(|| {
-                        marker
-                            .rust
-                            .as_ref()
-                            .and_then(|c| c.dep_bundle_id.as_ref().map(ToString::to_string))
-                    });
-                let warm_seed_id = marker
-                    .warm_seed_storage
-                    .as_ref()
-                    .map(|w| w.seed_id.to_string())
-                    .or_else(|| {
-                        marker
+                Ok(rd) => {
+                    for ent in rd.flatten() {
+                        let fname = ent.file_name();
+                        let Some(name) = fname.to_str() else {
+                            continue;
+                        };
+                        let Ok(env_id) = EnvironmentId::parse(name) else {
+                            continue;
+                        };
+                        let env_path = ent.path();
+                        let Ok(env_meta) = fs::symlink_metadata(&env_path) else {
+                            ownership_state_uncertain = true;
+                            continue;
+                        };
+                        if env_meta.file_type().is_symlink() || !env_meta.is_dir() {
+                            ownership_state_uncertain = true;
+                            continue;
+                        }
+
+                        let primary_marker = env_path.join(".mitibox-profile.json");
+                        let legacy_marker = env_path.join("profile.marker.json");
+                        let marker_path = if fs::symlink_metadata(&primary_marker).is_ok() {
+                            Some(primary_marker)
+                        } else if fs::symlink_metadata(&legacy_marker).is_ok() {
+                            Some(legacy_marker)
+                        } else {
+                            None
+                        };
+
+                        let Some(marker_path) = marker_path else {
+                            if !by_env.contains_key(&env_id)
+                                && (env_path.join("backing/data/cargo-target").exists()
+                                    || env_path.join("overlay").exists())
+                            {
+                                ownership_state_uncertain = true;
+                            }
+                            continue;
+                        };
+
+                        let Some(bytes) =
+                            read_regular_nofollow_small(&marker_path, 4 * 1024 * 1024)
+                        else {
+                            ownership_state_uncertain = true;
+                            continue;
+                        };
+                        let Ok(marker) = serde_json::from_slice::<PartialProfileMarker>(&bytes)
+                        else {
+                            ownership_state_uncertain = true;
+                            continue;
+                        };
+                        if marker.profile != EnvironmentProfile::RustShell {
+                            continue;
+                        }
+                        let dep_bundle_id = marker
                             .rust_status
                             .as_ref()
-                            .and_then(|s| s.warm_seed.as_ref())
-                            .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
-                            .map(|ws| ws.seed_id.to_string())
-                    });
-                let project_id = marker.rust.as_ref().map(|c| c.project_id.clone());
-                let trust_boundary = marker.rust.as_ref().map(|c| c.trust_boundary.clone());
-                let toolchain = marker
-                    .rust_status
-                    .as_ref()
-                    .map(|s| s.dependency_reuse.toolchain.clone());
-                let compiler_cache_enabled = marker
-                    .rust
-                    .as_ref()
-                    .is_some_and(|c| c.compiler_cache.is_enabled());
-                by_env.insert(
-                    env_id.clone(),
-                    EnvironmentCachePin {
-                        env_id,
-                        state_label: "retained_environment".to_string(),
-                        is_active: false,
-                        project_id,
-                        trust_boundary,
-                        toolchain,
-                        dep_bundle_id,
-                        warm_seed_id,
-                        compiler_cache_enabled,
-                        compiler_cache_namespace_id: None,
-                    },
-                );
+                            .map(|s| s.dependency_reuse.bundle_id.to_string())
+                            .or_else(|| {
+                                marker.rust.as_ref().and_then(|c| {
+                                    c.dep_bundle_id.as_ref().map(ToString::to_string)
+                                })
+                            });
+                        let warm_seed_id = marker
+                            .warm_seed_storage
+                            .as_ref()
+                            .map(|w| w.seed_id.to_string())
+                            .or_else(|| {
+                                marker
+                                    .rust_status
+                                    .as_ref()
+                                    .and_then(|s| s.warm_seed.as_ref())
+                                    .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
+                                    .map(|ws| ws.seed_id.to_string())
+                            })
+                            .or_else(|| {
+                                if marker.rust_status.is_none() {
+                                    marker.rust.as_ref().and_then(|c| {
+                                        c.warm_seed.as_ref().map(|ws| ws.seed_id.to_string())
+                                    })
+                                } else {
+                                    None
+                                }
+                            });
+                        let project_id = marker.rust.as_ref().map(|c| c.project_id.clone());
+                        let trust_boundary =
+                            marker.rust.as_ref().map(|c| c.trust_boundary.clone());
+                        let toolchain = marker
+                            .rust_status
+                            .as_ref()
+                            .map(|s| s.dependency_reuse.toolchain.clone())
+                            .or_else(|| marker.rust.as_ref().and_then(|c| c.toolchain.clone()));
+                        let compiler_cache_enabled = marker
+                            .rust
+                            .as_ref()
+                            .is_some_and(|c| c.compiler_cache.is_enabled())
+                            || marker
+                                .rust_status
+                                .as_ref()
+                                .is_some_and(|s| s.compiler_cache.enabled);
+                        let disk_pin = EnvironmentCachePin {
+                            env_id: env_id.clone(),
+                            state_label: "retained_environment".to_string(),
+                            is_active: false,
+                            project_id,
+                            trust_boundary,
+                            toolchain,
+                            dep_bundle_id,
+                            warm_seed_id,
+                            compiler_cache_enabled,
+                            compiler_cache_namespace_id: None,
+                        };
+                        match by_env.get_mut(&env_id) {
+                            Some(existing) => merge_env_pin_preserving_existing(existing, disk_pin),
+                            None => {
+                                by_env.insert(env_id, disk_pin);
+                            }
+                        }
+                    }
+                }
+            },
+            Ok(None) => {}
+        }
+
+        // 3. Merge live daemon pins (authoritative for active state & FakeRuntime, while
+        //    preserving any warm_seed_id / bundle / toolchain recovered from `.mitibox-profile.json`
+        //    when the live record lacks `rust_status`).
+        for pin in extra_pins {
+            match by_env.get_mut(&pin.env_id) {
+                Some(existing) => {
+                    existing.state_label = pin.state_label.clone();
+                    existing.is_active = pin.is_active;
+                    existing.compiler_cache_enabled =
+                        existing.compiler_cache_enabled || pin.compiler_cache_enabled;
+                    if pin.project_id.is_some() {
+                        existing.project_id = pin.project_id.clone();
+                    }
+                    if pin.trust_boundary.is_some() {
+                        existing.trust_boundary = pin.trust_boundary.clone();
+                    }
+                    if pin.toolchain.is_some() {
+                        existing.toolchain = pin.toolchain.clone();
+                    }
+                    if pin.dep_bundle_id.is_some() {
+                        existing.dep_bundle_id = pin.dep_bundle_id.clone();
+                    }
+                    if pin.warm_seed_id.is_some() {
+                        existing.warm_seed_id = pin.warm_seed_id.clone();
+                    }
+                    if pin.compiler_cache_namespace_id.is_some() {
+                        existing.compiler_cache_namespace_id =
+                            pin.compiler_cache_namespace_id.clone();
+                    }
+                }
+                None => {
+                    by_env.insert(pin.env_id.clone(), pin.clone());
+                }
             }
         }
 
-        // 3. Overlay live daemon pins (authoritative for in-memory FakeRuntime & active state).
-        for pin in extra_pins {
-            by_env.insert(pin.env_id.clone(), pin.clone());
-        }
-
-        by_env.into_values().collect()
+        (by_env.into_values().collect(), ownership_state_uncertain)
     }
 
     fn scan_all_entries(
         &self,
         env_pins: &[EnvironmentCachePin],
         reap_stale_lease_meta: bool,
-    ) -> (Vec<ScannedEntry>, u32) {
+    ) -> (Vec<ScannedEntry>, u32, bool) {
         let mut entries = Vec::new();
         let mut cleaned_stale_meta = 0u32;
-        let all_env_pins = self.collect_environment_pins(env_pins);
+        let (all_env_pins, ownership_uncertain) = self.collect_environment_pins(env_pins);
 
         let mut dep_seen = BTreeSet::new();
         self.scan_dep_bundles(
             &all_env_pins,
+            ownership_uncertain,
             reap_stale_lease_meta,
             &mut dep_seen,
             &mut entries,
@@ -1258,6 +1930,7 @@ impl RustCacheStoreManager {
         let mut cc_seen = BTreeSet::new();
         self.scan_compiler_namespaces(
             &all_env_pins,
+            ownership_uncertain,
             reap_stale_lease_meta,
             &mut cc_seen,
             &mut entries,
@@ -1267,24 +1940,30 @@ impl RustCacheStoreManager {
         let mut ws_seen = BTreeSet::new();
         self.scan_warm_seeds(
             &all_env_pins,
+            ownership_uncertain,
             reap_stale_lease_meta,
             &mut ws_seen,
             &mut entries,
             &mut cleaned_stale_meta,
         );
 
-        (entries, cleaned_stale_meta)
+        (entries, cleaned_stale_meta, ownership_uncertain)
     }
 
     fn scan_dep_bundles(
         &self,
         env_pins: &[EnvironmentCachePin],
+        ownership_uncertain: bool,
         reap_stale: bool,
         seen_inodes: &mut BTreeSet<(u64, u64)>,
         out: &mut Vec<ScannedEntry>,
         cleaned_stale_meta: &mut u32,
     ) {
-        let bundles_dir = self.state_dir.join(DEPS_BUNDLES_REL);
+        let Ok(Some(bundles_dir)) =
+            verify_non_symlink_owned_dir(&self.state_dir, DEPS_BUNDLES_COMPONENTS)
+        else {
+            return;
+        };
         let Ok(rd) = fs::read_dir(&bundles_dir) else {
             return;
         };
@@ -1307,17 +1986,24 @@ impl RustCacheStoreManager {
                 let (locked, reasons, stale) =
                     self.inspect_live_lease(RustCacheStoreKind::Dependencies, name, reap_stale);
                 *cleaned_stale_meta += stale;
+                let project_id = if locked {
+                    self.inspect_staging_project_id(RustCacheStoreKind::Dependencies, name)
+                } else {
+                    None
+                };
                 let (logical, allocated, mtime) = measure_tree_dedup(&path, seen_inodes);
                 out.push(ScannedEntry {
                     store: RustCacheStoreKind::Dependencies,
                     entry_id: name.to_string(),
                     dir_name: name.to_string(),
-                    path,
-                    project_id: None,
+                    project_id,
                     trust_boundary: None,
+                    toolchain: None,
                     schema_version: None,
                     health: RustCacheEntryHealth::Incomplete,
-                    health_detail: Some("incomplete or interrupted dependency bundle write".to_string()),
+                    health_detail: Some(
+                        "incomplete or interrupted dependency bundle write".to_string(),
+                    ),
                     logical_bytes: logical,
                     allocated_bytes: allocated,
                     last_used_unix_secs: mtime,
@@ -1325,6 +2011,8 @@ impl RustCacheStoreManager {
                     ns_level_pinned: locked,
                     pin_reasons: reasons,
                     is_incomplete_artifact: true,
+                    valid_action_count: 0,
+                    live_action_keys: Vec::new(),
                     orphan_blobs: Vec::new(),
                     bad_compiler_files: Vec::new(),
                 });
@@ -1390,18 +2078,23 @@ impl RustCacheStoreManager {
                                             m.schema_version
                                         )),
                                     )
-                                } else if m.bundle_id.as_str() != name
-                                    || !path.join("readonly").is_dir()
+                                } else if m.bundle_id.as_str() != name {
+                                    (
+                                        Some(m.project_id),
+                                        Some(m.trust_boundary),
+                                        Some(m.schema_version),
+                                        RustCacheEntryHealth::Corrupt,
+                                        Some("bundle_id mismatch".to_string()),
+                                    )
+                                } else if let Err(detail) =
+                                    verify_dep_bundle_payload_integrity(&path, &m)
                                 {
                                     (
                                         Some(m.project_id),
                                         Some(m.trust_boundary),
                                         Some(m.schema_version),
                                         RustCacheEntryHealth::Corrupt,
-                                        Some(
-                                            "bundle_id mismatch or missing readonly payload"
-                                                .to_string(),
-                                        ),
+                                        Some(detail),
                                     )
                                 } else {
                                     (
@@ -1417,14 +2110,22 @@ impl RustCacheStoreManager {
                     }
                 };
 
+            if ownership_uncertain && health == RustCacheEntryHealth::Valid {
+                pinned = true;
+                let reason = "unreadable_environment_ownership_state".to_string();
+                if !pin_reasons.contains(&reason) {
+                    pin_reasons.push(reason);
+                }
+            }
+
             let last_used = self.read_lru_secs(RustCacheStoreKind::Dependencies, name, mtime);
             out.push(ScannedEntry {
                 store: RustCacheStoreKind::Dependencies,
                 entry_id: name.to_string(),
                 dir_name: name.to_string(),
-                path,
                 project_id,
                 trust_boundary,
+                toolchain: None,
                 schema_version,
                 health,
                 health_detail,
@@ -1435,6 +2136,8 @@ impl RustCacheStoreManager {
                 ns_level_pinned: pinned,
                 pin_reasons,
                 is_incomplete_artifact: false,
+                valid_action_count: 0,
+                live_action_keys: Vec::new(),
                 orphan_blobs: Vec::new(),
                 bad_compiler_files: Vec::new(),
             });
@@ -1444,12 +2147,17 @@ impl RustCacheStoreManager {
     fn scan_warm_seeds(
         &self,
         env_pins: &[EnvironmentCachePin],
+        ownership_uncertain: bool,
         reap_stale: bool,
         seen_inodes: &mut BTreeSet<(u64, u64)>,
         out: &mut Vec<ScannedEntry>,
         cleaned_stale_meta: &mut u32,
     ) {
-        let seeds_dir = self.state_dir.join(WARM_SEEDS_REL);
+        let Ok(Some(seeds_dir)) =
+            verify_non_symlink_owned_dir(&self.state_dir, WARM_SEEDS_COMPONENTS)
+        else {
+            return;
+        };
         let Ok(rd) = fs::read_dir(&seeds_dir) else {
             return;
         };
@@ -1472,14 +2180,19 @@ impl RustCacheStoreManager {
                 let (locked, reasons, stale) =
                     self.inspect_live_lease(RustCacheStoreKind::WarmSeeds, name, reap_stale);
                 *cleaned_stale_meta += stale;
+                let project_id = if locked {
+                    self.inspect_staging_project_id(RustCacheStoreKind::WarmSeeds, name)
+                } else {
+                    None
+                };
                 let (logical, allocated, mtime) = measure_tree_dedup(&path, seen_inodes);
                 out.push(ScannedEntry {
                     store: RustCacheStoreKind::WarmSeeds,
                     entry_id: name.to_string(),
                     dir_name: name.to_string(),
-                    path,
-                    project_id: None,
+                    project_id,
                     trust_boundary: None,
+                    toolchain: None,
                     schema_version: None,
                     health: RustCacheEntryHealth::Incomplete,
                     health_detail: Some("incomplete or interrupted warm seed build".to_string()),
@@ -1490,6 +2203,8 @@ impl RustCacheStoreManager {
                     ns_level_pinned: locked,
                     pin_reasons: reasons,
                     is_incomplete_artifact: true,
+                    valid_action_count: 0,
+                    live_action_keys: Vec::new(),
                     orphan_blobs: Vec::new(),
                     bad_compiler_files: Vec::new(),
                 });
@@ -1560,8 +2275,6 @@ impl RustCacheStoreManager {
                                     || !m.trusted_origin
                                     || !m.clean_environment
                                     || !m.build_succeeded
-                                    || !path.join("payload/project").is_dir()
-                                    || !path.join("payload/data/cargo-target").is_dir()
                                 {
                                     (
                                         Some(m.project_id),
@@ -1569,9 +2282,19 @@ impl RustCacheStoreManager {
                                         Some(m.schema_version),
                                         RustCacheEntryHealth::Corrupt,
                                         Some(
-                                            "warm seed failed immutability, trust, or payload checks"
+                                            "warm seed failed immutability or trust checks"
                                                 .to_string(),
                                         ),
+                                    )
+                                } else if let Err(detail) =
+                                    verify_warm_seed_payload_integrity(&path, &m)
+                                {
+                                    (
+                                        Some(m.project_id),
+                                        Some(m.trust_boundary),
+                                        Some(m.schema_version),
+                                        RustCacheEntryHealth::Corrupt,
+                                        Some(detail),
                                     )
                                 } else {
                                     (
@@ -1587,14 +2310,22 @@ impl RustCacheStoreManager {
                     }
                 };
 
+            if ownership_uncertain && health == RustCacheEntryHealth::Valid {
+                pinned = true;
+                let reason = "unreadable_environment_ownership_state".to_string();
+                if !pin_reasons.contains(&reason) {
+                    pin_reasons.push(reason);
+                }
+            }
+
             let last_used = self.read_lru_secs(RustCacheStoreKind::WarmSeeds, name, mtime);
             out.push(ScannedEntry {
                 store: RustCacheStoreKind::WarmSeeds,
                 entry_id: name.to_string(),
                 dir_name: name.to_string(),
-                path,
                 project_id,
                 trust_boundary,
+                toolchain: None,
                 schema_version,
                 health,
                 health_detail,
@@ -1605,6 +2336,8 @@ impl RustCacheStoreManager {
                 ns_level_pinned: pinned,
                 pin_reasons,
                 is_incomplete_artifact: false,
+                valid_action_count: 0,
+                live_action_keys: Vec::new(),
                 orphan_blobs: Vec::new(),
                 bad_compiler_files: Vec::new(),
             });
@@ -1625,12 +2358,17 @@ impl RustCacheStoreManager {
     fn scan_compiler_namespaces(
         &self,
         env_pins: &[EnvironmentCachePin],
+        ownership_uncertain: bool,
         reap_stale: bool,
         seen_inodes: &mut BTreeSet<(u64, u64)>,
         out: &mut Vec<ScannedEntry>,
         cleaned_stale_meta: &mut u32,
     ) {
-        let namespaces_dir = self.state_dir.join(COMPILER_NAMESPACES_REL);
+        let Ok(Some(namespaces_dir)) =
+            verify_non_symlink_owned_dir(&self.state_dir, COMPILER_NAMESPACES_COMPONENTS)
+        else {
+            return;
+        };
         let Ok(rd) = fs::read_dir(&namespaces_dir) else {
             return;
         };
@@ -1655,14 +2393,19 @@ impl RustCacheStoreManager {
                 let (locked, reasons, stale) =
                     self.inspect_live_lease(RustCacheStoreKind::CompilerCache, name, reap_stale);
                 *cleaned_stale_meta += stale;
+                let project_id = if locked {
+                    self.inspect_staging_project_id(RustCacheStoreKind::CompilerCache, name)
+                } else {
+                    None
+                };
                 let (logical, allocated, mtime) = measure_tree_dedup(&path, seen_inodes);
                 out.push(ScannedEntry {
                     store: RustCacheStoreKind::CompilerCache,
                     entry_id: name.to_string(),
                     dir_name: name.to_string(),
-                    path,
-                    project_id: None,
+                    project_id,
                     trust_boundary: None,
+                    toolchain: None,
                     schema_version: None,
                     health: RustCacheEntryHealth::Incomplete,
                     health_detail: Some("incomplete compiler cache namespace write".to_string()),
@@ -1673,6 +2416,8 @@ impl RustCacheStoreManager {
                     ns_level_pinned: locked,
                     pin_reasons: reasons,
                     is_incomplete_artifact: true,
+                    valid_action_count: 0,
+                    live_action_keys: Vec::new(),
                     orphan_blobs: Vec::new(),
                     bad_compiler_files: Vec::new(),
                 });
@@ -1690,17 +2435,20 @@ impl RustCacheStoreManager {
                 self.inspect_live_lease(RustCacheStoreKind::CompilerCache, name, reap_stale);
             *cleaned_stale_meta += stale;
 
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_euid() {
                 out.push(ScannedEntry {
                     store: RustCacheStoreKind::CompilerCache,
                     entry_id: name.to_string(),
                     dir_name: name.to_string(),
-                    path,
                     project_id: None,
                     trust_boundary: None,
+                    toolchain: None,
                     schema_version: None,
                     health: RustCacheEntryHealth::Corrupt,
-                    health_detail: Some("compiler cache namespace is a symlink or non-directory".to_string()),
+                    health_detail: Some(
+                        "compiler cache namespace is a symlink, non-directory, or foreign-owned"
+                            .to_string(),
+                    ),
                     logical_bytes: 0,
                     allocated_bytes: 0,
                     last_used_unix_secs: meta.mtime().max(0) as u64,
@@ -1708,276 +2456,325 @@ impl RustCacheStoreManager {
                     ns_level_pinned,
                     pin_reasons,
                     is_incomplete_artifact: false,
+                    valid_action_count: 0,
+                    live_action_keys: Vec::new(),
                     orphan_blobs: Vec::new(),
                     bad_compiler_files: Vec::new(),
                 });
                 continue;
             }
-            let mut action_pinned = false;
 
+            // Verify every compiler cache subdirectory (`manifests`, `actions`, `blobs`) is NOT a
+            // symlink before enumerating anything inside it! If any subdir is a symlink or
+            // foreign-owned, mark the whole namespace Corrupt without traversing or listing files
+            // inside the symlink target.
+            let verified_manifests = verify_non_symlink_owned_dir(
+                &self.state_dir,
+                &["rust-cache", "namespaces", name, "manifests"],
+            );
+            let verified_actions = verify_non_symlink_owned_dir(
+                &self.state_dir,
+                &["rust-cache", "namespaces", name, "actions"],
+            );
+            let verified_blobs = verify_non_symlink_owned_dir(
+                &self.state_dir,
+                &["rust-cache", "namespaces", name, "blobs"],
+            );
+
+            if verified_manifests.is_err() || verified_actions.is_err() || verified_blobs.is_err() {
+                let (logical, allocated, mtime) = measure_tree_dedup(&path, seen_inodes);
+                out.push(ScannedEntry {
+                    store: RustCacheStoreKind::CompilerCache,
+                    entry_id: name.to_string(),
+                    dir_name: name.to_string(),
+                    project_id: None,
+                    trust_boundary: None,
+                    toolchain: None,
+                    schema_version: None,
+                    health: RustCacheEntryHealth::Corrupt,
+                    health_detail: Some(
+                        "compiler cache namespace subdirectory is a symlink or unverified directory"
+                            .to_string(),
+                    ),
+                    logical_bytes: logical,
+                    allocated_bytes: allocated,
+                    last_used_unix_secs: mtime,
+                    pinned: ns_level_pinned,
+                    ns_level_pinned,
+                    pin_reasons,
+                    is_incomplete_artifact: false,
+                    valid_action_count: 0,
+                    live_action_keys: Vec::new(),
+                    orphan_blobs: Vec::new(),
+                    bad_compiler_files: Vec::new(),
+                });
+                continue;
+            }
+
+            let manifests_dir_opt = verified_manifests.unwrap_or(None);
+            let actions_dir_opt = verified_actions.unwrap_or(None);
+            let blobs_dir_opt = verified_blobs.unwrap_or(None);
+
+            let mut action_pinned = false;
             let (logical, allocated, mtime) = measure_tree_dedup(&path, seen_inodes);
 
-            // Inspect actions, manifests, and blobs inside the namespace.
+            // Inspect actions, manifests, and blobs inside verified subdirectories.
             let mut project_id: Option<ProjectId> = None;
             let mut trust_boundary: Option<TrustBoundaryId> = None;
             let mut toolchain: Option<String> = None;
             let mut observed_schema: Option<u32> = None;
             let mut valid_actions = 0u32;
+            let mut live_action_keys: Vec<String> = Vec::new();
             let mut version_mismatch_actions = 0u32;
             let mut corrupt_files = 0u32;
             let mut incomplete_files = 0u32;
             let mut referenced_blobs: BTreeSet<String> = BTreeSet::new();
-            let mut bad_files: Vec<(PathBuf, RustCacheEntryHealth, String)> = Vec::new();
-            let mut orphan_blobs: Vec<PathBuf> = Vec::new();
+            let mut bad_files: Vec<CompilerBadFile> = Vec::new();
+            let mut orphan_blobs: Vec<(String, PathBuf)> = Vec::new();
 
             // Check manifests + actions + blobs for incomplete `.tmp-*` / `.evicting-*` files.
-            for sub in ["manifests", "actions", "blobs"] {
-                let sub_dir = path.join(sub);
-                if let Ok(sub_rd) = fs::read_dir(&sub_dir) {
-                    for sub_ent in sub_rd.flatten() {
-                        let sname = sub_ent.file_name();
-                        let Some(s) = sname.to_str() else {
-                            continue;
-                        };
-                        if s.starts_with(".tmp-") || s.starts_with(".evicting-") {
-                            incomplete_files += 1;
-                            bad_files.push((
-                                sub_ent.path(),
-                                RustCacheEntryHealth::Incomplete,
-                                format!("incomplete compiler cache temp file in {sub}"),
-                            ));
+            for (sub, sub_dir_opt) in [
+                ("manifests", manifests_dir_opt.as_ref()),
+                ("actions", actions_dir_opt.as_ref()),
+                ("blobs", blobs_dir_opt.as_ref()),
+            ] {
+                if let Some(sub_dir) = sub_dir_opt {
+                    if let Ok(sub_rd) = fs::read_dir(sub_dir) {
+                        for sub_ent in sub_rd.flatten() {
+                            let sname = sub_ent.file_name();
+                            let Some(s) = sname.to_str() else {
+                                continue;
+                            };
+                            if s.starts_with(".tmp-") || s.starts_with(".evicting-") {
+                                incomplete_files += 1;
+                                bad_files.push(CompilerBadFile {
+                                    subdir: sub,
+                                    filename: s.to_string(),
+                                    path: sub_ent.path(),
+                                    health: RustCacheEntryHealth::Incomplete,
+                                });
+                            }
                         }
                     }
                 }
             }
 
-            let actions_dir = path.join("actions");
-            let blobs_dir = path.join("blobs");
-            if let Ok(act_rd) = fs::read_dir(&actions_dir) {
-                for act_ent in act_rd.flatten() {
-                    let aname = act_ent.file_name();
-                    let Some(aname_str) = aname.to_str() else {
-                        continue;
-                    };
-                    if aname_str.starts_with('.') {
-                        continue;
-                    }
-                    let apath = act_ent.path();
-                    let Some(bytes) = read_regular_nofollow_small(&apath, 32 * 1024 * 1024) else {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            apath,
-                            RustCacheEntryHealth::Corrupt,
-                            "unreadable or symlinked compiler action record".to_string(),
-                        ));
-                        continue;
-                    };
-                    let Some(payload) = inspect_signed_action_bytes(auth_key.as_ref(), &bytes)
-                    else {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            apath,
-                            RustCacheEntryHealth::Corrupt,
-                            "malformed compiler action JSON".to_string(),
-                        ));
-                        continue;
-                    };
-                    if project_id.is_none() {
-                        project_id = ProjectId::parse(&payload.project_id).ok();
-                    }
-                    if trust_boundary.is_none() {
-                        trust_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
-                    }
-                    if toolchain.is_none() {
-                        toolchain = Some(payload.toolchain.clone());
-                    }
-                    if observed_schema.is_none() {
-                        observed_schema = Some(payload.schema_version);
-                    }
+            if let Some(ref actions_dir) = actions_dir_opt {
+                if let Ok(act_rd) = fs::read_dir(actions_dir) {
+                    for act_ent in act_rd.flatten() {
+                        let aname = act_ent.file_name();
+                        let Some(aname_str) = aname.to_str() else {
+                            continue;
+                        };
+                        if aname_str.starts_with('.') {
+                            continue;
+                        }
+                        let apath = act_ent.path();
+                        let Some(bytes) = read_regular_nofollow_small(&apath, 32 * 1024 * 1024)
+                        else {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "actions",
+                                filename: aname_str.to_string(),
+                                path: apath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        };
+                        let Some(payload) = inspect_signed_action_bytes(auth_key.as_ref(), &bytes)
+                        else {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "actions",
+                                filename: aname_str.to_string(),
+                                path: apath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        };
+                        if project_id.is_none() {
+                            project_id = ProjectId::parse(&payload.project_id).ok();
+                        }
+                        if trust_boundary.is_none() {
+                            trust_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
+                        }
+                        if toolchain.is_none() {
+                            toolchain = Some(payload.toolchain.clone());
+                        }
+                        if observed_schema.is_none() {
+                            observed_schema = Some(payload.schema_version);
+                        }
 
-                    // Check action-level pin as well!
-                    let action_lease_id = format!("{name}:{}", payload.action_key);
-                    let (act_locked, act_reasons, act_stale) = self.inspect_live_lease(
-                        RustCacheStoreKind::CompilerCache,
-                        &action_lease_id,
-                        reap_stale,
-                    );
-                    *cleaned_stale_meta += act_stale;
-                    if act_locked {
-                        action_pinned = true;
-                        for r in act_reasons {
-                            if !pin_reasons.contains(&r) {
-                                pin_reasons.push(r);
+                        // Check action-level pin as well!
+                        let action_lease_id = format!("{name}:{}", payload.action_key);
+                        let (act_locked, act_reasons, act_stale) = self.inspect_live_lease(
+                            RustCacheStoreKind::CompilerCache,
+                            &action_lease_id,
+                            reap_stale,
+                        );
+                        *cleaned_stale_meta += act_stale;
+                        if act_locked {
+                            action_pinned = true;
+                            for r in act_reasons {
+                                if !pin_reasons.contains(&r) {
+                                    pin_reasons.push(r);
+                                }
                             }
                         }
-                    }
 
-                    if payload.schema_version != expected_ver {
-                        version_mismatch_actions += 1;
-                        bad_files.push((
-                            apath,
-                            RustCacheEntryHealth::VersionMismatch,
-                            format!(
-                                "action schema_version {} != expected {expected_ver}",
-                                payload.schema_version
-                            ),
-                        ));
-                        continue;
-                    }
-
-                    if !payload.hmac_valid || payload.namespace_id != name {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            apath,
-                            RustCacheEntryHealth::Corrupt,
-                            "compiler action failed HMAC or namespace authentication".to_string(),
-                        ));
-                        continue;
-                    }
-
-                    let mut blobs_ok = true;
-                    for (art_sha, art_size) in &payload.artifacts {
-                        if !is_lower_hex_64(art_sha) {
-                            blobs_ok = false;
-                            break;
+                        if payload.schema_version != expected_ver {
+                            version_mismatch_actions += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "actions",
+                                filename: aname_str.to_string(),
+                                path: apath,
+                                health: RustCacheEntryHealth::VersionMismatch,
+                            });
+                            continue;
                         }
-                        let bpath = blobs_dir.join(art_sha);
-                        match fs::symlink_metadata(&bpath) {
-                            Ok(bm)
-                                if bm.is_file()
-                                    && !bm.file_type().is_symlink()
-                                    && bm.len() == *art_size =>
-                            {
-                                if let Some(bdata) =
-                                    read_regular_nofollow_small(&bpath, 64 * 1024 * 1024)
-                                {
-                                    if sha256_hex(&bdata) != *art_sha {
-                                        blobs_ok = false;
-                                        break;
-                                    }
-                                } else {
+
+                        if !payload.hmac_valid || payload.namespace_id != name {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "actions",
+                                filename: aname_str.to_string(),
+                                path: apath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        }
+
+                        let mut blobs_ok = blobs_dir_opt.is_some();
+                        if let Some(ref blobs_dir) = blobs_dir_opt {
+                            for (art_sha, art_size) in &payload.artifacts {
+                                if !is_lower_hex_64(art_sha) {
+                                    blobs_ok = false;
+                                    break;
+                                }
+                                let bpath = blobs_dir.join(art_sha);
+                                if !verify_regular_nofollow_sha256(&bpath, *art_size, art_sha) {
                                     blobs_ok = false;
                                     break;
                                 }
                             }
-                            _ => {
-                                blobs_ok = false;
-                                break;
-                            }
                         }
-                    }
-                    if !blobs_ok {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            apath,
-                            RustCacheEntryHealth::Corrupt,
-                            "compiler action references missing or corrupt artifact blob"
-                                .to_string(),
-                        ));
-                        continue;
-                    }
+                        if !blobs_ok {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "actions",
+                                filename: aname_str.to_string(),
+                                path: apath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        }
 
-                    valid_actions += 1;
-                    for (art_sha, _) in &payload.artifacts {
-                        referenced_blobs.insert(art_sha.clone());
+                        valid_actions += 1;
+                        live_action_keys.push(payload.action_key.clone());
+                        for (art_sha, _) in &payload.artifacts {
+                            referenced_blobs.insert(art_sha.clone());
+                        }
                     }
                 }
             }
 
             // Also inspect manifests for project_id/schema/corrupt JSON if no actions exist.
-            let manifests_dir = path.join("manifests");
-            if let Ok(m_rd) = fs::read_dir(&manifests_dir) {
-                for m_ent in m_rd.flatten() {
-                    let mname = m_ent.file_name();
-                    let Some(mname_str) = mname.to_str() else {
-                        continue;
-                    };
-                    if mname_str.starts_with('.') {
-                        continue;
-                    }
-                    let mpath = m_ent.path();
-                    let Some(bytes) = read_regular_nofollow_small(&mpath, 16 * 1024 * 1024) else {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            mpath,
-                            RustCacheEntryHealth::Corrupt,
-                            "unreadable or symlinked compiler manifest".to_string(),
-                        ));
-                        continue;
-                    };
-                    let Some(payload) = inspect_signed_manifest_bytes(auth_key.as_ref(), &bytes)
-                    else {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            mpath,
-                            RustCacheEntryHealth::Corrupt,
-                            "malformed compiler manifest JSON".to_string(),
-                        ));
-                        continue;
-                    };
-                    if project_id.is_none() {
-                        project_id = ProjectId::parse(&payload.project_id).ok();
-                    }
-                    if trust_boundary.is_none() {
-                        trust_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
-                    }
-                    if toolchain.is_none() {
-                        toolchain = Some(payload.toolchain.clone());
-                    }
-                    if observed_schema.is_none() {
-                        observed_schema = Some(payload.schema_version);
-                    }
-                    if payload.schema_version != expected_ver {
-                        version_mismatch_actions += 1;
-                        bad_files.push((
-                            mpath,
-                            RustCacheEntryHealth::VersionMismatch,
-                            format!(
-                                "manifest schema_version {} != expected {expected_ver}",
-                                payload.schema_version
-                            ),
-                        ));
-                        continue;
-                    }
-                    if !payload.hmac_valid || payload.namespace_id != name {
-                        corrupt_files += 1;
-                        bad_files.push((
-                            mpath,
-                            RustCacheEntryHealth::Corrupt,
-                            "compiler manifest failed HMAC or namespace authentication".to_string(),
-                        ));
+            if let Some(ref manifests_dir) = manifests_dir_opt {
+                if let Ok(m_rd) = fs::read_dir(manifests_dir) {
+                    for m_ent in m_rd.flatten() {
+                        let mname = m_ent.file_name();
+                        let Some(mname_str) = mname.to_str() else {
+                            continue;
+                        };
+                        if mname_str.starts_with('.') {
+                            continue;
+                        }
+                        let mpath = m_ent.path();
+                        let Some(bytes) = read_regular_nofollow_small(&mpath, 16 * 1024 * 1024)
+                        else {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "manifests",
+                                filename: mname_str.to_string(),
+                                path: mpath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        };
+                        let Some(payload) =
+                            inspect_signed_manifest_bytes(auth_key.as_ref(), &bytes)
+                        else {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "manifests",
+                                filename: mname_str.to_string(),
+                                path: mpath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        };
+                        if project_id.is_none() {
+                            project_id = ProjectId::parse(&payload.project_id).ok();
+                        }
+                        if trust_boundary.is_none() {
+                            trust_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
+                        }
+                        if toolchain.is_none() {
+                            toolchain = Some(payload.toolchain.clone());
+                        }
+                        if observed_schema.is_none() {
+                            observed_schema = Some(payload.schema_version);
+                        }
+                        if payload.schema_version != expected_ver {
+                            version_mismatch_actions += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "manifests",
+                                filename: mname_str.to_string(),
+                                path: mpath,
+                                health: RustCacheEntryHealth::VersionMismatch,
+                            });
+                            continue;
+                        }
+                        if !payload.hmac_valid || payload.namespace_id != name {
+                            corrupt_files += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "manifests",
+                                filename: mname_str.to_string(),
+                                path: mpath,
+                                health: RustCacheEntryHealth::Corrupt,
+                            });
+                        }
                     }
                 }
             }
 
-            // Detect unreferenced orphan blobs so they are counted and reclaimable.
-            if let Ok(b_rd) = fs::read_dir(&blobs_dir) {
-                for b_ent in b_rd.flatten() {
-                    let bname = b_ent.file_name();
-                    let Some(bname_str) = bname.to_str() else {
-                        continue;
-                    };
-                    if bname_str.starts_with('.') {
-                        continue;
-                    }
-                    if !referenced_blobs.contains(bname_str) {
-                        orphan_blobs.push(b_ent.path());
+            // Detect unreferenced orphan blobs inside the verified `blobs` directory.
+            if let Some(ref blobs_dir) = blobs_dir_opt {
+                if let Ok(b_rd) = fs::read_dir(blobs_dir) {
+                    for b_ent in b_rd.flatten() {
+                        let bname = b_ent.file_name();
+                        let Some(bname_str) = bname.to_str() else {
+                            continue;
+                        };
+                        if bname_str.starts_with('.') {
+                            continue;
+                        }
+                        if !referenced_blobs.contains(bname_str) {
+                            orphan_blobs.push((bname_str.to_string(), b_ent.path()));
+                        }
                     }
                 }
             }
 
             // Check active environment pins referencing this compiler cache namespace.
             for ep in env_pins {
-                if !ep.is_active || !ep.compiler_cache_enabled {
-                    continue;
-                }
-                let exact_match = ep.compiler_cache_namespace_id.as_deref() == Some(name);
-                let scope_match = ep.compiler_cache_namespace_id.is_none()
-                    && ep.project_id.is_some()
-                    && ep.project_id == project_id
-                    && ep.trust_boundary == trust_boundary
-                    && (ep.toolchain.is_none() || ep.toolchain == toolchain);
-                if exact_match || scope_match {
+                if env_pin_matches_compiler_namespace(
+                    ep,
+                    name,
+                    project_id.as_ref(),
+                    trust_boundary.as_ref(),
+                    toolchain.as_deref(),
+                ) {
                     ns_level_pinned = true;
                     let reason = format!("{}:{}", ep.state_label, ep.env_id);
                     if !pin_reasons.contains(&reason) {
@@ -1985,56 +2782,32 @@ impl RustCacheStoreManager {
                     }
                 }
             }
+            if ownership_uncertain && valid_actions > 0 {
+                ns_level_pinned = true;
+                let reason = "unreadable_environment_ownership_state".to_string();
+                if !pin_reasons.contains(&reason) {
+                    pin_reasons.push(reason);
+                }
+            }
             let pinned = ns_level_pinned || action_pinned;
 
-            let (health, health_detail) = if valid_actions == 0 && version_mismatch_actions > 0 {
-                (
-                    RustCacheEntryHealth::VersionMismatch,
-                    Some(format!(
-                        "{version_mismatch_actions} record(s) have mismatched schema_version (expected {expected_ver})"
-                    )),
-                )
-            } else if valid_actions == 0 && corrupt_files > 0 {
-                (
-                    RustCacheEntryHealth::Corrupt,
-                    Some(format!("{corrupt_files} corrupt compiler cache record(s)")),
-                )
-            } else if valid_actions == 0 && incomplete_files > 0 {
-                (
-                    RustCacheEntryHealth::Incomplete,
-                    Some(format!("{incomplete_files} incomplete temp file(s)")),
-                )
-            } else if corrupt_files > 0 {
-                (
-                    RustCacheEntryHealth::Corrupt,
-                    Some(format!(
-                        "{corrupt_files} corrupt record(s) alongside {valid_actions} valid action(s)"
-                    )),
-                )
-            } else if version_mismatch_actions > 0 {
-                (
-                    RustCacheEntryHealth::VersionMismatch,
-                    Some(format!(
-                        "{version_mismatch_actions} version-mismatched record(s) alongside {valid_actions} valid action(s)"
-                    )),
-                )
-            } else if !orphan_blobs.is_empty() && valid_actions == 0 {
-                (
-                    RustCacheEntryHealth::Corrupt,
-                    Some(format!("{} unreferenced orphan blob(s)", orphan_blobs.len())),
-                )
-            } else {
-                (RustCacheEntryHealth::Valid, None)
-            };
+            let (health, health_detail) = classify_compiler_namespace_health(
+                valid_actions,
+                version_mismatch_actions,
+                corrupt_files,
+                incomplete_files,
+                orphan_blobs.len(),
+                expected_ver,
+            );
 
             let last_used = self.read_lru_secs(RustCacheStoreKind::CompilerCache, name, mtime);
             out.push(ScannedEntry {
                 store: RustCacheStoreKind::CompilerCache,
                 entry_id: name.to_string(),
                 dir_name: name.to_string(),
-                path,
                 project_id,
                 trust_boundary,
+                toolchain,
                 schema_version: observed_schema,
                 health,
                 health_detail,
@@ -2045,6 +2818,8 @@ impl RustCacheStoreManager {
                 ns_level_pinned,
                 pin_reasons,
                 is_incomplete_artifact: false,
+                valid_action_count: valid_actions,
+                live_action_keys,
                 orphan_blobs,
                 bad_compiler_files: bad_files,
             });
@@ -2052,50 +2827,79 @@ impl RustCacheStoreManager {
     }
 
     /// Startup crash reconciliation: reap abandoned incomplete writes, crashed reservations,
-    /// unlocked stale lease metadata, and unpinned orphan compiler blobs without deleting any
-    /// active/pinned entry, retained environment data, or private source.
+    /// unlocked stale lease metadata & lock files, orphaned LRU files, and unpinned orphan
+    /// compiler blobs without deleting any active/pinned entry, retained environment data, or
+    /// private source.
     pub fn reconcile_on_startup(
         &self,
         env_pins: &[EnvironmentCachePin],
     ) -> Result<CacheReconciliationReport, ApiError> {
-        let _gov_lock = self.acquire_governance_lock()?;
+        let gov_lock = self.acquire_governance_lock()?;
         let mut report = CacheReconciliationReport::default();
 
         let (_active_res, stale_res) = self.scan_reservations(true);
         report.cleaned_stale_reservations = stale_res;
 
-        let (entries, stale_meta) = self.scan_all_entries(env_pins, true);
-        report.cleaned_stale_lease_meta = stale_meta;
+        let (entries, stale_meta_from_scan, ownership_uncertain) =
+            self.scan_all_entries(env_pins, true);
+        let live_lru_keys = Self::collect_live_lru_keys(&entries);
+        let stale_meta_orphan =
+            self.reap_abandoned_governance_metadata(&gov_lock, Some(&live_lru_keys));
+        report.cleaned_stale_lease_meta = stale_meta_from_scan.saturating_add(stale_meta_orphan);
+
+        if ownership_uncertain {
+            report.warnings.push(
+                "rust cache startup reconciliation detected unreadable or incomplete environment ownership state; valid cache entries remain conservatively pinned".to_string(),
+            );
+        }
 
         for e in entries {
             if e.is_incomplete_artifact {
                 if !e.pinned {
-                    if let Ok(Some(_ev_lock)) = self.try_acquire_eviction_lock(e.store, &e.entry_id)
+                    if let Ok(Some(_ev_lock)) =
+                        self.try_acquire_eviction_lock(e.store, &e.entry_id, false)
                     {
-                        if let Some(parent) = e.path.parent() {
-                            if safe_remove_store_child(parent, &e.dir_name).is_ok() {
-                                report.cleaned_incomplete_writes += 1;
-                            }
+                        if safe_remove_store_child(
+                            &self.state_dir,
+                            store_root_components(e.store),
+                            &e.dir_name,
+                        )
+                        .is_ok()
+                        {
+                            report.cleaned_incomplete_writes += 1;
                         }
                     }
                 }
                 continue;
             }
             if e.store == RustCacheStoreKind::CompilerCache && !e.pinned {
-                if let Ok(Some(_ev_lock)) = self.try_acquire_eviction_lock(e.store, &e.entry_id) {
-                    for (bp, bhealth, _) in &e.bad_compiler_files {
-                        if *bhealth == RustCacheEntryHealth::Incomplete && fs::remove_file(bp).is_ok()
+                if let Ok(Some(_ev_lock)) =
+                    self.try_acquire_eviction_lock(e.store, &e.entry_id, false)
+                {
+                    for bf in &e.bad_compiler_files {
+                        if bf.health == RustCacheEntryHealth::Incomplete
+                            && matches!(
+                                safe_remove_verified_file(
+                                    &self.state_dir,
+                                    &["rust-cache", "namespaces", &e.dir_name, bf.subdir],
+                                    &bf.filename,
+                                ),
+                                Ok(true)
+                            )
                         {
                             report.cleaned_incomplete_writes += 1;
                         }
                     }
-                    for orphan in &e.orphan_blobs {
-                        if let Ok(m) = fs::symlink_metadata(orphan) {
-                            if (m.is_file() || m.file_type().is_symlink())
-                                && fs::remove_file(orphan).is_ok()
-                            {
-                                report.cleaned_orphan_blobs += 1;
-                            }
+                    for (blob_name, _) in &e.orphan_blobs {
+                        if matches!(
+                            safe_remove_verified_file(
+                                &self.state_dir,
+                                &["rust-cache", "namespaces", &e.dir_name, "blobs"],
+                                blob_name,
+                            ),
+                            Ok(true)
+                        ) {
+                            report.cleaned_orphan_blobs += 1;
                         }
                     }
                 }
@@ -2161,7 +2965,7 @@ impl RustCacheStoreManager {
         env_pins: &[EnvironmentCachePin],
         exclude_staging_entry: Option<&str>,
     ) -> Result<BudgetReservationGuard, ApiError> {
-        let budgets = self.budgets();
+        let budgets = self.effective_budgets()?;
         if budgets.is_store_disabled(store) {
             self.record_budget_bypass("cache_store_disabled");
             return Err(ApiError::new(
@@ -2172,7 +2976,18 @@ impl RustCacheStoreManager {
             .with_detail("store", store.to_string()));
         }
 
-        let _gov_lock = self.acquire_governance_lock()?;
+        let gov_lock = self.acquire_governance_lock()?;
+        // Re-check authoritative persisted budgets under `governance.lock`.
+        let budgets = self.effective_budgets()?;
+        if budgets.is_store_disabled(store) {
+            self.record_budget_bypass_locked(&gov_lock, "cache_store_disabled");
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("Rust cache store '{store}' is explicitly disabled by host configuration"),
+            )
+            .with_detail("reason", "cache_store_disabled")
+            .with_detail("store", store.to_string()));
+        }
 
         // Check hard impossible single-item fits before even evicting useful entries.
         if let Some(g_max) = budgets.global_max_bytes {
@@ -2230,7 +3045,7 @@ impl RustCacheStoreManager {
         }
 
         let (active_res, _) = self.scan_reservations(true);
-        let (mut entries, _) = self.scan_all_entries(env_pins, true);
+        let (mut entries, _, _) = self.scan_all_entries(env_pins, true);
         if let Some(ex_name) = exclude_staging_entry {
             entries.retain(|e| !(e.store == store && e.entry_id == ex_name));
         }
@@ -2532,14 +3347,16 @@ impl RustCacheStoreManager {
             let e_alloc = entries[idx].allocated_bytes;
             let e_health = entries[idx].health;
 
-            // For compiler cache namespaces that are NOT namespace-pinned, support fine-grained
-            // action-level LRU eviction when either (a) individual actions inside the namespace
-            // are pinned (so we still reclaim unpinned sibling actions + orphan blobs!), or
-            // (b) partial eviction is enough to satisfy `remaining_need` for a valid namespace.
+            // For compiler cache namespaces that are NOT namespace-pinned AND are Valid, support
+            // fine-grained action-level LRU eviction when either (a) individual actions inside the
+            // namespace are pinned (so we still reclaim unpinned sibling actions + orphan blobs!),
+            // or (b) partial eviction is enough to satisfy `remaining_need`. Corrupt namespaces
+            // must NEVER enter fine-grained action eviction.
             if e_store == RustCacheStoreKind::CompilerCache
                 && !e_is_incomplete
                 && !e_ns_pinned
-                && (e_pinned || (e_health == RustCacheEntryHealth::Valid && remaining_need < e_alloc))
+                && e_health == RustCacheEntryHealth::Valid
+                && (e_pinned || remaining_need < e_alloc)
             {
                 let (
                     act_reclaimed_log,
@@ -2568,17 +3385,38 @@ impl RustCacheStoreManager {
                     .allocated_bytes
                     .saturating_sub(act_reclaimed_alloc);
                 if ns_now_empty && !e_pinned {
-                    if let Ok(Some(ev_lock)) =
-                        self.try_acquire_eviction_lock(entries[idx].store, &entries[idx].entry_id)
-                    {
-                        if !dry_run {
-                            if let Some(parent) = entries[idx].path.parent() {
-                                let _ = safe_remove_store_child(parent, &entries[idx].dir_name);
+                    // Require whole-namespace eviction lock (BOTH ns.lock AND ns.actions.lock)
+                    // before removing the residual namespace directory!
+                    if let Ok(Some(ev_lock)) = self.try_acquire_eviction_lock(
+                        entries[idx].store,
+                        &entries[idx].entry_id,
+                        dry_run,
+                    ) {
+                        let residual_log = entries[idx].logical_bytes;
+                        let residual_alloc = entries[idx].allocated_bytes;
+                        let removed_ok = if dry_run {
+                            true
+                        } else {
+                            safe_remove_store_child(
+                                &self.state_dir,
+                                store_root_components(entries[idx].store),
+                                &entries[idx].dir_name,
+                            )
+                            .is_ok()
+                        };
+                        if removed_ok {
+                            if !dry_run {
                                 self.remove_lru_file(entries[idx].store, &entries[idx].entry_id);
                             }
+                            res.reclaimed_logical_bytes =
+                                res.reclaimed_logical_bytes.saturating_add(residual_log);
+                            res.reclaimed_allocated_bytes =
+                                res.reclaimed_allocated_bytes.saturating_add(residual_alloc);
+                            entries[idx].logical_bytes = 0;
+                            entries[idx].allocated_bytes = 0;
+                            removed_indices.insert(idx);
                         }
                         drop(ev_lock);
-                        removed_indices.insert(idx);
                     }
                 }
                 continue;
@@ -2595,8 +3433,9 @@ impl RustCacheStoreManager {
                 });
                 continue;
             }
-            // Re-verify live kernel flock before removing.
-            let ev_lock = match self.try_acquire_eviction_lock(e.store, &e.entry_id) {
+            // Re-verify live kernel flock before removing (including `.actions.lock` for compiler
+            // cache namespaces so a newly acquired action pin blocks whole-namespace deletion!).
+            let ev_lock = match self.try_acquire_eviction_lock(e.store, &e.entry_id, dry_run) {
                 Ok(Some(lock)) => lock,
                 Ok(None) => {
                     let (_, live_reasons, _) =
@@ -2625,12 +3464,24 @@ impl RustCacheStoreManager {
             };
 
             if !dry_run {
-                if let Some(parent) = e.path.parent() {
-                    if safe_remove_store_child(parent, &e.dir_name).is_err() {
-                        drop(ev_lock);
-                        continue;
+                if safe_remove_store_child(
+                    &self.state_dir,
+                    store_root_components(e.store),
+                    &e.dir_name,
+                )
+                .is_err()
+                {
+                    drop(ev_lock);
+                    continue;
+                }
+                self.remove_lru_file(e.store, &e.entry_id);
+                if e.store == RustCacheStoreKind::CompilerCache {
+                    for ak in &e.live_action_keys {
+                        self.remove_lru_file(
+                            RustCacheStoreKind::CompilerCache,
+                            &format!("{}:{ak}", e.entry_id),
+                        );
                     }
-                    self.remove_lru_file(e.store, &e.entry_id);
                 }
             }
             drop(ev_lock);
@@ -2668,9 +3519,10 @@ impl RustCacheStoreManager {
         res
     }
 
-    /// Evict oldest unpinned individual actions and newly unreferenced blobs inside a compiler
-    /// cache namespace that has no namespace-level pin. Protects action-level pinned entries and
-    /// their referenced blobs.
+    /// Evict oldest unpinned individual actions and newly unreferenced blobs inside a verified
+    /// compiler cache namespace that has no namespace-level pin. Protects action-level pinned
+    /// entries and their referenced blobs, validates every action via `inspect_signed_action_bytes`
+    /// and every blob name via `is_lower_hex_64`, and never credits failed removals.
     #[allow(clippy::type_complexity)]
     fn evict_unpinned_actions_in_namespace(
         &self,
@@ -2690,8 +3542,24 @@ impl RustCacheStoreManager {
         let mut reclaimed_list = Vec::new();
         let mut skipped_list = Vec::new();
 
+        // Verify namespace, actions, and blobs directories are non-symlink owned dirs.
+        let Ok(Some(actions_dir)) = verify_non_symlink_owned_dir(
+            &self.state_dir,
+            &["rust-cache", "namespaces", &ns_entry.dir_name, "actions"],
+        ) else {
+            return (0, 0, reclaimed_list, skipped_list, false);
+        };
+        let Ok(Some(blobs_dir)) = verify_non_symlink_owned_dir(
+            &self.state_dir,
+            &["rust-cache", "namespaces", &ns_entry.dir_name, "blobs"],
+        ) else {
+            return (0, 0, reclaimed_list, skipped_list, false);
+        };
+
+        // Acquire ONLY the namespace-level lock (not `.actions.lock`) so unpinned sibling actions
+        // can still be reclaimed while another action holds an action-level lease.
         let Ok(Some(_ns_ev_lock)) =
-            self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, &ns_entry.entry_id)
+            self.try_acquire_ns_only_eviction_lock(&ns_entry.entry_id, dry_run)
         else {
             let (_, live_reasons, _) =
                 self.inspect_live_lease(RustCacheStoreKind::CompilerCache, &ns_entry.entry_id, false);
@@ -2709,19 +3577,22 @@ impl RustCacheStoreManager {
             return (0, 0, reclaimed_list, skipped_list, false);
         };
 
-        let actions_dir = ns_entry.path.join("actions");
-        let blobs_dir = ns_entry.path.join("blobs");
-        let mut action_items: Vec<(String, PathBuf, u64, u64, u64, Vec<String>)> = Vec::new();
+        let auth_key = self.load_compiler_auth_key();
+        let expected_ver = self.expected_version(RustCacheStoreKind::CompilerCache);
+        let mut action_items: Vec<(String, String, u64, u64, u64, Vec<String>)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&actions_dir) {
             for ent in rd.flatten() {
                 let fname = ent.file_name();
                 let Some(name_str) = fname.to_str() else {
                     continue;
                 };
+                if name_str.starts_with('.') {
+                    continue;
+                }
                 let Some(action_key) = name_str.strip_suffix(".json") else {
                     continue;
                 };
-                if name_str.starts_with('.') {
+                if !is_lower_hex_64(action_key) {
                     continue;
                 }
                 let lease_key = format!("{}:{action_key}", ns_entry.entry_id);
@@ -2732,29 +3603,37 @@ impl RustCacheStoreManager {
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
-                let mut blobs = Vec::new();
-                if let Some(bytes) = read_regular_nofollow_small(&p, 32 * 1024 * 1024) {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        if let Some(arts) =
-                            v.pointer("/payload/artifacts").and_then(|x| x.as_array())
-                        {
-                            for a in arts {
-                                if let Some(h) = a.get("sha256").and_then(|x| x.as_str()) {
-                                    blobs.push(h.to_string());
-                                }
-                            }
-                        }
-                    }
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
                 }
+                let Some(bytes) = read_regular_nofollow_small(&p, 32 * 1024 * 1024) else {
+                    continue;
+                };
+                let Some(payload) = inspect_signed_action_bytes(auth_key.as_ref(), &bytes) else {
+                    continue;
+                };
+                if !payload.hmac_valid
+                    || payload.namespace_id != ns_entry.entry_id
+                    || payload.schema_version != expected_ver
+                    || payload.action_key != action_key
+                {
+                    continue;
+                }
+                let blobs: Vec<String> = payload
+                    .artifacts
+                    .into_iter()
+                    .map(|(sha, _)| sha)
+                    .filter(|sha| is_lower_hex_64(sha))
+                    .collect();
                 let mtime = meta.mtime().max(0) as u64;
                 let lru = self.read_lru_secs(
                     RustCacheStoreKind::CompilerCache,
-                    &format!("{}:{action_key}", ns_entry.entry_id),
+                    &lease_key,
                     mtime,
                 );
                 action_items.push((
                     action_key.to_string(),
-                    p,
+                    name_str.to_string(),
                     lru,
                     meta.len(),
                     meta.blocks().saturating_mul(512),
@@ -2766,10 +3645,9 @@ impl RustCacheStoreManager {
         action_items.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
         let mut remaining_actions: Vec<usize> = (0..action_items.len()).collect();
-        let mut removed_action_indices = BTreeSet::new();
         let mut total_remaining_count = action_items.len();
 
-        for (idx, (action_key, action_path, _lru, alog, aalloc, _blobs)) in
+        for (idx, (action_key, action_filename, _lru, alog, aalloc, _blobs)) in
             action_items.iter().enumerate()
         {
             if reclaimed_alloc >= target_free_bytes {
@@ -2777,7 +3655,7 @@ impl RustCacheStoreManager {
             }
             let lease_id = format!("{}:{action_key}", ns_entry.entry_id);
             let Ok(Some(_act_lock)) =
-                self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, &lease_id)
+                self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, &lease_id, dry_run)
             else {
                 let (_, act_reasons, _) =
                     self.inspect_live_lease(RustCacheStoreKind::CompilerCache, &lease_id, false);
@@ -2796,14 +3674,20 @@ impl RustCacheStoreManager {
             };
 
             if !dry_run {
-                let _ = fs::remove_file(action_path);
+                let removed = safe_remove_verified_file(
+                    &self.state_dir,
+                    &["rust-cache", "namespaces", &ns_entry.dir_name, "actions"],
+                    action_filename,
+                );
+                if !matches!(removed, Ok(true)) {
+                    continue;
+                }
                 self.remove_lru_file(RustCacheStoreKind::CompilerCache, &lease_id);
             }
             planned_actions.insert(lease_id.clone());
-            removed_action_indices.insert(idx);
             total_remaining_count = total_remaining_count.saturating_sub(1);
 
-            // Compute blobs newly unreferenced by remaining actions.
+            // Compute validated blobs newly unreferenced by remaining actions.
             remaining_actions.retain(|i| *i != idx);
             let mut still_referenced = BTreeSet::new();
             for &rem_i in &remaining_actions {
@@ -2815,16 +3699,26 @@ impl RustCacheStoreManager {
             let mut freed_log = *alog;
             let mut freed_alloc = *aalloc;
             for b in &action_items[idx].5 {
-                if !still_referenced.contains(b.as_str()) {
-                    let bpath = blobs_dir.join(b);
-                    if let Ok(bm) = fs::symlink_metadata(&bpath) {
-                        if bm.is_file() && !bm.file_type().is_symlink() {
-                            let bl = bm.len();
-                            let ba = bm.blocks().saturating_mul(512);
-                            if dry_run || fs::remove_file(&bpath).is_ok() {
-                                freed_log = freed_log.saturating_add(bl);
-                                freed_alloc = freed_alloc.saturating_add(ba);
-                            }
+                if !is_lower_hex_64(b) || still_referenced.contains(b.as_str()) {
+                    continue;
+                }
+                let bpath = blobs_dir.join(b);
+                if let Ok(bm) = fs::symlink_metadata(&bpath) {
+                    if bm.is_file() && !bm.file_type().is_symlink() {
+                        let bl = bm.len();
+                        let ba = bm.blocks().saturating_mul(512);
+                        let blob_removed = dry_run
+                            || matches!(
+                                safe_remove_verified_file(
+                                    &self.state_dir,
+                                    &["rust-cache", "namespaces", &ns_entry.dir_name, "blobs"],
+                                    b,
+                                ),
+                                Ok(true)
+                            );
+                        if blob_removed {
+                            freed_log = freed_log.saturating_add(bl);
+                            freed_alloc = freed_alloc.saturating_add(ba);
                         }
                     }
                 }
@@ -2852,18 +3746,20 @@ impl RustCacheStoreManager {
         )
     }
 
-    /// Compute full bounded cache status across all three stores (or filtered by store/project).
+    /// Compute full bounded cache status across all three stores (or filtered by store/project),
+    /// with optional entry pagination and hard wire-size bounding so responses always fit inside
+    /// `mitibox_protocol::MAX_FRAME_PAYLOAD_BYTES`.
     pub fn status(
         &self,
         req: &RustCacheStatusRequest,
         env_pins: &[EnvironmentCachePin],
         reuse_overlay: Option<RustCacheReuseSummary>,
     ) -> Result<RustCacheStatusReport, ApiError> {
-        let budgets = self.budgets();
+        let budgets = self.effective_budgets()?;
         let fs_type = probe_filesystem_type(&self.state_dir)
             .unwrap_or_else(|_| "unknown".to_string());
         let (active_res, _) = self.scan_reservations(false);
-        let (entries, _) = self.scan_all_entries(env_pins, false);
+        let (entries, _, _) = self.scan_all_entries(env_pins, false);
         let telemetry = self.load_telemetry();
 
         let mut reuse = reuse_overlay.unwrap_or_default();
@@ -2876,6 +3772,9 @@ impl RustCacheStoreManager {
         for (k, v) in telemetry.fallback_reasons {
             *reuse.fallback_reasons.entry(k).or_insert(0) += v;
         }
+
+        let offset = req.offset.unwrap_or(0) as usize;
+        let max_per_store = req.max_entries_per_store.map(|m| m as usize);
 
         let mut stores = Vec::new();
         let mut total_logical = 0u64;
@@ -2911,6 +3810,8 @@ impl RustCacheStoreManager {
                 version_mismatch_count: 0,
                 incomplete_write_count: 0,
                 entries: Vec::new(),
+                entries_truncated: false,
+                omitted_entry_count: 0,
             };
 
             for r in &active_res {
@@ -2938,6 +3839,7 @@ impl RustCacheStoreManager {
                 }
             }
 
+            let mut all_store_entries = Vec::new();
             for e in &entries {
                 if e.store != store_kind {
                     continue;
@@ -2990,7 +3892,7 @@ impl RustCacheStoreManager {
                     }
                 }
 
-                st.entries.push(RustCacheEntrySummary {
+                all_store_entries.push(RustCacheEntrySummary {
                     store: e.store,
                     entry_id: e.entry_id.clone(),
                     project_id: e.project_id.clone(),
@@ -3006,6 +3908,23 @@ impl RustCacheStoreManager {
                     reclaimable: !e.pinned,
                 });
             }
+
+            let total_for_store = all_store_entries.len();
+            let sliced: Vec<RustCacheEntrySummary> = if offset >= total_for_store {
+                Vec::new()
+            } else {
+                let rest = all_store_entries.into_iter().skip(offset);
+                match max_per_store {
+                    Some(limit) => rest.take(limit).collect(),
+                    None => rest.collect(),
+                }
+            };
+            let omitted = total_for_store.saturating_sub(sliced.len());
+            if omitted > 0 {
+                st.entries_truncated = true;
+                st.omitted_entry_count = omitted as u32;
+            }
+            st.entries = sliced;
 
             total_logical = total_logical.saturating_add(st.logical_bytes);
             total_allocated = total_allocated.saturating_add(st.allocated_bytes);
@@ -3026,7 +3945,8 @@ impl RustCacheStoreManager {
             })
             .collect();
 
-        Ok(RustCacheStatusReport {
+        let initial_truncated = stores.iter().any(|s| s.entries_truncated);
+        let mut report = RustCacheStatusReport {
             governance_schema_version: RUST_CACHE_GOVERNANCE_SCHEMA_VERSION,
             backing_filesystem: fs_type.clone(),
             shared_block_accounting_model: shared_block_accounting_summary(&fs_type),
@@ -3041,24 +3961,29 @@ impl RustCacheStoreManager {
             reuse_summary: reuse,
             supported_cleanup_modes: RustCacheCleanupMode::ALL.to_vec(),
             active_reservations: filtered_res,
-        })
+            details_truncated: initial_truncated,
+            omitted_project_count: 0,
+            omitted_reservation_count: 0,
+        };
+        bound_status_report_wire_size(&mut report);
+        Ok(report)
     }
 
     /// Execute a safe, bounded cache cleanup operation.
     ///
     /// Never removes pinned entries, private source, or retained environment data. Explains
     /// explicitly in `refusal_reason` whenever nothing is reclaimable or budget pressure remains
-    /// due to active pins.
+    /// due to active pins. Bounds detail lists to fit inside `MAX_FRAME_PAYLOAD_BYTES`.
     pub fn cleanup(
         &self,
         req: &RustCacheCleanupRequest,
         env_pins: &[EnvironmentCachePin],
     ) -> Result<RustCacheCleanupResponse, ApiError> {
         req.validate()?;
-        let _gov_lock = self.acquire_governance_lock()?;
-        let budgets = self.budgets();
+        let gov_lock = self.acquire_governance_lock()?;
+        let budgets = self.effective_budgets()?;
         let (active_res, _) = self.scan_reservations(!req.dry_run);
-        let (mut entries, _) = self.scan_all_entries(env_pins, !req.dry_run);
+        let (mut entries, _, ownership_uncertain) = self.scan_all_entries(env_pins, !req.dry_run);
 
         let matches_filter = |e: &ScannedEntry| -> bool {
             if let Some(s) = req.store {
@@ -3086,77 +4011,126 @@ impl RustCacheStoreManager {
         let mut reclaimed_incomplete = 0u32;
         let mut reclaimed_orphan_blobs = 0u32;
 
-        // First handle fine-grained compiler cache orphan blobs & bad files inside valid
-        // unpinned namespaces for CorruptAndIncomplete / VersionMismatch / InactiveOverBudget.
+        // First handle fine-grained compiler cache orphan blobs & bad files inside mixed
+        // unpinned namespaces that ALSO have valid actions (`valid_action_count > 0`). Recompute
+        // namespace health afterward so preserved valid actions are NEVER wiped by whole-namespace
+        // bad-entry eviction!
         if matches!(
             req.mode,
             RustCacheCleanupMode::CorruptAndIncomplete
                 | RustCacheCleanupMode::VersionMismatch
                 | RustCacheCleanupMode::InactiveOverBudget
         ) {
+            let expected_ver = self.expected_version(RustCacheStoreKind::CompilerCache);
             for e in &mut entries {
                 if e.store != RustCacheStoreKind::CompilerCache || !matches_filter(e) {
                     continue;
                 }
-                if e.is_incomplete_artifact || e.pinned {
+                if e.is_incomplete_artifact || e.pinned || e.valid_action_count == 0 {
                     continue;
                 }
                 let has_bad = !e.bad_compiler_files.is_empty() || !e.orphan_blobs.is_empty();
-                if !has_bad || e.health == RustCacheEntryHealth::Corrupt && e.allocated_bytes == 0 {
+                if !has_bad {
                     continue;
                 }
-                // Only clean individual bad files/orphan blobs here if the namespace also has
-                // valid actions; completely bad namespaces are handled by whole-entry eviction.
-                let all_bad = matches!(
-                    e.health,
-                    RustCacheEntryHealth::Corrupt
-                        | RustCacheEntryHealth::VersionMismatch
-                        | RustCacheEntryHealth::Incomplete
-                ) && e
-                    .health_detail
-                    .as_deref()
-                    .map_or(true, |d| !d.contains("alongside"));
-                if all_bad {
-                    continue;
-                }
-                let Ok(Some(ev_lock)) = self.try_acquire_eviction_lock(e.store, &e.entry_id) else {
+                let Ok(Some(ev_lock)) =
+                    self.try_acquire_eviction_lock(e.store, &e.entry_id, req.dry_run)
+                else {
                     continue;
                 };
-                for (bp, bhealth, _) in &e.bad_compiler_files {
+                let mut remaining_bad = Vec::new();
+                for bf in &e.bad_compiler_files {
                     let should_rm = match req.mode {
                         RustCacheCleanupMode::VersionMismatch => {
-                            *bhealth == RustCacheEntryHealth::VersionMismatch
+                            bf.health == RustCacheEntryHealth::VersionMismatch
                         }
                         _ => true,
                     };
                     if should_rm {
-                        let (l, a) = fs::symlink_metadata(bp)
+                        let (l, a) = fs::symlink_metadata(&bf.path)
                             .map(|m| (m.len(), m.blocks().saturating_mul(512)))
                             .unwrap_or((0, 0));
-                        if req.dry_run || fs::remove_file(bp).is_ok() {
-                            if *bhealth == RustCacheEntryHealth::Incomplete {
+                        let removed = req.dry_run
+                            || matches!(
+                                safe_remove_verified_file(
+                                    &self.state_dir,
+                                    &["rust-cache", "namespaces", &e.dir_name, bf.subdir],
+                                    &bf.filename,
+                                ),
+                                Ok(true)
+                            );
+                        if removed {
+                            if bf.health == RustCacheEntryHealth::Incomplete {
                                 reclaimed_incomplete += 1;
                             }
                             reclaimed_logical = reclaimed_logical.saturating_add(l);
                             reclaimed_allocated = reclaimed_allocated.saturating_add(a);
+                            e.logical_bytes = e.logical_bytes.saturating_sub(l);
                             e.allocated_bytes = e.allocated_bytes.saturating_sub(a);
+                        } else {
+                            remaining_bad.push(bf.clone());
                         }
+                    } else {
+                        remaining_bad.push(bf.clone());
                     }
                 }
+                e.bad_compiler_files = remaining_bad;
+
                 if req.mode != RustCacheCleanupMode::VersionMismatch {
-                    for ob in &e.orphan_blobs {
-                        let (l, a) = fs::symlink_metadata(ob)
+                    let mut remaining_orphans = Vec::new();
+                    for (bname, bpath) in &e.orphan_blobs {
+                        let (l, a) = fs::symlink_metadata(bpath)
                             .map(|m| (m.len(), m.blocks().saturating_mul(512)))
                             .unwrap_or((0, 0));
-                        if req.dry_run || fs::remove_file(ob).is_ok() {
+                        let removed = req.dry_run
+                            || matches!(
+                                safe_remove_verified_file(
+                                    &self.state_dir,
+                                    &["rust-cache", "namespaces", &e.dir_name, "blobs"],
+                                    bname,
+                                ),
+                                Ok(true)
+                            );
+                        if removed {
                             reclaimed_orphan_blobs += 1;
                             reclaimed_logical = reclaimed_logical.saturating_add(l);
                             reclaimed_allocated = reclaimed_allocated.saturating_add(a);
+                            e.logical_bytes = e.logical_bytes.saturating_sub(l);
                             e.allocated_bytes = e.allocated_bytes.saturating_sub(a);
+                        } else {
+                            remaining_orphans.push((bname.clone(), bpath.clone()));
                         }
                     }
+                    e.orphan_blobs = remaining_orphans;
                 }
                 drop(ev_lock);
+
+                // Recompute namespace health from what ACTUALLY remains after sibling cleanup!
+                let rem_vm = e
+                    .bad_compiler_files
+                    .iter()
+                    .filter(|b| b.health == RustCacheEntryHealth::VersionMismatch)
+                    .count() as u32;
+                let rem_corrupt = e
+                    .bad_compiler_files
+                    .iter()
+                    .filter(|b| b.health == RustCacheEntryHealth::Corrupt)
+                    .count() as u32;
+                let rem_inc = e
+                    .bad_compiler_files
+                    .iter()
+                    .filter(|b| b.health == RustCacheEntryHealth::Incomplete)
+                    .count() as u32;
+                let (new_health, new_detail) = classify_compiler_namespace_health(
+                    e.valid_action_count,
+                    rem_vm,
+                    rem_corrupt,
+                    rem_inc,
+                    e.orphan_blobs.len(),
+                    expected_ver,
+                );
+                e.health = new_health;
+                e.health_detail = new_detail;
             }
         }
 
@@ -3168,54 +4142,103 @@ impl RustCacheStoreManager {
                         .store
                         .map_or(true, |s| s == RustCacheStoreKind::CompilerCache)
                     {
-                        let action_res = self.evict_single_compiler_action(
-                            ns_id,
-                            action_key,
-                            req.dry_run,
-                            env_pins,
-                        )?;
+                        let ns_idx = entries.iter().position(|e| {
+                            e.store == RustCacheStoreKind::CompilerCache && e.entry_id == ns_id
+                        });
+                        // Apply `project_id` filter BEFORE performing any removal!
+                        let project_matches = match (&req.project_id, ns_idx) {
+                            (None, _) => true,
+                            (Some(req_pid), Some(idx)) => {
+                                entries[idx].project_id.as_ref() == Some(req_pid)
+                            }
+                            (Some(_), None) => false,
+                        };
+                        let ns_entry_ref = ns_idx.map(|i| &entries[i]);
+                        let action_res = if project_matches {
+                            self.evict_single_compiler_action(
+                                ns_id,
+                                action_key,
+                                req.dry_run,
+                                env_pins,
+                                ns_entry_ref,
+                                ownership_uncertain,
+                            )?
+                        } else {
+                            SingleActionEvictionResult::default()
+                        };
+
                         if let Some(reclaimed) = action_res.reclaimed {
                             reclaimed_logical =
                                 reclaimed_logical.saturating_add(reclaimed.logical_bytes);
                             reclaimed_allocated =
                                 reclaimed_allocated.saturating_add(reclaimed.allocated_bytes);
                             reclaimed_orphan_blobs += action_res.reclaimed_orphan_blobs;
+                            if let Some(idx) = ns_idx {
+                                if action_res.namespace_removed {
+                                    entries.remove(idx);
+                                } else {
+                                    entries[idx].logical_bytes = entries[idx]
+                                        .logical_bytes
+                                        .saturating_sub(reclaimed.logical_bytes);
+                                    entries[idx].allocated_bytes = entries[idx]
+                                        .allocated_bytes
+                                        .saturating_sub(reclaimed.allocated_bytes);
+                                    entries[idx]
+                                        .live_action_keys
+                                        .retain(|k| k != action_key);
+                                }
+                            }
                             reclaimed_entries.push(reclaimed);
                         }
                         if let Some(skipped) = action_res.skipped {
                             skipped_pinned.push(skipped);
                         }
-                        let remaining: u64 = entries
-                            .iter()
-                            .map(|e| e.allocated_bytes)
-                            .sum::<u64>()
-                            .saturating_sub(reclaimed_allocated);
+
+                        if !req.dry_run {
+                            let live_keys = Self::collect_live_lru_keys(&entries);
+                            let _ = self.reap_abandoned_governance_metadata(&gov_lock, Some(&live_keys));
+                        }
+
+                        let remaining: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
                         let within_budget =
-                            self.is_within_budgets(&entries, &active_res, &budgets, reclaimed_allocated);
-                        let refusal_reason = if !skipped_pinned.is_empty() && reclaimed_entries.is_empty() {
+                            self.is_within_budgets(&entries, &active_res, &budgets, 0);
+                        let refusal_reason = if !skipped_pinned.is_empty()
+                            && reclaimed_entries.is_empty()
+                        {
                             Some(format!(
                                 "cannot evict targeted compiler cache action '{eid}': actively pinned ({})",
                                 skipped_pinned[0].pin_reasons.join(", ")
                             ))
                         } else if reclaimed_entries.is_empty() {
-                            Some(format!("no matching compiler cache action '{eid}' found"))
+                            if !project_matches {
+                                Some(format!(
+                                    "no matching compiler cache action '{eid}' found for requested project filter"
+                                ))
+                            } else {
+                                Some(format!("no matching compiler cache action '{eid}' found"))
+                            }
                         } else {
                             None
                         };
-                        return Ok(RustCacheCleanupResponse {
+                        let mut resp = RustCacheCleanupResponse {
                             replayed: false,
                             dry_run: req.dry_run,
                             mode: req.mode,
+                            reclaimed_entry_count: reclaimed_entries.len() as u32,
                             reclaimed_entries,
                             reclaimed_logical_bytes: reclaimed_logical,
                             reclaimed_allocated_bytes: reclaimed_allocated,
                             reclaimed_incomplete_writes: reclaimed_incomplete,
                             reclaimed_orphan_blobs,
+                            skipped_pinned_count: skipped_pinned.len() as u32,
                             skipped_pinned_entries: skipped_pinned,
                             remaining_allocated_bytes: remaining,
                             within_budget,
                             refusal_reason,
-                        });
+                            details_truncated: false,
+                        };
+                        bound_cleanup_response_wire_size(&mut resp);
+                        return Ok(resp);
                     }
                 }
             }
@@ -3245,6 +4268,8 @@ impl RustCacheStoreManager {
                     u64::MAX,
                     |e| {
                         matches_filter(e)
+                            && (e.store != RustCacheStoreKind::CompilerCache
+                                || e.valid_action_count == 0)
                             && matches!(
                                 e.health,
                                 RustCacheEntryHealth::Incomplete
@@ -3261,7 +4286,12 @@ impl RustCacheStoreManager {
                 let ev = self.evict_to_free_tracking(
                     &mut entries,
                     u64::MAX,
-                    |e| matches_filter(e) && e.health == RustCacheEntryHealth::VersionMismatch,
+                    |e| {
+                        matches_filter(e)
+                            && (e.store != RustCacheStoreKind::CompilerCache
+                                || e.valid_action_count == 0)
+                            && e.health == RustCacheEntryHealth::VersionMismatch
+                    },
                     req.dry_run,
                     &mut planned_actions,
                 );
@@ -3289,12 +4319,15 @@ impl RustCacheStoreManager {
                     );
                     merge(ev);
                 } else {
-                    // 1. Always clean unpinned incomplete/corrupt/version-mismatch entries in scope.
+                    // 1. Always clean unpinned incomplete/corrupt/version-mismatch entries in scope
+                    //    (never whole-evicting a mixed compiler namespace with valid actions!).
                     let ev_bad = self.evict_to_free_tracking(
                         &mut entries,
                         u64::MAX,
                         |e| {
                             matches_filter(e)
+                                && (e.store != RustCacheStoreKind::CompilerCache
+                                    || e.valid_action_count == 0)
                                 && matches!(
                                     e.health,
                                     RustCacheEntryHealth::Incomplete
@@ -3391,6 +4424,11 @@ impl RustCacheStoreManager {
             }
         }
 
+        if !req.dry_run {
+            let live_keys = Self::collect_live_lru_keys(&entries);
+            let _ = self.reap_abandoned_governance_metadata(&gov_lock, Some(&live_keys));
+        }
+
         let remaining_allocated_bytes: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
         let within_budget = self.is_within_budgets(&entries, &active_res, &budgets, 0);
 
@@ -3401,7 +4439,7 @@ impl RustCacheStoreManager {
                 skipped_pinned.len()
             );
             if !req.dry_run {
-                self.record_budget_refusal_locked(&_gov_lock, "cleanup_nothing_reclaimable");
+                self.record_budget_refusal_locked(&gov_lock, "cleanup_nothing_reclaimable");
             }
             Some(reason)
         } else if req.mode == RustCacheCleanupMode::Targeted
@@ -3426,20 +4464,25 @@ impl RustCacheStoreManager {
             None
         };
 
-        Ok(RustCacheCleanupResponse {
+        let mut resp = RustCacheCleanupResponse {
             replayed: false,
             dry_run: req.dry_run,
             mode: req.mode,
+            reclaimed_entry_count: reclaimed_entries.len() as u32,
             reclaimed_entries,
             reclaimed_logical_bytes: reclaimed_logical,
             reclaimed_allocated_bytes: reclaimed_allocated,
             reclaimed_incomplete_writes: reclaimed_incomplete,
             reclaimed_orphan_blobs,
+            skipped_pinned_count: skipped_pinned.len() as u32,
             skipped_pinned_entries: skipped_pinned,
             remaining_allocated_bytes,
             within_budget,
             refusal_reason,
-        })
+            details_truncated: false,
+        };
+        bound_cleanup_response_wire_size(&mut resp);
+        Ok(resp)
     }
 
     fn is_within_budgets(
@@ -3505,6 +4548,8 @@ impl RustCacheStoreManager {
         action_key: &str,
         dry_run: bool,
         env_pins: &[EnvironmentCachePin],
+        ns_entry: Option<&ScannedEntry>,
+        ownership_uncertain: bool,
     ) -> Result<SingleActionEvictionResult, ApiError> {
         if !is_lower_hex_64(ns_id) || !is_lower_hex_64(action_key) {
             return Err(ApiError::new(
@@ -3512,32 +4557,83 @@ impl RustCacheStoreManager {
                 "compiler cache action target must be <64-hex-namespace>:<64-hex-action>",
             ));
         }
-        let ns_dir = self.state_dir.join(COMPILER_NAMESPACES_REL).join(ns_id);
-        let action_path = ns_dir.join("actions").join(format!("{action_key}.json"));
+        let Ok(Some(actions_dir)) = verify_non_symlink_owned_dir(
+            &self.state_dir,
+            &["rust-cache", "namespaces", ns_id, "actions"],
+        ) else {
+            return Ok(SingleActionEvictionResult::default());
+        };
+        let blobs_dir_opt = match verify_non_symlink_owned_dir(
+            &self.state_dir,
+            &["rust-cache", "namespaces", ns_id, "blobs"],
+        ) {
+            Ok(opt) => opt,
+            Err(_) => return Ok(SingleActionEvictionResult::default()),
+        };
+
+        let action_filename = format!("{action_key}.json");
+        let action_path = actions_dir.join(&action_filename);
         let Ok(ameta) = fs::symlink_metadata(&action_path) else {
             return Ok(SingleActionEvictionResult::default());
         };
+        if ameta.file_type().is_symlink() || !ameta.is_file() {
+            return Ok(SingleActionEvictionResult::default());
+        }
         let entry_label = format!("{ns_id}:{action_key}");
+        let auth_key = self.load_compiler_auth_key();
 
-        // Check namespace-level pin and action-level pin.
+        // Derive namespace scope `(project_id, trust_boundary, toolchain)` consistently with
+        // `status()` and whole-namespace cleanup so scope-based environment pins are honored!
+        let mut scope_project = ns_entry.and_then(|e| e.project_id.clone());
+        let mut scope_boundary = ns_entry.and_then(|e| e.trust_boundary.clone());
+        let mut scope_toolchain = ns_entry.and_then(|e| e.toolchain.clone());
+        if scope_project.is_none() || scope_boundary.is_none() || scope_toolchain.is_none() {
+            if let Some(bytes) = read_regular_nofollow_small(&action_path, 32 * 1024 * 1024) {
+                if let Some(payload) = inspect_signed_action_bytes(auth_key.as_ref(), &bytes) {
+                    if scope_project.is_none() {
+                        scope_project = ProjectId::parse(&payload.project_id).ok();
+                    }
+                    if scope_boundary.is_none() {
+                        scope_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
+                    }
+                    if scope_toolchain.is_none() {
+                        scope_toolchain = Some(payload.toolchain);
+                    }
+                }
+            }
+        }
+
+        // Check namespace-level pin, action-level pin, and scope-matched environment pins!
         let (ns_locked, ns_reasons, _) =
             self.inspect_live_lease(RustCacheStoreKind::CompilerCache, ns_id, false);
         let (act_locked, act_reasons, _) =
             self.inspect_live_lease(RustCacheStoreKind::CompilerCache, &entry_label, false);
-        let env_pinned = self
-            .collect_environment_pins(env_pins)
-            .into_iter()
-            .any(|ep| {
-                ep.is_active
-                    && ep.compiler_cache_enabled
-                    && ep.compiler_cache_namespace_id.as_deref() == Some(ns_id)
-            });
+        let (all_env_pins, env_uncertain) = self.collect_environment_pins(env_pins);
+        let mut env_pin_reasons = Vec::new();
+        for ep in &all_env_pins {
+            if env_pin_matches_compiler_namespace(
+                ep,
+                ns_id,
+                scope_project.as_ref(),
+                scope_boundary.as_ref(),
+                scope_toolchain.as_deref(),
+            ) {
+                let r = format!("{}:{}", ep.state_label, ep.env_id);
+                if !env_pin_reasons.contains(&r) {
+                    env_pin_reasons.push(r);
+                }
+            }
+        }
+        if ownership_uncertain || env_uncertain {
+            env_pin_reasons.push("unreadable_environment_ownership_state".to_string());
+        }
 
-        if ns_locked || act_locked || env_pinned {
+        if ns_locked || act_locked || !env_pin_reasons.is_empty() {
             let mut reasons = ns_reasons;
-            reasons.extend(act_reasons);
-            if env_pinned {
-                reasons.push("running_environment".to_string());
+            for r in act_reasons.into_iter().chain(env_pin_reasons) {
+                if !reasons.contains(&r) {
+                    reasons.push(r);
+                }
             }
             if reasons.is_empty() {
                 reasons.push("active_lease".to_string());
@@ -3547,87 +4643,120 @@ impl RustCacheStoreManager {
                 skipped: Some(RustCacheSkippedEntry {
                     store: RustCacheStoreKind::CompilerCache,
                     entry_id: entry_label,
-                    project_id: None,
+                    project_id: scope_project,
                     allocated_bytes: ameta.blocks().saturating_mul(512),
                     pin_reasons: reasons,
                 }),
                 reclaimed_orphan_blobs: 0,
+                namespace_removed: false,
             });
         }
 
-        let Some(ns_ev_lock) =
-            self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, ns_id)?
-        else {
+        // Acquire namespace-only lock (so sibling action pins don't block evicting this unpinned
+        // action) PLUS this specific action's eviction lock!
+        let Some(ns_ev_lock) = self.try_acquire_ns_only_eviction_lock(ns_id, dry_run)? else {
             return Ok(SingleActionEvictionResult {
                 reclaimed: None,
                 skipped: Some(RustCacheSkippedEntry {
                     store: RustCacheStoreKind::CompilerCache,
                     entry_id: entry_label,
-                    project_id: None,
+                    project_id: scope_project,
                     allocated_bytes: ameta.blocks().saturating_mul(512),
                     pin_reasons: vec!["active_lease".to_string()],
                 }),
                 reclaimed_orphan_blobs: 0,
+                namespace_removed: false,
             });
         };
         let Some(act_ev_lock) =
-            self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, &entry_label)?
+            self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, &entry_label, dry_run)?
         else {
             return Ok(SingleActionEvictionResult {
                 reclaimed: None,
                 skipped: Some(RustCacheSkippedEntry {
                     store: RustCacheStoreKind::CompilerCache,
                     entry_id: entry_label,
-                    project_id: None,
+                    project_id: scope_project,
                     allocated_bytes: ameta.blocks().saturating_mul(512),
                     pin_reasons: vec!["active_lease".to_string()],
                 }),
                 reclaimed_orphan_blobs: 0,
+                namespace_removed: false,
             });
         };
 
-        let mut logical = ameta.len();
-        let mut allocated = ameta.blocks().saturating_mul(512);
-        let mut orphan_count = 0u32;
-
-        if !dry_run {
-            let _ = fs::remove_file(&action_path);
-            // Sweep blobs no longer referenced by any remaining action in this namespace.
-            let mut still_referenced: BTreeSet<String> = BTreeSet::new();
-            if let Ok(rd) = fs::read_dir(ns_dir.join("actions")) {
-                for ent in rd.flatten() {
-                    if let Some(bytes) = read_regular_nofollow_small(&ent.path(), 32 * 1024 * 1024)
-                    {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                            if let Some(arts) =
-                                v.pointer("/payload/artifacts").and_then(|x| x.as_array())
-                            {
-                                for a in arts {
-                                    if let Some(h) = a.get("sha256").and_then(|x| x.as_str()) {
-                                        still_referenced.insert(h.to_string());
-                                    }
-                                }
+        // Use ONE accurate plan for BOTH dry_run and real cleanup: compute remaining actions and
+        // still-referenced blobs from validated signed action records (excluding `action_filename`).
+        let mut still_referenced: BTreeSet<String> = BTreeSet::new();
+        let mut remaining_action_count = 0usize;
+        if let Ok(rd) = fs::read_dir(&actions_dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name();
+                let Some(s) = fname.to_str() else {
+                    continue;
+                };
+                if s.starts_with('.') || s == action_filename {
+                    continue;
+                }
+                remaining_action_count += 1;
+                if let Some(bytes) = read_regular_nofollow_small(&ent.path(), 32 * 1024 * 1024) {
+                    if let Some(payload) = inspect_signed_action_bytes(auth_key.as_ref(), &bytes) {
+                        for (sha, _) in payload.artifacts {
+                            if is_lower_hex_64(&sha) {
+                                still_referenced.insert(sha);
                             }
                         }
                     }
                 }
             }
-            if let Ok(rd) = fs::read_dir(ns_dir.join("blobs")) {
+        }
+
+        // Remove the action file first in real runs; never credit failed removals!
+        if !dry_run {
+            let removed = safe_remove_verified_file(
+                &self.state_dir,
+                &["rust-cache", "namespaces", ns_id, "actions"],
+                &action_filename,
+            )?;
+            if !removed {
+                return Ok(SingleActionEvictionResult::default());
+            }
+            self.remove_lru_file(RustCacheStoreKind::CompilerCache, &entry_label);
+        }
+
+        let mut logical = ameta.len();
+        let mut allocated = ameta.blocks().saturating_mul(512);
+        let mut orphan_count = 0u32;
+
+        // Sweep newly unreferenced validated blobs in BOTH dry_run (preview) and real runs.
+        if let Some(ref blobs_dir) = blobs_dir_opt {
+            if let Ok(rd) = fs::read_dir(blobs_dir) {
                 for ent in rd.flatten() {
                     let bname = ent.file_name();
                     let Some(s) = bname.to_str() else {
                         continue;
                     };
-                    if s.starts_with('.') || still_referenced.contains(s) {
+                    if s.starts_with('.') || !is_lower_hex_64(s) || still_referenced.contains(s) {
                         continue;
                     }
                     if let Ok(bm) = fs::symlink_metadata(ent.path()) {
-                        let bl = bm.len();
-                        let ba = bm.blocks().saturating_mul(512);
-                        if fs::remove_file(ent.path()).is_ok() {
-                            logical = logical.saturating_add(bl);
-                            allocated = allocated.saturating_add(ba);
-                            orphan_count += 1;
+                        if bm.is_file() && !bm.file_type().is_symlink() {
+                            let bl = bm.len();
+                            let ba = bm.blocks().saturating_mul(512);
+                            let blob_removed = dry_run
+                                || matches!(
+                                    safe_remove_verified_file(
+                                        &self.state_dir,
+                                        &["rust-cache", "namespaces", ns_id, "blobs"],
+                                        s,
+                                    ),
+                                    Ok(true)
+                                );
+                            if blob_removed {
+                                logical = logical.saturating_add(bl);
+                                allocated = allocated.saturating_add(ba);
+                                orphan_count += 1;
+                            }
                         }
                     }
                 }
@@ -3637,11 +4766,42 @@ impl RustCacheStoreManager {
         drop(act_ev_lock);
         drop(ns_ev_lock);
 
+        // If this was the LAST action in the namespace and no other action pins exist, clean up
+        // the now-empty residual namespace (manifests + lockfile) and account for its exact bytes!
+        let mut namespace_removed = false;
+        if remaining_action_count == 0 {
+            if let Ok(Some(whole_ns_lock)) =
+                self.try_acquire_eviction_lock(RustCacheStoreKind::CompilerCache, ns_id, dry_run)
+            {
+                let residual_log = ns_entry
+                    .map(|e| e.logical_bytes.saturating_sub(logical))
+                    .unwrap_or(0);
+                let residual_alloc = ns_entry
+                    .map(|e| e.allocated_bytes.saturating_sub(allocated))
+                    .unwrap_or(0);
+                let ns_rm_ok = if dry_run {
+                    true
+                } else {
+                    safe_remove_store_child(&self.state_dir, COMPILER_NAMESPACES_COMPONENTS, ns_id)
+                        .is_ok()
+                };
+                if ns_rm_ok {
+                    if !dry_run {
+                        self.remove_lru_file(RustCacheStoreKind::CompilerCache, ns_id);
+                    }
+                    logical = logical.saturating_add(residual_log);
+                    allocated = allocated.saturating_add(residual_alloc);
+                    namespace_removed = true;
+                }
+                drop(whole_ns_lock);
+            }
+        }
+
         Ok(SingleActionEvictionResult {
             reclaimed: Some(RustCacheReclaimedEntry {
                 store: RustCacheStoreKind::CompilerCache,
                 entry_id: entry_label,
-                project_id: None,
+                project_id: scope_project,
                 health: RustCacheEntryHealth::Valid,
                 logical_bytes: logical,
                 allocated_bytes: allocated,
@@ -3649,6 +4809,7 @@ impl RustCacheStoreManager {
             }),
             skipped: None,
             reclaimed_orphan_blobs: orphan_count,
+            namespace_removed,
         })
     }
 }
@@ -3667,6 +4828,168 @@ struct SingleActionEvictionResult {
     reclaimed: Option<RustCacheReclaimedEntry>,
     skipped: Option<RustCacheSkippedEntry>,
     reclaimed_orphan_blobs: u32,
+    namespace_removed: bool,
+}
+
+fn merge_env_pin_preserving_existing(existing: &mut EnvironmentCachePin, disk: EnvironmentCachePin) {
+    existing.compiler_cache_enabled =
+        existing.compiler_cache_enabled || disk.compiler_cache_enabled;
+    if existing.project_id.is_none() {
+        existing.project_id = disk.project_id;
+    }
+    if existing.trust_boundary.is_none() {
+        existing.trust_boundary = disk.trust_boundary;
+    }
+    if existing.toolchain.is_none() {
+        existing.toolchain = disk.toolchain;
+    }
+    if existing.dep_bundle_id.is_none() {
+        existing.dep_bundle_id = disk.dep_bundle_id;
+    }
+    if existing.warm_seed_id.is_none() {
+        existing.warm_seed_id = disk.warm_seed_id;
+    }
+    if existing.compiler_cache_namespace_id.is_none() {
+        existing.compiler_cache_namespace_id = disk.compiler_cache_namespace_id;
+    }
+}
+
+fn env_pin_matches_compiler_namespace(
+    ep: &EnvironmentCachePin,
+    ns_id: &str,
+    project_id: Option<&ProjectId>,
+    trust_boundary: Option<&TrustBoundaryId>,
+    toolchain: Option<&str>,
+) -> bool {
+    if !ep.is_active || !ep.compiler_cache_enabled {
+        return false;
+    }
+    if ep.compiler_cache_namespace_id.as_deref() == Some(ns_id) {
+        return true;
+    }
+    ep.compiler_cache_namespace_id.is_none()
+        && ep.project_id.is_some()
+        && ep.project_id.as_ref() == project_id
+        && ep.trust_boundary.as_ref() == trust_boundary
+        && (ep.toolchain.is_none() || ep.toolchain.as_deref() == toolchain)
+}
+
+fn classify_compiler_namespace_health(
+    valid_actions: u32,
+    version_mismatch_actions: u32,
+    corrupt_files: u32,
+    incomplete_files: u32,
+    orphan_blob_count: usize,
+    expected_ver: u32,
+) -> (RustCacheEntryHealth, Option<String>) {
+    if valid_actions == 0 && version_mismatch_actions > 0 {
+        (
+            RustCacheEntryHealth::VersionMismatch,
+            Some(format!(
+                "{version_mismatch_actions} record(s) have mismatched schema_version (expected {expected_ver})"
+            )),
+        )
+    } else if valid_actions == 0 && corrupt_files > 0 {
+        (
+            RustCacheEntryHealth::Corrupt,
+            Some(format!("{corrupt_files} corrupt compiler cache record(s)")),
+        )
+    } else if valid_actions == 0 && incomplete_files > 0 {
+        (
+            RustCacheEntryHealth::Incomplete,
+            Some(format!("{incomplete_files} incomplete temp file(s)")),
+        )
+    } else if corrupt_files > 0 {
+        (
+            RustCacheEntryHealth::Corrupt,
+            Some(format!(
+                "{corrupt_files} corrupt record(s) alongside {valid_actions} valid action(s)"
+            )),
+        )
+    } else if version_mismatch_actions > 0 {
+        (
+            RustCacheEntryHealth::VersionMismatch,
+            Some(format!(
+                "{version_mismatch_actions} version-mismatched record(s) alongside {valid_actions} valid action(s)"
+            )),
+        )
+    } else if orphan_blob_count > 0 && valid_actions == 0 {
+        (
+            RustCacheEntryHealth::Corrupt,
+            Some(format!("{orphan_blob_count} unreferenced orphan blob(s)")),
+        )
+    } else {
+        (RustCacheEntryHealth::Valid, None)
+    }
+}
+
+fn bound_status_report_wire_size(report: &mut RustCacheStatusReport) {
+    let encoded_len = |r: &RustCacheStatusReport| serde_json::to_vec(r).map(|v| v.len()).unwrap_or(0);
+    if encoded_len(report) <= MAX_CACHE_RESPONSE_WIRE_BYTES {
+        return;
+    }
+
+    // First trim entry detail lists from the largest store until we fit cleanly inside the frame.
+    while encoded_len(report) > MAX_CACHE_RESPONSE_WIRE_BYTES {
+        let Some((best_idx, best_len)) = report
+            .stores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.entries.len()))
+            .filter(|&(_, len)| len > 0)
+            .max_by_key(|&(_, len)| len)
+        else {
+            break;
+        };
+        let drop_n = (best_len / 4).max(1);
+        let st = &mut report.stores[best_idx];
+        let new_len = st.entries.len().saturating_sub(drop_n);
+        let dropped = st.entries.len().saturating_sub(new_len) as u32;
+        st.entries.truncate(new_len);
+        st.entries_truncated = true;
+        st.omitted_entry_count = st.omitted_entry_count.saturating_add(dropped);
+        report.details_truncated = true;
+    }
+
+    // If still oversized (e.g., thousands of reservations or projects), trim reservation details
+    // and then project detail rows while keeping aggregate totals intact.
+    while encoded_len(report) > MAX_CACHE_RESPONSE_WIRE_BYTES && !report.active_reservations.is_empty() {
+        let drop_n = (report.active_reservations.len() / 4).max(1);
+        let new_len = report.active_reservations.len().saturating_sub(drop_n);
+        let dropped = report.active_reservations.len().saturating_sub(new_len) as u32;
+        report.active_reservations.truncate(new_len);
+        report.omitted_reservation_count = report.omitted_reservation_count.saturating_add(dropped);
+        report.details_truncated = true;
+    }
+    while encoded_len(report) > MAX_CACHE_RESPONSE_WIRE_BYTES && !report.projects.is_empty() {
+        let drop_n = (report.projects.len() / 4).max(1);
+        let new_len = report.projects.len().saturating_sub(drop_n);
+        let dropped = report.projects.len().saturating_sub(new_len) as u32;
+        report.projects.truncate(new_len);
+        report.omitted_project_count = report.omitted_project_count.saturating_add(dropped);
+        report.details_truncated = true;
+    }
+}
+
+fn bound_cleanup_response_wire_size(resp: &mut RustCacheCleanupResponse) {
+    let encoded_len = |r: &RustCacheCleanupResponse| serde_json::to_vec(r).map(|v| v.len()).unwrap_or(0);
+    while encoded_len(resp) > MAX_CACHE_RESPONSE_WIRE_BYTES {
+        if resp.reclaimed_entries.len() >= resp.skipped_pinned_entries.len()
+            && !resp.reclaimed_entries.is_empty()
+        {
+            let drop_n = (resp.reclaimed_entries.len() / 4).max(1);
+            let new_len = resp.reclaimed_entries.len().saturating_sub(drop_n);
+            resp.reclaimed_entries.truncate(new_len);
+            resp.details_truncated = true;
+        } else if !resp.skipped_pinned_entries.is_empty() {
+            let drop_n = (resp.skipped_pinned_entries.len() / 4).max(1);
+            let new_len = resp.skipped_pinned_entries.len().saturating_sub(drop_n);
+            resp.skipped_pinned_entries.truncate(new_len);
+            resp.details_truncated = true;
+        } else {
+            break;
+        }
+    }
 }
 
 fn eviction_priority(health: RustCacheEntryHealth) -> u8 {

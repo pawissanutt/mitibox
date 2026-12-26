@@ -319,7 +319,20 @@ async fn queue_ok(writer_tx: &mpsc::Sender<Frame>, request_id: u64, response: Re
         request_id,
         outcome: ResponseOutcome::Ok { response },
     };
-    let frame = Frame::control_json(&envelope).map_err(|_| ())?;
+    let frame = match Frame::control_json(&envelope) {
+        Ok(f) => f,
+        Err(err) => {
+            return queue_error(
+                writer_tx,
+                request_id,
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("response exceeded wire frame size limit: {err}"),
+                ),
+            )
+            .await;
+        }
+    };
     writer_tx.send(frame).await.map_err(|_| ())
 }
 

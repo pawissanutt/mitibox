@@ -199,12 +199,14 @@ pub struct StoreActionInput {
     pub stderr_template: Vec<u8>,
 }
 
-/// Lookup result distinguishing misses from rejected (stale/corrupt/foreign/tampered) entries.
+/// Lookup result distinguishing misses, rejected (stale/corrupt/foreign/tampered) entries,
+/// and explicitly bypassed operations (disabled store, policy error, or unavailable lease).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchResult<T> {
     Hit(T),
     Miss,
     Rejected(CacheRejectReason),
+    Bypassed(String),
 }
 
 /// Storage accounting for one namespace (logical bytes vs actual allocated filesystem blocks).
@@ -809,22 +811,33 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
         }
         let ns_id = scope.namespace_id();
         if let Some(ref gov) = self.governance {
-            if gov
-                .budgets()
-                .is_store_disabled(RustCacheStoreKind::CompilerCache)
-            {
-                return FetchResult::Miss;
+            match gov.effective_budgets() {
+                Ok(b) if b.is_store_disabled(RustCacheStoreKind::CompilerCache) => {
+                    gov.record_budget_bypass("cache_store_disabled");
+                    return FetchResult::Bypassed("cache_store_disabled".to_string());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    gov.record_budget_bypass("cache_policy_corrupt");
+                    return FetchResult::Bypassed("cache_policy_corrupt".to_string());
+                }
             }
         }
-        let _reader_lease = self.governance.as_ref().and_then(|gov| {
-            gov.acquire_lease(
+        let _reader_lease = match self.governance.as_ref() {
+            Some(gov) => match gov.acquire_lease(
                 RustCacheStoreKind::CompilerCache,
                 &ns_id,
                 LeaseHolderKind::ActiveReader,
                 scope.project_id.as_str(),
-            )
-            .ok()
-        });
+            ) {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    gov.record_budget_bypass("cache_lease_unavailable");
+                    return FetchResult::Bypassed("cache_lease_unavailable".to_string());
+                }
+            },
+            None => None,
+        };
         let path = self
             .namespace_dir(scope)
             .join("manifests")
@@ -910,22 +923,33 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
         }
         let ns_id = scope.namespace_id();
         if let Some(ref gov) = self.governance {
-            if gov
-                .budgets()
-                .is_store_disabled(RustCacheStoreKind::CompilerCache)
-            {
-                return FetchResult::Miss;
+            match gov.effective_budgets() {
+                Ok(b) if b.is_store_disabled(RustCacheStoreKind::CompilerCache) => {
+                    gov.record_budget_bypass("cache_store_disabled");
+                    return FetchResult::Bypassed("cache_store_disabled".to_string());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    gov.record_budget_bypass("cache_policy_corrupt");
+                    return FetchResult::Bypassed("cache_policy_corrupt".to_string());
+                }
             }
         }
-        let _reader_lease = self.governance.as_ref().and_then(|gov| {
-            gov.acquire_lease(
+        let _reader_lease = match self.governance.as_ref() {
+            Some(gov) => match gov.acquire_lease(
                 RustCacheStoreKind::CompilerCache,
                 &ns_id,
                 LeaseHolderKind::ActiveReader,
                 scope.project_id.as_str(),
-            )
-            .ok()
-        });
+            ) {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    gov.record_budget_bypass("cache_lease_unavailable");
+                    return FetchResult::Bypassed("cache_lease_unavailable".to_string());
+                }
+            },
+            None => None,
+        };
         let ns_dir = self.namespace_dir(scope);
         let action_path = ns_dir.join("actions").join(format!("{action_key}.json"));
         match fs::symlink_metadata(&action_path) {
@@ -1049,71 +1073,19 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
 
         let ns_id = scope.namespace_id();
         let ns_dir = self.namespace_dir(scope);
-        let reservation = if let Some(ref gov) = self.governance {
-            // Estimate allocated block footprint for new blobs + action/manifest metadata.
-            let mut estimated_bytes = 8192u64;
-            let mut seen_new_blobs = std::collections::BTreeSet::new();
-            for art in &input.artifacts {
-                if seen_new_blobs.insert(art.sha256.as_str())
-                    && !ns_dir.join("blobs").join(&art.sha256).exists()
-                {
-                    let len = art.bytes.len() as u64;
-                    let blocks = len.div_ceil(4096).max(1) * 4096;
-                    estimated_bytes = estimated_bytes.saturating_add(blocks);
-                }
-            }
-            match gov.reserve_budget(
-                RustCacheStoreKind::CompilerCache,
-                Some(&scope.project_id),
-                estimated_bytes,
-                "compiler_cache_store",
-                &[],
-            ) {
-                Ok(r) => Some(r),
-                Err(err) => {
-                    let reason = err
-                        .details
-                        .get("reason")
-                        .map(String::as_str)
-                        .unwrap_or("cache_budget_exceeded");
-                    if reason != "cache_store_disabled" {
-                        gov.record_budget_bypass(reason);
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
 
-        let _writer_lease = self.governance.as_ref().and_then(|gov| {
-            gov.acquire_lease(
-                RustCacheStoreKind::CompilerCache,
-                &ns_id,
-                LeaseHolderKind::ActiveWriter,
-                scope.project_id.as_str(),
-            )
-            .ok()
-        });
-        let ns_dir = self.ensure_namespace_dirs(scope)?;
-        let _lock = Self::acquire_ns_lock(&ns_dir)?;
-
-        // 1. Write content-addressed immutable blobs first.
-        let mut stored_artifacts = Vec::with_capacity(input.artifacts.len());
-        for art in input.artifacts {
-            let blob_path = ns_dir.join("blobs").join(&art.sha256);
-            if !blob_path.exists() {
-                write_atomic_readonly(&blob_path, &art.bytes)?;
-            }
-            stored_artifacts.push(StoredArtifactMeta {
-                filename: art.filename,
-                sha256: art.sha256,
+        // Pre-build the signed action JSON so we reserve its EXACT block-rounded footprint rather
+        // than a fixed guess!
+        let stored_artifacts: Vec<StoredArtifactMeta> = input
+            .artifacts
+            .iter()
+            .map(|art| StoredArtifactMeta {
+                filename: art.filename.clone(),
+                sha256: art.sha256.clone(),
                 executable: art.executable,
                 size: art.bytes.len() as u64,
-            });
-        }
-
-        // 2. Write signed action record.
+            })
+            .collect();
         let action_payload = ActionPayload {
             schema_version: RUST_CACHE_SCHEMA_VERSION,
             namespace_id: scope.namespace_id(),
@@ -1137,40 +1109,9 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
         };
         let action_bytes = serde_json::to_vec(&action_env)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("action json encode: {e}")))?;
-        let action_path = ns_dir
-            .join("actions")
-            .join(format!("{}.json", input.action_key));
-        write_atomic_readonly(&action_path, &action_bytes)?;
-
-        // 3. Merge candidate into signed manifest under the namespace write lock.
-        let manifest_path = ns_dir
-            .join("manifests")
-            .join(format!("{}.json", input.primary_key));
-        let mut candidates: Vec<StoredManifestCandidate> = match read_regular_nofollow(&manifest_path) {
-            Ok(existing) => serde_json::from_slice::<SignedManifestEnvelope>(&existing)
-                .ok()
-                .filter(|env| {
-                    Self::verify_scope_fields(
-                        scope,
-                        env.payload.schema_version,
-                        &env.payload.namespace_id,
-                        &env.payload.trust_boundary,
-                        &env.payload.project_id,
-                        &env.payload.image_digest,
-                        &env.payload.toolchain,
-                    )
-                    .is_ok()
-                        && self
-                            .sign_manifest(&env.payload)
-                            .is_ok_and(|s| constant_time_eq(s.as_bytes(), env.hmac_sha256.as_bytes()))
-                })
-                .map(|env| env.payload.candidates)
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
 
         let new_cand = StoredManifestCandidate {
-            action_key: input.action_key,
+            action_key: input.action_key.clone(),
             file_deps: input
                 .file_deps
                 .into_iter()
@@ -1188,28 +1129,191 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
                 })
                 .collect(),
         };
-        candidates.retain(|c| c.action_key != new_cand.action_key);
-        candidates.insert(0, new_cand);
-        candidates.truncate(MAX_MANIFEST_CANDIDATES);
 
-        let manifest_payload = ManifestPayload {
-            schema_version: RUST_CACHE_SCHEMA_VERSION,
-            namespace_id: scope.namespace_id(),
-            trust_boundary: scope.trust_boundary.to_string(),
-            project_id: scope.project_id.to_string(),
-            image_digest: scope.image_digest.clone(),
-            toolchain: scope.toolchain.clone(),
-            primary_key: input.primary_key,
-            candidates,
+        let round_alloc = |byte_len: usize| -> u64 {
+            let len = byte_len as u64;
+            len.div_ceil(4096).max(1).saturating_mul(4096)
         };
-        let manifest_hmac = self.sign_manifest(&manifest_payload)?;
-        let manifest_env = SignedManifestEnvelope {
-            payload: manifest_payload,
-            hmac_sha256: manifest_hmac,
+
+        let build_merged_manifest = |mpath: &Path| -> Result<(Vec<u8>, u64), ApiError> {
+            let old_alloc = fs::symlink_metadata(mpath)
+                .ok()
+                .filter(|m| m.is_file() && !m.file_type().is_symlink())
+                .map(|m| m.blocks().saturating_mul(512))
+                .unwrap_or(0);
+            let mut candidates: Vec<StoredManifestCandidate> = match read_regular_nofollow(mpath) {
+                Ok(existing) => serde_json::from_slice::<SignedManifestEnvelope>(&existing)
+                    .ok()
+                    .filter(|env| {
+                        Self::verify_scope_fields(
+                            scope,
+                            env.payload.schema_version,
+                            &env.payload.namespace_id,
+                            &env.payload.trust_boundary,
+                            &env.payload.project_id,
+                            &env.payload.image_digest,
+                            &env.payload.toolchain,
+                        )
+                        .is_ok()
+                            && self.sign_manifest(&env.payload).is_ok_and(|s| {
+                                constant_time_eq(s.as_bytes(), env.hmac_sha256.as_bytes())
+                            })
+                    })
+                    .map(|env| env.payload.candidates)
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            candidates.retain(|c| c.action_key != new_cand.action_key);
+            candidates.insert(0, new_cand.clone());
+            candidates.truncate(MAX_MANIFEST_CANDIDATES);
+
+            let manifest_payload = ManifestPayload {
+                schema_version: RUST_CACHE_SCHEMA_VERSION,
+                namespace_id: scope.namespace_id(),
+                trust_boundary: scope.trust_boundary.to_string(),
+                project_id: scope.project_id.to_string(),
+                image_digest: scope.image_digest.clone(),
+                toolchain: scope.toolchain.clone(),
+                primary_key: input.primary_key.clone(),
+                candidates,
+            };
+            let manifest_hmac = self.sign_manifest(&manifest_payload)?;
+            let manifest_env = SignedManifestEnvelope {
+                payload: manifest_payload,
+                hmac_sha256: manifest_hmac,
+            };
+            let bytes = serde_json::to_vec(&manifest_env).map_err(|e| {
+                ApiError::new(ErrorCode::Internal, format!("manifest json encode: {e}"))
+            })?;
+            Ok((bytes, old_alloc))
         };
-        let manifest_bytes = serde_json::to_vec(&manifest_env).map_err(|e| {
-            ApiError::new(ErrorCode::Internal, format!("manifest json encode: {e}"))
-        })?;
+
+        let compute_needed_alloc = |ns_dir_cur: &Path, manifest_bytes: &[u8], old_manifest_alloc: u64| -> u64 {
+            let action_path = ns_dir_cur
+                .join("actions")
+                .join(format!("{}.json", input.action_key));
+            let old_action_alloc = fs::symlink_metadata(&action_path)
+                .ok()
+                .filter(|m| m.is_file() && !m.file_type().is_symlink())
+                .map(|m| m.blocks().saturating_mul(512))
+                .unwrap_or(0);
+            let mut needed = round_alloc(action_bytes.len()).saturating_sub(old_action_alloc);
+            needed = needed.saturating_add(
+                round_alloc(manifest_bytes.len()).saturating_sub(old_manifest_alloc),
+            );
+            let mut seen_new_blobs = std::collections::BTreeSet::new();
+            for art in &input.artifacts {
+                if seen_new_blobs.insert(art.sha256.as_str())
+                    && !ns_dir_cur.join("blobs").join(&art.sha256).exists()
+                {
+                    needed = needed.saturating_add(round_alloc(art.bytes.len()));
+                }
+            }
+            needed
+        };
+
+        let manifest_path_pre = ns_dir
+            .join("manifests")
+            .join(format!("{}.json", input.primary_key));
+        let (pre_manifest_bytes, pre_old_manifest_alloc) =
+            build_merged_manifest(&manifest_path_pre)?;
+        let initial_needed =
+            compute_needed_alloc(&ns_dir, &pre_manifest_bytes, pre_old_manifest_alloc);
+
+        // Phase 1 reservation (allows evicting unpinned older entries across all namespaces).
+        let mut reservation = if let Some(ref gov) = self.governance {
+            match gov.reserve_budget(
+                RustCacheStoreKind::CompilerCache,
+                Some(&scope.project_id),
+                initial_needed,
+                "compiler_cache_store",
+                &[],
+            ) {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    let reason = err
+                        .details
+                        .get("reason")
+                        .map(String::as_str)
+                        .unwrap_or("cache_budget_exceeded");
+                    if reason != "cache_store_disabled" {
+                        gov.record_budget_bypass(reason);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        // Acquire active writer lease (propagating error — NEVER proceeding unprotected!) so
+        // nothing inside this namespace can be evicted while we re-check reused blobs and write.
+        let _writer_lease = match self.governance.as_ref() {
+            Some(gov) => Some(gov.acquire_lease(
+                RustCacheStoreKind::CompilerCache,
+                &ns_id,
+                LeaseHolderKind::ActiveWriter,
+                scope.project_id.as_str(),
+            )?),
+            None => None,
+        };
+        let ns_dir = self.ensure_namespace_dirs(scope)?;
+        let _lock = Self::acquire_ns_lock(&ns_dir)?;
+
+        // Recompute exact merged manifest & existing blobs NOW that the namespace is pinned and
+        // write-locked! If Phase 1 evicted a blob or manifest that was previously credited as
+        // existing, `exact_needed` reflects its full re-allocation and we MUST re-reserve BEFORE
+        // writing a single byte so an over-budget write can never be committed.
+        let manifest_path = ns_dir
+            .join("manifests")
+            .join(format!("{}.json", input.primary_key));
+        let (manifest_bytes, old_manifest_alloc) = build_merged_manifest(&manifest_path)?;
+        let exact_needed = compute_needed_alloc(&ns_dir, &manifest_bytes, old_manifest_alloc);
+
+        if let Some(ref gov) = self.governance {
+            let current_reserved = reservation.as_ref().map(|r| r.reserved_bytes()).unwrap_or(0);
+            if exact_needed > current_reserved {
+                drop(reservation.take());
+                match gov.reserve_budget(
+                    RustCacheStoreKind::CompilerCache,
+                    Some(&scope.project_id),
+                    exact_needed,
+                    "compiler_cache_store_exact",
+                    &[],
+                ) {
+                    Ok(r) => {
+                        reservation = Some(r);
+                    }
+                    Err(err) => {
+                        let reason = err
+                            .details
+                            .get("reason")
+                            .map(String::as_str)
+                            .unwrap_or("cache_budget_exceeded");
+                        if reason != "cache_store_disabled" {
+                            gov.record_budget_bypass(reason);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // 1. Write content-addressed immutable blobs first.
+        for art in &input.artifacts {
+            let blob_path = ns_dir.join("blobs").join(&art.sha256);
+            if !blob_path.exists() {
+                write_atomic_readonly(&blob_path, &art.bytes)?;
+            }
+        }
+
+        // 2. Write signed action record.
+        let action_path = ns_dir
+            .join("actions")
+            .join(format!("{}.json", input.action_key));
+        write_atomic_readonly(&action_path, &action_bytes)?;
+
+        // 3. Write signed merged manifest.
         write_atomic_readonly(&manifest_path, &manifest_bytes)?;
         if let Some(ref gov) = self.governance {
             gov.touch_entry(RustCacheStoreKind::CompilerCache, &ns_id);
@@ -1323,14 +1427,12 @@ impl RustCacheMediator {
         })?;
 
         let consumer_lease = match (&role, backend.governance()) {
-            (MediatorRole::Consumer, Some(gov)) => gov
-                .acquire_lease(
-                    RustCacheStoreKind::CompilerCache,
-                    &scope.namespace_id(),
-                    LeaseHolderKind::ActiveReader,
-                    format!("mediator:{}", scope.project_id),
-                )
-                .ok(),
+            (MediatorRole::Consumer, Some(gov)) => Some(gov.acquire_lease(
+                RustCacheStoreKind::CompilerCache,
+                &scope.namespace_id(),
+                LeaseHolderKind::ActiveReader,
+                format!("mediator:{}", scope.project_id),
+            )?),
             _ => None,
         };
 
@@ -1485,6 +1587,13 @@ fn handle_mediator_conn(
                         reject_reason: reason.as_str().to_string(),
                     }
                 }
+                FetchResult::Bypassed(reason) => {
+                    let mut m = metrics.lock().expect("mediator metrics lock");
+                    m.report.bypasses = m.report.bypasses.saturating_add(1);
+                    *m.report.bypass_reasons.entry(reason.clone()).or_insert(0) += 1;
+                    let _ = send_error(&mut stream, &reason);
+                    return;
+                }
             };
             let _ = write_wire_frame(&mut stream, MSG_MANIFEST_RESP, &resp.encode(), MAX_META_FRAME_BYTES);
         }
@@ -1524,6 +1633,13 @@ fn handle_mediator_conn(
                         stdout: Vec::new(),
                         stderr_template: Vec::new(),
                     }
+                }
+                FetchResult::Bypassed(reason) => {
+                    let mut m = metrics.lock().expect("mediator metrics lock");
+                    m.report.bypasses = m.report.bypasses.saturating_add(1);
+                    *m.report.bypass_reasons.entry(reason.clone()).or_insert(0) += 1;
+                    let _ = send_error(&mut stream, &reason);
+                    return;
                 }
             };
             let _ = write_wire_frame(&mut stream, MSG_ACTION_RESP, &resp.encode(), MAX_ACTION_FRAME_BYTES);
@@ -1710,6 +1826,19 @@ pub fn seed_rust_compiler_cache_in_podman(
         )
         .with_detail("reason", "missing_offline_rust_inputs")
     })?;
+    // Hold an active reader lease on the dependency bundle across the ENTIRE trusted seed build
+    // (verification + Podman container mount & Cargo execution) so concurrent reservations or
+    // cleanup can never evict the bundle mid-build!
+    let store_mgr = Arc::new(RustCacheStoreManager::open_with_persisted_budgets(
+        &req.state_dir,
+    )?);
+    let _dep_bundle_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::Dependencies,
+        req.dep_bundle_id.as_str(),
+        LeaseHolderKind::ActiveReader,
+        format!("compiler_seed:{}", req.project_id),
+    )?;
+
     let verified_bundle = verify_rust_dep_bundle(
         &req.state_dir,
         &req.policy,
@@ -1729,7 +1858,10 @@ pub fn seed_rust_compiler_cache_in_podman(
 
     probe_rust_image_compiler_wrapper(&req.podman_bin, &req.resolved_image_id)?;
 
-    let backend = Arc::new(MediatedRustcCacheBackend::open_for_state_dir(&req.state_dir)?);
+    let backend = Arc::new(MediatedRustcCacheBackend::open_with_governance(
+        &req.state_dir,
+        store_mgr,
+    )?);
     let scope = CacheNamespaceScope::new(
         req.trust_boundary.clone(),
         req.project_id.clone(),

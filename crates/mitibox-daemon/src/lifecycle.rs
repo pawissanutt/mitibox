@@ -401,7 +401,7 @@ impl LifecycleManager {
                 .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
                 .map(|ws| ws.seed_id.to_string())
                 .or_else(|| {
-                    if is_active {
+                    if is_active || rec.rust_status.is_none() {
                         rec.rust_config
                             .as_ref()
                             .and_then(|c| c.warm_seed.as_ref())

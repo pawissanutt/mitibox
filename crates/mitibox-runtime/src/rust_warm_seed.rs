@@ -636,6 +636,26 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         LeaseHolderKind::ActiveReader,
         format!("warm_seed_build:{}", req.project_id),
     )?;
+    // Bound in-progress warm-seed build BEFORE consuming shared store space under `seeds_dir`.
+    let base_est = measure_disk_allocation(&req.base_source_dir)
+        .map(|a| a.allocated_bytes)
+        .unwrap_or(4096)
+        .max(4096);
+    let mut pre_reservation = match store_mgr.reserve_budget(
+        RustCacheStoreKind::WarmSeeds,
+        Some(&req.project_id),
+        base_est,
+        "warm_seed_stage",
+        &[],
+    ) {
+        Ok(r) => Some(r),
+        Err(err) => {
+            if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
+                store_mgr.record_budget_refusal("cache_budget_exceeded");
+            }
+            return Err(err);
+        }
+    };
     let quotafs_bin = locate_quotafs_bin(req.quotafs_bin.as_deref())?;
     let resolved_image_id = resolve_local_pinned_image(&req.podman_bin, &req.image)?;
     let image_tc = probe_rust_image_toolchain(&req.podman_bin, &resolved_image_id)?;
@@ -1045,21 +1065,34 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         ApiError::new(ErrorCode::Internal, format!("chmod stage root failed: {e}"))
     })?;
 
-    // Reserve bounded global/store/project cache budget before publishing.
+    // Tear down temporary build workspace before measuring and reserving the complete sealed seed
+    // (`payload/` + `seed.manifest.json`) so scratch build space is freed and the publication
+    // reservation reflects the exact on-disk allocation that the store scanner will charge.
+    if build_root.exists() {
+        let _ = shutdown_quotafs_for_env(&req.podman_bin, &build_root);
+        let _ = remove_readonly_tree(&build_root);
+    }
+    drop(_build_lease);
+    drop(pre_reservation.take());
+    let sealed_alloc = measure_disk_allocation(&stage_root)?.allocated_bytes;
+
+    // Reserve bounded global/store/project cache budget for the COMPLETE sealed seed before publishing.
     let reservation = if final_seed_dir.exists() {
         None
     } else {
         match store_mgr.reserve_budget_excluding(
             RustCacheStoreKind::WarmSeeds,
             Some(&req.project_id),
-            alloc.allocated_bytes,
+            sealed_alloc,
             "warm_seed_build",
             &[],
             Some(&stage_name),
         ) {
             Ok(r) => Some(r),
             Err(err) => {
-                store_mgr.record_budget_refusal("cache_budget_exceeded");
+                if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
+                    store_mgr.record_budget_refusal("cache_budget_exceeded");
+                }
                 return Err(err);
             }
         }
@@ -1355,35 +1388,45 @@ pub fn verify_rust_warm_seed_integrity(
     }
 
     let seed_dir = warm_seed_dir_path(state_dir, seed_id);
+    verify_warm_seed_payload_integrity(&seed_dir, &manifest).map_err(corrupt_seed_err)?;
+    Ok((seed_dir, manifest))
+}
+
+/// Verify full payload integrity, immutability, directory layout, and `tree_sha256` of a warm
+/// Cargo seed against its parsed manifest without following symlinks.
+pub fn verify_warm_seed_payload_integrity(
+    seed_dir: &Path,
+    manifest: &RustWarmSeedManifest,
+) -> Result<(), String> {
     let payload_dir = seed_dir.join(PAYLOAD_SUBDIR);
     let payload_data_dir = payload_dir.join(DATA_SUBDIR);
     for (p, label) in [(&payload_dir, "payload"), (&payload_data_dir, "payload/data")] {
         let pm = fs::symlink_metadata(p)
-            .map_err(|_| corrupt_seed_err(format!("warm seed {label} dir missing")))?;
+            .map_err(|_| format!("warm seed {label} dir missing"))?;
         if pm.file_type().is_symlink() || !pm.is_dir() || (pm.mode() & 0o222 != 0) {
-            return Err(corrupt_seed_err(format!(
-                "warm seed {label} dir is invalid or writable"
-            )));
+            return Err(format!("warm seed {label} dir is invalid or writable"));
         }
     }
 
     let data_entries: Vec<_> = fs::read_dir(&payload_data_dir)
-        .map_err(|e| corrupt_seed_err(format!("failed to inspect payload/data: {e}")))?
+        .map_err(|e| format!("failed to inspect payload/data: {e}"))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| corrupt_seed_err(format!("payload/data entry error: {e}")))?;
+        .map_err(|e| format!("payload/data entry error: {e}"))?;
     for entry in data_entries {
         if entry.file_name() != TARGET_SUBDIR {
-            return Err(corrupt_seed_err(format!(
+            return Err(format!(
                 "unexpected unrelated entry '{}' in warm seed payload/data",
                 entry.file_name().to_string_lossy()
-            )));
+            ));
         }
     }
 
     let project_dir = payload_dir.join(PROJECT_SUBDIR);
     let target_dir = payload_data_dir.join(TARGET_SUBDIR);
-    let proj_audit = hash_and_audit_seed_tree(&project_dir, "project", false)?;
-    let tgt_audit = hash_and_audit_seed_tree(&target_dir, "target", false)?;
+    let proj_audit = hash_and_audit_seed_tree(&project_dir, "project", false)
+        .map_err(|e| e.message)?;
+    let tgt_audit = hash_and_audit_seed_tree(&target_dir, "target", false)
+        .map_err(|e| e.message)?;
     let combined = combine_seed_tree_digest(&proj_audit.digest, &tgt_audit.digest);
 
     if proj_audit.digest != manifest.project_tree_sha256
@@ -1392,12 +1435,13 @@ pub fn verify_rust_warm_seed_integrity(
         || proj_audit.total_files + tgt_audit.total_files != manifest.total_files
         || proj_audit.total_bytes + tgt_audit.total_bytes != manifest.total_bytes
     {
-        return Err(corrupt_seed_err(format!(
-            "warm Cargo seed '{seed_id}' failed integrity verification"
-        )));
+        return Err(format!(
+            "warm Cargo seed '{}' failed integrity verification",
+            manifest.seed_id
+        ));
     }
 
-    Ok((seed_dir, manifest))
+    Ok(())
 }
 
 fn diff_build_settings(
@@ -1469,26 +1513,23 @@ pub fn verify_rust_warm_seed_for_clone(
     })?;
     ws_cfg.validate()?;
 
-    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(state_dir).ok();
-    if let Some(ref mgr) = store_mgr {
-        if mgr.budgets().is_store_disabled(RustCacheStoreKind::WarmSeeds) {
-            mgr.record_budget_bypass("cache_store_disabled");
-            return Ok(WarmSeedValidationOutcome::Incompatible {
-                reason: "cache_store_disabled".to_string(),
-                detail: "Rust warm seed store is explicitly disabled by host configuration"
-                    .to_string(),
-            });
-        }
+    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(state_dir)?;
+    if store_mgr
+        .budgets()
+        .is_store_disabled(RustCacheStoreKind::WarmSeeds)
+    {
+        store_mgr.record_budget_bypass("cache_store_disabled");
+        return Ok(WarmSeedValidationOutcome::Incompatible {
+            reason: "cache_store_disabled".to_string(),
+            detail: "Rust warm seed store is explicitly disabled by host configuration".to_string(),
+        });
     }
-    let _reader_lease = store_mgr.as_ref().and_then(|mgr| {
-        mgr.acquire_lease(
-            RustCacheStoreKind::WarmSeeds,
-            ws_cfg.seed_id.as_str(),
-            LeaseHolderKind::ActiveReader,
-            rust_cfg.project_id.as_str(),
-        )
-        .ok()
-    });
+    let _reader_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::WarmSeeds,
+        ws_cfg.seed_id.as_str(),
+        LeaseHolderKind::ActiveReader,
+        rust_cfg.project_id.as_str(),
+    )?;
 
     let seed_dir = warm_seed_dir_path(state_dir, &ws_cfg.seed_id);
     if fs::symlink_metadata(&seed_dir).is_err() {

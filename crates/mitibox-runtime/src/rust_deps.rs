@@ -451,7 +451,8 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<
     Ok(())
 }
 
-/// Remove a directory tree containing read-only (`0500`/`0400`) entries without following symlinks.
+/// Remove a directory tree containing read-only (`0500`/`0400`) entries without following symlinks
+/// or altering the permissions of any non-directory child (symlink or hardlink target).
 pub fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -461,6 +462,15 @@ pub fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return fs::remove_file(path);
     }
+    if meta.uid() != current_euid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to remove directory not owned by current user",
+        ));
+    }
+    // Only chmod verified non-symlink directories owned by current user; on POSIX, unlinking
+    // files/symlinks/hardlinks depends solely on parent directory write permission and never
+    // requires chmod on the child itself.
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -469,7 +479,6 @@ pub fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
         if child_meta.file_type().is_dir() && !child_meta.file_type().is_symlink() {
             remove_readonly_tree(&child)?;
         } else {
-            let _ = fs::set_permissions(&child, fs::Permissions::from_mode(0o600));
             fs::remove_file(&child)?;
         }
     }
@@ -1847,6 +1856,25 @@ pub fn prepare_rust_dependency_bundle(
     let offline_cfg = generate_offline_cargo_config(&sources)?;
     let config_sha256 = SnapshotDigest::from_bytes(offline_cfg.as_bytes());
 
+    // Bound in-progress write before consuming shared store space under `bundles_dir`.
+    let raw_vendor_alloc = measure_disk_allocation(&raw_vendor)?.allocated_bytes;
+    let pre_stage_est = raw_vendor_alloc.saturating_add(16 * 1024);
+    let mut pre_reservation = match store_mgr.reserve_budget(
+        RustCacheStoreKind::Dependencies,
+        Some(&req.project_id),
+        pre_stage_est,
+        "dep_bundle_stage",
+        &[],
+    ) {
+        Ok(r) => Some(r),
+        Err(err) => {
+            if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
+                store_mgr.record_budget_refusal("cache_budget_exceeded");
+            }
+            return Err(err);
+        }
+    };
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1952,6 +1980,7 @@ pub fn prepare_rust_dependency_bundle(
         let final_dir = bundles_dir.join(bundle_id.as_str());
         if final_dir.exists() {
             let _ = remove_readonly_tree(&staging_dir);
+            drop(pre_reservation.take());
             let policy = RustDependencyPolicy::with_allowed_projects(
                 req.trust_boundary.clone(),
                 [req.project_id.clone()],
@@ -1987,6 +2016,9 @@ pub fn prepare_rust_dependency_bundle(
             });
         }
 
+        // Release initial pre-stage estimate and reserve exact sealed staging directory footprint
+        // (including `readonly/` and `bundle.manifest.json`) before atomic publish.
+        drop(pre_reservation.take());
         let staging_alloc = measure_disk_allocation(&staging_dir)?.allocated_bytes;
         let reservation = match store_mgr.reserve_budget_excluding(
             RustCacheStoreKind::Dependencies,
@@ -1998,7 +2030,9 @@ pub fn prepare_rust_dependency_bundle(
         ) {
             Ok(r) => r,
             Err(err) => {
-                store_mgr.record_budget_refusal("cache_budget_exceeded");
+                if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
+                    store_mgr.record_budget_refusal("cache_budget_exceeded");
+                }
                 return Err(err);
             }
         };
@@ -2157,29 +2191,24 @@ pub fn verify_rust_dep_bundle(
     };
 
     let bundles_dir = ensure_private_dir_chain(state_dir)?;
-    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(state_dir).ok();
-    if let Some(ref mgr) = store_mgr {
-        if mgr
-            .budgets()
-            .is_store_disabled(RustCacheStoreKind::Dependencies)
-        {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                "Rust dependency bundle store is explicitly disabled by host configuration",
-            )
-            .with_detail("reason", "cache_store_disabled")
-            .with_detail("store", "dependencies"));
-        }
-    }
-    let _reader_lease = store_mgr.as_ref().and_then(|mgr| {
-        mgr.acquire_lease(
-            RustCacheStoreKind::Dependencies,
-            bundle_id.as_str(),
-            LeaseHolderKind::ActiveReader,
-            rust_cfg.project_id.as_str(),
+    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(state_dir)?;
+    if store_mgr
+        .budgets()
+        .is_store_disabled(RustCacheStoreKind::Dependencies)
+    {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Rust dependency bundle store is explicitly disabled by host configuration",
         )
-        .ok()
-    });
+        .with_detail("reason", "cache_store_disabled")
+        .with_detail("store", "dependencies"));
+    }
+    let _reader_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::Dependencies,
+        bundle_id.as_str(),
+        LeaseHolderKind::ActiveReader,
+        rust_cfg.project_id.as_str(),
+    )?;
     let bundle_dir = bundles_dir.join(bundle_id.as_str());
     if fs::symlink_metadata(&bundle_dir).is_err() {
         return Err(missing_offline_inputs_err(
@@ -2282,47 +2311,9 @@ pub fn verify_rust_dep_bundle(
             .with_detail("action", action));
     }
 
+    verify_dep_bundle_payload_integrity(&bundle_dir, &manifest).map_err(corrupt_bundle_err)?;
     let readonly_dir = bundle_dir.join(READONLY_SUBDIR);
     let dot_cargo_dir = readonly_dir.join(DOT_CARGO_SUBDIR);
-    let ro_meta = fs::symlink_metadata(&readonly_dir)
-        .map_err(|_| corrupt_bundle_err("immutable readonly directory missing"))?;
-    if ro_meta.file_type().is_symlink() || !ro_meta.is_dir() || (ro_meta.mode() & 0o222 != 0) {
-        return Err(corrupt_bundle_err(
-            "immutable readonly directory is invalid or writable",
-        ));
-    }
-
-    // Verify both config.toml copies match `config_sha256` and are read-only.
-    for cfg_path in [
-        readonly_dir.join(CONFIG_FILE),
-        dot_cargo_dir.join(CONFIG_FILE),
-    ] {
-        let cmeta = fs::symlink_metadata(&cfg_path)
-            .map_err(|_| corrupt_bundle_err("immutable Cargo config file missing"))?;
-        if cmeta.file_type().is_symlink() || !cmeta.is_file() || (cmeta.mode() & 0o222 != 0) {
-            return Err(corrupt_bundle_err(
-                "immutable Cargo config file is invalid or writable",
-            ));
-        }
-        let cbytes = read_file_nofollow(&cfg_path)
-            .map_err(|_| corrupt_bundle_err("immutable Cargo config file unreadable"))?;
-        if SnapshotDigest::from_bytes(&cbytes) != manifest.config_sha256 {
-            return Err(corrupt_bundle_err(
-                "immutable Cargo config digest mismatch",
-            ));
-        }
-    }
-
-    // Verify complete immutable tree hash, file count, and byte count.
-    let (tree_sha256, total_files, total_bytes) = hash_readonly_store(&readonly_dir, true)?;
-    if tree_sha256 != manifest.tree_sha256
-        || total_files != manifest.total_files
-        || total_bytes != manifest.total_bytes
-    {
-        return Err(corrupt_bundle_err(format!(
-            "immutable Rust dependency bundle '{bundle_id}' failed integrity check"
-        )));
-    }
 
     let registry_crates = manifest
         .sources
@@ -2353,15 +2344,57 @@ pub fn verify_rust_dep_bundle(
         immutable_mount_verified: true,
     };
 
-    if let Some(ref mgr) = store_mgr {
-        mgr.touch_entry(RustCacheStoreKind::Dependencies, bundle_id.as_str());
-    }
+    store_mgr.touch_entry(RustCacheStoreKind::Dependencies, bundle_id.as_str());
     Ok(VerifiedRustBundleMount {
         readonly_dir,
         dot_cargo_dir,
         manifest,
         reuse_report,
     })
+}
+
+/// Verify full payload integrity, immutability, Cargo configs, and `tree_sha256` of a dependency
+/// bundle against its parsed manifest without following symlinks.
+pub fn verify_dep_bundle_payload_integrity(
+    bundle_dir: &Path,
+    manifest: &RustDepBundleManifest,
+) -> Result<(), String> {
+    let readonly_dir = bundle_dir.join(READONLY_SUBDIR);
+    let dot_cargo_dir = readonly_dir.join(DOT_CARGO_SUBDIR);
+    let ro_meta = fs::symlink_metadata(&readonly_dir)
+        .map_err(|_| "immutable readonly directory missing".to_string())?;
+    if ro_meta.file_type().is_symlink() || !ro_meta.is_dir() || (ro_meta.mode() & 0o222 != 0) {
+        return Err("immutable readonly directory is invalid or writable".to_string());
+    }
+
+    for cfg_path in [
+        readonly_dir.join(CONFIG_FILE),
+        dot_cargo_dir.join(CONFIG_FILE),
+    ] {
+        let cmeta = fs::symlink_metadata(&cfg_path)
+            .map_err(|_| "immutable Cargo config file missing".to_string())?;
+        if cmeta.file_type().is_symlink() || !cmeta.is_file() || (cmeta.mode() & 0o222 != 0) {
+            return Err("immutable Cargo config file is invalid or writable".to_string());
+        }
+        let cbytes = read_file_nofollow(&cfg_path)
+            .map_err(|_| "immutable Cargo config file unreadable".to_string())?;
+        if SnapshotDigest::from_bytes(&cbytes) != manifest.config_sha256 {
+            return Err("immutable Cargo config digest mismatch".to_string());
+        }
+    }
+
+    let (tree_sha256, total_files, total_bytes) =
+        hash_readonly_store(&readonly_dir, true).map_err(|e| e.message)?;
+    if tree_sha256 != manifest.tree_sha256
+        || total_files != manifest.total_files
+        || total_bytes != manifest.total_bytes
+    {
+        return Err(format!(
+            "immutable Rust dependency bundle '{}' failed integrity check",
+            manifest.bundle_id
+        ));
+    }
+    Ok(())
 }
 
 /// Build the initial `RustEnvironmentStatus` from a verified dependency reuse report with

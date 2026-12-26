@@ -332,6 +332,10 @@ pub struct RustCacheStatusRequest {
     pub store: Option<RustCacheStoreKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries_per_store: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// Request safe, bounded cleanup of inactive/corrupt/version-mismatched Rust cache entries.
@@ -405,16 +409,22 @@ pub struct RustCacheCleanupResponse {
     pub mode: RustCacheCleanupMode,
     #[serde(default)]
     pub reclaimed_entries: Vec<RustCacheReclaimedEntry>,
+    #[serde(default)]
+    pub reclaimed_entry_count: u32,
     pub reclaimed_logical_bytes: u64,
     pub reclaimed_allocated_bytes: u64,
     pub reclaimed_incomplete_writes: u32,
     pub reclaimed_orphan_blobs: u32,
     #[serde(default)]
     pub skipped_pinned_entries: Vec<RustCacheSkippedEntry>,
+    #[serde(default)]
+    pub skipped_pinned_count: u32,
     pub remaining_allocated_bytes: u64,
     pub within_budget: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_reason: Option<String>,
+    #[serde(default)]
+    pub details_truncated: bool,
 }
 
 /// Tagged control RPC request union.

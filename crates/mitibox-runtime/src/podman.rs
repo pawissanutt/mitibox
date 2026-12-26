@@ -1446,7 +1446,6 @@ impl PodmanRuntime {
                 &config.state_dir,
                 config.cache_budgets.clone(),
             )?);
-            cache_manager.save_budgets(&config.cache_budgets)?;
             let cache_backend = if rust_cfg.compiler_cache_enabled {
                 probe_rust_image_compiler_wrapper(&config.podman_bin, &rust_image_id)?;
                 Some(Arc::new(MediatedRustcCacheBackend::open_with_governance(
@@ -2265,28 +2264,24 @@ impl RuntimeAdapter for PodmanRuntime {
                     ApiError::new(ErrorCode::InvalidRequest, "Cargo.lock is not valid UTF-8")
                 })?;
 
-                let _dep_provision_lease = rust_cfg.dep_bundle_id.as_ref().and_then(|bid| {
-                    rust_profile
-                        .cache_manager
-                        .acquire_lease(
-                            RustCacheStoreKind::Dependencies,
-                            bid.as_str(),
-                            LeaseHolderKind::ActiveReader,
-                            ownership.env_id.as_str(),
-                        )
-                        .ok()
-                });
-                let _seed_provision_lease = rust_cfg.warm_seed.as_ref().and_then(|ws| {
-                    rust_profile
-                        .cache_manager
-                        .acquire_lease(
-                            RustCacheStoreKind::WarmSeeds,
-                            ws.seed_id.as_str(),
-                            LeaseHolderKind::ActiveClone,
-                            ownership.env_id.as_str(),
-                        )
-                        .ok()
-                });
+                let _dep_provision_lease = match rust_cfg.dep_bundle_id.as_ref() {
+                    Some(bid) => Some(rust_profile.cache_manager.acquire_lease(
+                        RustCacheStoreKind::Dependencies,
+                        bid.as_str(),
+                        LeaseHolderKind::ActiveReader,
+                        ownership.env_id.as_str(),
+                    )?),
+                    None => None,
+                };
+                let _seed_provision_lease = match rust_cfg.warm_seed.as_ref() {
+                    Some(ws) => Some(rust_profile.cache_manager.acquire_lease(
+                        RustCacheStoreKind::WarmSeeds,
+                        ws.seed_id.as_str(),
+                        LeaseHolderKind::ActiveClone,
+                        ownership.env_id.as_str(),
+                    )?),
+                    None => None,
+                };
                 let verified = verify_rust_dep_bundle(
                     &self.config.state_dir,
                     &rust_profile.policy,
@@ -2875,22 +2870,24 @@ impl RuntimeAdapter for PodmanRuntime {
                         Ok(v) => v,
                         Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
                     };
-                    if let Ok(lease) = rust_profile.cache_manager.acquire_lease(
+                    match rust_profile.cache_manager.acquire_lease(
                         RustCacheStoreKind::Dependencies,
                         verified.manifest.bundle_id.as_str(),
                         LeaseHolderKind::RunningEnvironment,
                         ownership.env_id.as_str(),
                     ) {
-                        active_cache_leases.push(lease);
+                        Ok(lease) => active_cache_leases.push(lease),
+                        Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
                     }
                     if let Some(ref ws) = marker.warm_seed_storage {
-                        if let Ok(lease) = rust_profile.cache_manager.acquire_lease(
+                        match rust_profile.cache_manager.acquire_lease(
                             RustCacheStoreKind::WarmSeeds,
                             ws.seed_id.as_str(),
                             LeaseHolderKind::RunningEnvironment,
                             ownership.env_id.as_str(),
                         ) {
-                            active_cache_leases.push(lease);
+                            Ok(lease) => active_cache_leases.push(lease),
+                            Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
                         }
                     }
                     let cache_sock_dir = if rust_cfg.compiler_cache.is_enabled() {
@@ -3846,6 +3843,8 @@ impl RuntimeAdapter for PodmanRuntime {
         let Some(ref rp) = self.preflight.rust_profile else {
             return Ok(CacheReconciliationReport::default());
         };
+        // Persist authoritative budgets ONLY after `daemon.lock` and `<socket>.lock` are held!
+        rp.cache_manager.save_budgets(&self.config.cache_budgets)?;
         rp.cache_manager.reconcile_on_startup(env_pins)
     }
 }

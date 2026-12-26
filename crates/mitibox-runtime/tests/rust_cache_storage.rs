@@ -1,26 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mitibox_protocol::messages::ResponseOutcome;
 use mitibox_protocol::{
-    ErrorCode, OperationId, ProjectId, RustCacheBudgetConfig, RustCacheCleanupMode,
-    RustCacheCleanupRequest, RustCacheEntryHealth, RustCacheStatusRequest, RustCacheStoreKind,
-    RustWarmBuildSettings, RustWarmSeedId, SnapshotDigest, TrustBoundaryId,
+    EnvironmentId, ErrorCode, Frame, OperationId, ProjectId, Response, ResponseEnvelope,
+    RustCacheBudgetConfig, RustCacheCleanupMode, RustCacheCleanupRequest, RustCacheEntryHealth,
+    RustCacheStatusRequest, RustCacheStoreKind, RustWarmBuildSettings, RustWarmSeedId,
+    SnapshotDigest, TrustBoundaryId,
 };
 use mitibox_runtime::rust_cache_wire::{
     sha256_hex, WireArtifactPayload, RUST_CACHE_SCHEMA_VERSION,
 };
 use mitibox_runtime::{
-    remove_readonly_tree, CacheNamespaceScope, CompilerCacheBackend, FetchResult, LeaseHolderKind,
-    MediatedRustcCacheBackend, RustCacheStoreManager, RustDepBundleManifest, RustToolchainRecord,
-    RustWarmSeedManifest, StoreActionInput, StoreVersionsRecord, TrustedProducerContext,
-    RUST_DEP_BUNDLE_SCHEMA_VERSION, RUST_WARM_SEED_SCHEMA_VERSION,
+    remove_readonly_tree, CacheNamespaceScope, CompilerCacheBackend, EnvironmentCachePin,
+    FetchResult, LeaseHolderKind, MediatedRustcCacheBackend, RustCacheStoreManager,
+    RustDepBundleManifest, RustToolchainRecord, RustWarmSeedManifest, StoreActionInput,
+    StoreVersionsRecord, TrustedProducerContext, RUST_DEP_BUNDLE_SCHEMA_VERSION,
+    RUST_WARM_SEED_SCHEMA_VERSION,
 };
+use sha2::{Digest, Sha256};
 
 fn make_disposable_state_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -39,6 +43,36 @@ fn sample_toolchain() -> RustToolchainRecord {
     }
 }
 
+fn compute_dep_tree_hash(crate_bytes: &[u8], cfg_bytes: &[u8]) -> (SnapshotDigest, u64, u64) {
+    let mut records = vec![
+        (
+            "config.toml".to_string(),
+            cfg_bytes.len() as u64,
+            sha256_hex(cfg_bytes),
+        ),
+        (
+            "vendor/crate.bin".to_string(),
+            crate_bytes.len() as u64,
+            sha256_hex(crate_bytes),
+        ),
+    ];
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, len, digest) in &records {
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(len.to_be_bytes());
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    let tree = SnapshotDigest::parse(format!("sha256:{}", hex::encode(hasher.finalize()))).unwrap();
+    (
+        tree,
+        records.len() as u64,
+        (crate_bytes.len() + cfg_bytes.len()) as u64,
+    )
+}
+
 fn write_fake_dep_bundle(
     state_dir: &Path,
     bundle_id_str: &str,
@@ -53,8 +87,27 @@ fn write_fake_dep_bundle(
 
     let dir = bundles.join(bundle_id_str);
     let ro = dir.join("readonly");
-    fs::create_dir_all(ro.join("vendor")).unwrap();
-    fs::write(ro.join("vendor/crate.bin"), vec![0x42u8; payload_bytes]).unwrap();
+    let vendor = ro.join("vendor");
+    let dot_cargo = ro.join("dot-cargo");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::create_dir_all(&dot_cargo).unwrap();
+
+    let crate_bytes = vec![0x42u8; payload_bytes];
+    let cfg_bytes = b"[net]\noffline = true\n".to_vec();
+    fs::write(vendor.join("crate.bin"), &crate_bytes).unwrap();
+    fs::write(ro.join("config.toml"), &cfg_bytes).unwrap();
+    fs::write(dot_cargo.join("config.toml"), &cfg_bytes).unwrap();
+    fs::set_permissions(vendor.join("crate.bin"), fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(ro.join("config.toml"), fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(
+        dot_cargo.join("config.toml"),
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(&dot_cargo, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let (tree_sha256, total_files, total_bytes) = compute_dep_tree_hash(&crate_bytes, &cfg_bytes);
     let manifest = RustDepBundleManifest {
         schema_version,
         bundle_id: mitibox_protocol::RustDepBundleId::parse(bundle_id_str).unwrap(),
@@ -65,10 +118,10 @@ fn write_fake_dep_bundle(
         toolchain: sample_toolchain(),
         lockfile_sha256: SnapshotDigest::from_bytes(b"lock"),
         sources: Vec::new(),
-        config_sha256: SnapshotDigest::from_bytes(b"cfg"),
-        tree_sha256: SnapshotDigest::from_bytes(b"tree"),
-        total_files: 1,
-        total_bytes: payload_bytes as u64,
+        config_sha256: SnapshotDigest::from_bytes(&cfg_bytes),
+        tree_sha256,
+        total_files,
+        total_bytes,
     };
     fs::write(
         dir.join("bundle.manifest.json"),
@@ -82,6 +135,59 @@ fn write_fake_dep_bundle(
     .unwrap();
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
     dir
+}
+
+fn hash_seed_subtree(root: &Path, label: &str) -> (SnapshotDigest, u64, u64) {
+    let mut records = Vec::new();
+    let mut files = 0u64;
+    let mut bytes_total = 0u64;
+    fn walk(
+        base: &Path,
+        cur: &Path,
+        records: &mut Vec<(String, u64, String)>,
+        files: &mut u64,
+        bytes_total: &mut u64,
+    ) {
+        let mut ents: Vec<_> = fs::read_dir(cur).unwrap().map(|e| e.unwrap()).collect();
+        ents.sort_by_key(|e| e.file_name());
+        for ent in ents {
+            let p = ent.path();
+            let rel = p.strip_prefix(base).unwrap().to_str().unwrap();
+            let m = fs::symlink_metadata(&p).unwrap();
+            let mode = m.mode() & 0o0777;
+            if m.is_dir() {
+                records.push((format!("d:{rel}"), mode as u64, "dir".to_string()));
+                walk(base, &p, records, files, bytes_total);
+            } else {
+                let data = fs::read(&p).unwrap();
+                let h = hex::encode(Sha256::digest(&data));
+                *files += 1;
+                *bytes_total += data.len() as u64;
+                records.push((
+                    format!("f:{rel}"),
+                    data.len() as u64,
+                    format!("{mode:o}:{h}"),
+                ));
+            }
+        }
+    }
+    walk(root, root, &mut records, &mut files, &mut bytes_total);
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    for (r, l, d) in records {
+        hasher.update(r.as_bytes());
+        hasher.update([0]);
+        hasher.update(l.to_be_bytes());
+        hasher.update(d.as_bytes());
+        hasher.update(b"\n");
+    }
+    (
+        SnapshotDigest::parse(format!("sha256:{}", hex::encode(hasher.finalize()))).unwrap(),
+        files,
+        bytes_total,
+    )
 }
 
 fn write_fake_warm_seed(
@@ -108,6 +214,14 @@ fn write_fake_warm_seed(
     fs::write(proj.join("Cargo.toml"), b"[package]\nname=\"p\"\n").unwrap();
     fs::write(tgt.join("artifact.bin"), vec![0x7au8; payload_bytes]).unwrap();
 
+    let (proj_sha, pf, pb) = hash_seed_subtree(&proj, "project");
+    let (tgt_sha, tf, tb) = hash_seed_subtree(&tgt, "target");
+    let mut ch = Sha256::new();
+    ch.update(proj_sha.as_str().as_bytes());
+    ch.update(b"\n");
+    ch.update(tgt_sha.as_str().as_bytes());
+    let tree_sha = SnapshotDigest::parse(format!("sha256:{}", hex::encode(ch.finalize()))).unwrap();
+
     let bs = RustWarmBuildSettings::default_for_target("x86_64-unknown-linux-gnu");
     let bs_sha = bs.canonical_sha256();
     let manifest = RustWarmSeedManifest {
@@ -130,11 +244,11 @@ fn write_fake_warm_seed(
         max_seed_mtime_sec: 1,
         max_seed_mtime_nsec: 0,
         workspace_entries: Vec::new(),
-        project_tree_sha256: SnapshotDigest::from_bytes(b"p"),
-        target_tree_sha256: SnapshotDigest::from_bytes(b"t"),
-        tree_sha256: SnapshotDigest::from_bytes(b"pt"),
-        total_files: 2,
-        total_bytes: payload_bytes as u64,
+        project_tree_sha256: proj_sha,
+        target_tree_sha256: tgt_sha,
+        tree_sha256: tree_sha,
+        total_files: pf + tf,
+        total_bytes: pb + tb,
         allocated_bytes: payload_bytes as u64,
     };
     fs::write(
@@ -337,6 +451,7 @@ fn tiny_global_and_per_project_budgets_with_reservations_lru_and_bypass() {
             &RustCacheStatusRequest {
                 store: Some(RustCacheStoreKind::CompilerCache),
                 project_id: Some(proj_a),
+                ..Default::default()
             },
             &[],
             None,
@@ -891,7 +1006,8 @@ fn crash_recovery_reaps_abandoned_incomplete_writes_stale_reservations_and_orpha
         )
         .unwrap();
 
-    // 3. Simulate a crashed reservation file (unlocked .res) and stale lease metadata (unlocked .meta).
+    // 3. Simulate a crashed reservation file (unlocked .res), stale lease metadata (.meta) with NO
+    //    matching store entry, abandoned lock file (.lock), and orphaned LRU file (.atime).
     let stale_res = state.join("rust-cache-meta/reservations/res_crashed_999.res");
     fs::write(
         &stale_res,
@@ -900,15 +1016,23 @@ fn crash_recovery_reaps_abandoned_incomplete_writes_stale_reservations_and_orpha
     .unwrap();
     let stale_meta = state.join("rust-cache-meta/leases/deps-rdep_0000000000000000.crashed.meta");
     fs::write(&stale_meta, b"{}").unwrap();
+    let stale_lock = state.join("rust-cache-meta/leases/deps-rdep_0000000000000000.lock");
+    fs::write(&stale_lock, b"").unwrap();
+    let stale_atime = state.join("rust-cache-meta/lru/deps-rdep_0000000000000000.atime");
+    fs::write(&stale_atime, b"1").unwrap();
 
     // Run startup crash reconciliation.
     let rec = mgr.reconcile_on_startup(&[]).unwrap();
     assert_eq!(rec.cleaned_stale_reservations, 1);
+    assert!(rec.cleaned_stale_lease_meta >= 1);
     assert!(rec.cleaned_incomplete_writes >= 4); // dead_dep_stage, dead_seed_build, dead_seed_stage, tmp_file
     assert_eq!(rec.cleaned_orphan_blobs, 1);
 
-    // Dead artifacts are gone, while the live writer staging dir and valid compiler action remain!
+    // Dead artifacts AND abandoned governance metadata (even with no matching entry) are gone!
     assert!(!stale_res.exists());
+    assert!(!stale_meta.exists(), "abandoned .meta must be reaped even without a matching entry");
+    assert!(!stale_lock.exists(), "abandoned unlocked .lock must be reaped");
+    assert!(!stale_atime.exists(), "orphaned .atime must be reaped");
     assert!(!dead_dep_stage.exists());
     assert!(!dead_seed_build.exists());
     assert!(!dead_seed_stage.exists());
@@ -1064,4 +1188,606 @@ fn version_changes_corrupt_entries_and_targeted_eviction_across_three_stores() {
 
     // Clean up read-only test entries cleanly.
     let _ = remove_readonly_tree(&state.join("rust-deps/bundles").join(dep_v1));
+}
+
+#[test]
+fn symlinked_subdirs_hardlink_modes_and_malformed_blob_names_never_touch_external_files() {
+    let (tmp, state) = make_disposable_state_dir();
+    let external_dir = tmp.path().join("external-private");
+    fs::create_dir_all(&external_dir).unwrap();
+    let secret_file = external_dir.join("keep.txt");
+    fs::write(&secret_file, b"precious").unwrap();
+    fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o400)).unwrap();
+
+    // 1. Symlinked `blobs` subdirectory inside a compiler cache namespace pointing outside store.
+    let ns_name = "a".repeat(64);
+    let cc_root = state.join("rust-cache");
+    let ns_root = cc_root.join("namespaces");
+    let ns_dir = ns_root.join(&ns_name);
+    fs::create_dir_all(ns_dir.join("actions")).unwrap();
+    fs::create_dir_all(ns_dir.join("manifests")).unwrap();
+    fs::set_permissions(&cc_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&ns_root, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&external_dir, ns_dir.join("blobs")).unwrap();
+
+    let mgr = RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap();
+    let rec = mgr.reconcile_on_startup(&[]).unwrap();
+    assert_eq!(rec.cleaned_orphan_blobs, 0);
+    assert!(secret_file.exists(), "startup reconciliation must NEVER delete files in symlinked blobs target");
+
+    let gc = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_sym_blobs").unwrap(),
+                mode: RustCacheCleanupMode::CorruptAndIncomplete,
+                store: Some(RustCacheStoreKind::CompilerCache),
+                project_id: None,
+                entry_id: None,
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(gc.reclaimed_entries.len(), 1);
+    assert!(!ns_dir.exists());
+    assert!(secret_file.exists());
+    assert_eq!(fs::symlink_metadata(&secret_file).unwrap().mode() & 0o777, 0o400);
+
+    // 2. Symlink and hardlink inside a removed tree must NEVER chmod the external target file.
+    let target_tree = tmp.path().join("tree-to-remove");
+    fs::create_dir_all(&target_tree).unwrap();
+    symlink(&secret_file, target_tree.join("sym_to_secret")).unwrap();
+    fs::hard_link(&secret_file, target_tree.join("hard_to_secret")).unwrap();
+    remove_readonly_tree(&target_tree).unwrap();
+    assert!(!target_tree.exists());
+    assert!(secret_file.exists());
+    assert_eq!(
+        fs::symlink_metadata(&secret_file).unwrap().mode() & 0o777,
+        0o400,
+        "remove_readonly_tree must NEVER chmod symlink or hardlink targets"
+    );
+
+    // 3. Malformed traversal `sha256` inside an action JSON alongside a pinned sibling must NEVER
+    //    delete files outside the namespace blobs directory.
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"do-not-delete").unwrap();
+    let scope = CacheNamespaceScope::new(
+        TrustBoundaryId::parse("local-trusted").unwrap(),
+        ProjectId::parse("safe-cc").unwrap(),
+        format!("sha256:{}", "b".repeat(64)),
+        "1.100.1-x86_64-unknown-linux-gnu",
+    );
+    let mgr_arc = Arc::new(RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap());
+    let backend = MediatedRustcCacheBackend::open_with_governance(&state, mgr_arc.clone()).unwrap();
+    let (_pk, ak_good, in_good) = make_action_input("good", vec![0x11; 4096]);
+    backend
+        .store_action(&scope, &TrustedProducerContext::new("p", "t"), in_good)
+        .unwrap();
+    let ns_id = scope.namespace_id();
+    let _pin_good = mgr_arc
+        .acquire_lease(
+            RustCacheStoreKind::CompilerCache,
+            &format!("{ns_id}:{ak_good}"),
+            LeaseHolderKind::PrebuiltOutput,
+            "pinned",
+        )
+        .unwrap();
+    let evil_ak = "e".repeat(64);
+    let evil_json = serde_json::json!({
+        "payload": {
+            "artifacts": [{ "sha256": "../../../../../../victim.txt" }]
+        },
+        "hmac_sha256": "00"
+    });
+    fs::write(
+        backend.namespace_dir(&scope).join("actions").join(format!("{evil_ak}.json")),
+        serde_json::to_vec(&evil_json).unwrap(),
+    )
+    .unwrap();
+    let tiny_mgr = RustCacheStoreManager::open(
+        &state,
+        RustCacheBudgetConfig {
+            global_max_bytes: Some(1),
+            default_per_project_max_bytes: Some(1),
+            ..RustCacheBudgetConfig::default()
+        },
+    )
+    .unwrap();
+    let _ = tiny_mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_traversal_guard").unwrap(),
+                mode: RustCacheCleanupMode::AllInactive,
+                store: None,
+                project_id: None,
+                entry_id: None,
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(victim.exists(), "malformed action sha256 must NEVER delete files outside blobs_dir");
+}
+
+#[test]
+fn podman_profile_marker_interrupted_create_and_unreadable_ownership_preserve_pins() {
+    let (_tmp, state) = make_disposable_state_dir();
+    let seed_id = "rseed_22222222222222222222222222222222";
+    write_fake_warm_seed(&state, seed_id, "marker-app", RUST_WARM_SEED_SCHEMA_VERSION, 8192);
+
+    // 1. Real Podman `.mitibox-profile.json` marker pins the warm seed even without daemon state!
+    let env_id = "env_1111111111111111";
+    let env_dir = state.join("envs").join(env_id);
+    fs::create_dir_all(&env_dir).unwrap();
+    let marker = serde_json::json!({
+        "profile": "rust_shell",
+        "rust": {
+            "project_id": "marker-app",
+            "trust_boundary": "local-trusted",
+            "dep_bundle_id": "rdep_1111111111111111",
+            "compiler_cache": "off"
+        },
+        "warm_seed_storage": { "seed_id": seed_id }
+    });
+    fs::write(
+        env_dir.join(".mitibox-profile.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+
+    let mgr = RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap();
+    let st = mgr
+        .status(&RustCacheStatusRequest::default(), &[], None)
+        .unwrap();
+    assert!(
+        st.pinned_allocated_bytes > 0,
+        "real Podman .mitibox-profile.json must pin warm seed"
+    );
+
+    // 2. Live overlay pin with `warm_seed_id: None` (simulating interrupted create recovered with
+    //    `rust_status: None`) MUST merge with `.mitibox-profile.json` rather than dropping the pin!
+    let live_pin_missing_seed = EnvironmentCachePin {
+        env_id: EnvironmentId::parse(env_id).unwrap(),
+        state_label: "retained_environment".to_string(),
+        is_active: false,
+        project_id: Some(ProjectId::parse("marker-app").unwrap()),
+        trust_boundary: Some(TrustBoundaryId::parse("local-trusted").unwrap()),
+        toolchain: None,
+        dep_bundle_id: Some("rdep_1111111111111111".to_string()),
+        warm_seed_id: None,
+        compiler_cache_enabled: false,
+        compiler_cache_namespace_id: None,
+    };
+    let st_merged = mgr
+        .status(
+            &RustCacheStatusRequest::default(),
+            &[live_pin_missing_seed],
+            None,
+        )
+        .unwrap();
+    assert!(
+        st_merged.pinned_allocated_bytes > 0,
+        "live pin overlay must merge with .mitibox-profile.json instead of dropping warm_seed_id"
+    );
+
+    // 3. Corrupt/unreadable `.mitibox-profile.json` must fail closed (pin valid entries, never
+    //    treat unreadable ownership state as proof that cache entries are unused).
+    fs::write(env_dir.join(".mitibox-profile.json"), b"{not-valid-json").unwrap();
+    let st_corrupt = mgr
+        .status(&RustCacheStatusRequest::default(), &[], None)
+        .unwrap();
+    assert!(
+        st_corrupt.pinned_allocated_bytes > 0,
+        "unreadable ownership marker must conservatively pin valid entries"
+    );
+    let gc_corrupt = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_uncertain_own").unwrap(),
+                mode: RustCacheCleanupMode::AllInactive,
+                store: None,
+                project_id: None,
+                entry_id: None,
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(gc_corrupt.reclaimed_entries.is_empty());
+    assert!(state.join("rust-warm-seeds/seeds").join(seed_id).exists());
+}
+
+#[test]
+fn targeted_compiler_action_honors_scope_pins_project_filter_dry_run_parity_and_last_action() {
+    let (_tmp, state) = make_disposable_state_dir();
+    let proj_a = ProjectId::parse("proj-a").unwrap();
+    let proj_b = ProjectId::parse("proj-b").unwrap();
+    let boundary = TrustBoundaryId::parse("local-trusted").unwrap();
+    let scope_a = CacheNamespaceScope::new(
+        boundary.clone(),
+        proj_a.clone(),
+        format!("sha256:{}", "a".repeat(64)),
+        "1.100.1-x86_64-unknown-linux-gnu",
+    );
+
+    let mgr = Arc::new(
+        RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(1024 * 1024),
+                default_per_project_max_bytes: Some(4096),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let backend = MediatedRustcCacheBackend::open_with_governance(
+        &state,
+        Arc::new(RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap()),
+    )
+    .unwrap();
+    let (pk1, ak1, in1) = make_action_input("only-one", vec![0x22; 4096]);
+    backend
+        .store_action(&scope_a, &TrustedProducerContext::new("p", "t"), in1)
+        .unwrap();
+    let ns_id = scope_a.namespace_id();
+    let target_id = format!("{ns_id}:{ak1}");
+
+    // 1. Active scope-matched environment pin (`compiler_cache_namespace_id: None`) MUST protect
+    //    targeted compiler action cleanup!
+    let scope_pin = EnvironmentCachePin {
+        env_id: EnvironmentId::parse("env_2222222222222222").unwrap(),
+        state_label: "running_environment".to_string(),
+        is_active: true,
+        project_id: Some(proj_a.clone()),
+        trust_boundary: Some(boundary),
+        toolchain: Some("1.100.1-x86_64-unknown-linux-gnu".to_string()),
+        dep_bundle_id: None,
+        warm_seed_id: None,
+        compiler_cache_enabled: true,
+        compiler_cache_namespace_id: None,
+    };
+    let blocked = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_scope_pin").unwrap(),
+                mode: RustCacheCleanupMode::Targeted,
+                store: Some(RustCacheStoreKind::CompilerCache),
+                project_id: None,
+                entry_id: Some(target_id.clone()),
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[scope_pin],
+        )
+        .unwrap();
+    assert!(blocked.reclaimed_entries.is_empty());
+    assert_eq!(blocked.skipped_pinned_entries.len(), 1);
+    assert!(matches!(backend.fetch_action(&scope_a, &pk1, &ak1), FetchResult::Hit(_)));
+
+    // 2. Project filter (`proj-b`) MUST NOT evict `proj-a`'s action!
+    let wrong_proj = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_wrong_proj").unwrap(),
+                mode: RustCacheCleanupMode::Targeted,
+                store: Some(RustCacheStoreKind::CompilerCache),
+                project_id: Some(proj_b),
+                entry_id: Some(target_id.clone()),
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(wrong_proj.reclaimed_entries.is_empty());
+    assert!(wrong_proj.refusal_reason.is_some());
+    assert!(matches!(backend.fetch_action(&scope_a, &pk1, &ak1), FetchResult::Hit(_)));
+
+    // 3. Dry-run preview MUST match real reclamation bytes (including orphan blob AND residual
+    //    empty namespace cleanup!) and evaluate per-project `within_budget` accurately!
+    let before = mgr
+        .status(&RustCacheStatusRequest::default(), &[], None)
+        .unwrap()
+        .total_allocated_bytes;
+    let dry = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_target_dry").unwrap(),
+                mode: RustCacheCleanupMode::Targeted,
+                store: Some(RustCacheStoreKind::CompilerCache),
+                project_id: Some(proj_a.clone()),
+                entry_id: Some(target_id.clone()),
+                target_free_bytes: None,
+                dry_run: true,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(dry.reclaimed_allocated_bytes, before);
+    assert_eq!(dry.remaining_allocated_bytes, 0);
+    assert!(dry.within_budget);
+    assert!(matches!(backend.fetch_action(&scope_a, &pk1, &ak1), FetchResult::Hit(_)));
+
+    let real = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_target_real").unwrap(),
+                mode: RustCacheCleanupMode::Targeted,
+                store: Some(RustCacheStoreKind::CompilerCache),
+                project_id: Some(proj_a),
+                entry_id: Some(target_id),
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(real.reclaimed_allocated_bytes, dry.reclaimed_allocated_bytes);
+    assert_eq!(real.remaining_allocated_bytes, 0);
+    assert!(real.within_budget);
+    assert_eq!(
+        mgr.status(&RustCacheStatusRequest::default(), &[], None)
+            .unwrap()
+            .total_allocated_bytes,
+        0
+    );
+}
+
+#[test]
+fn compiler_store_enforces_exact_metadata_and_evicted_shared_blob_budgets() {
+    let (_tmp, state) = make_disposable_state_dir();
+    let proj = ProjectId::parse("exact-budget").unwrap();
+    let scope = CacheNamespaceScope::new(
+        TrustBoundaryId::parse("local-trusted").unwrap(),
+        proj,
+        format!("sha256:{}", "c".repeat(64)),
+        "1.100.1-x86_64-unknown-linux-gnu",
+    );
+    let producer = TrustedProducerContext::new("p", "exact");
+
+    // 1. 10,200-byte dep-info template under a 12,288-byte budget MUST fail (never commit 20,480 B).
+    let cap_12k = Arc::new(
+        RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(12_288),
+                default_per_project_max_bytes: Some(12_288),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let backend1 = MediatedRustcCacheBackend::open_with_governance(&state, cap_12k.clone()).unwrap();
+    let (_pk, _ak, mut big_meta) = make_action_input("big-depinfo", vec![0xaa; 2048]);
+    big_meta.dep_info_template = "x".repeat(10_200);
+    let err = backend1.store_action(&scope, &producer, big_meta).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceLimitExceeded);
+    assert_eq!(
+        cap_12k
+            .status(&RustCacheStatusRequest::default(), &[], None)
+            .unwrap()
+            .total_allocated_bytes,
+        0
+    );
+
+    // 2. Reusing a 4,096-byte blob when reservation evicts the first action + blob under an
+    //    8,192-byte cap MUST refuse (never commit 12,288 B under an 8,192 B cap!).
+    let cap_gen = Arc::new(RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap());
+    let seed_backend = MediatedRustcCacheBackend::open_with_governance(&state, cap_gen).unwrap();
+    let shared = vec![0x55; 4096];
+    let (_pk1, _ak1, in1) = make_action_input("first", shared.clone());
+    seed_backend.store_action(&scope, &producer, in1).unwrap();
+
+    let cap_8k = Arc::new(
+        RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(8192),
+                default_per_project_max_bytes: Some(8192),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let backend2 = MediatedRustcCacheBackend::open_with_governance(&state, cap_8k.clone()).unwrap();
+    let (_pk2, _ak2, in2) = make_action_input("second", shared);
+    let err2 = backend2.store_action(&scope, &producer, in2).unwrap_err();
+    assert_eq!(err2.code, ErrorCode::ResourceLimitExceeded);
+    assert!(
+        cap_8k
+            .status(&RustCacheStatusRequest::default(), &[], None)
+            .unwrap()
+            .total_allocated_bytes
+            <= 8192
+    );
+}
+
+#[test]
+fn mixed_namespace_preserves_valid_action_payload_integrity_corrupt_budgets_disabled_and_wire_bounds() {
+    let (_tmp, state) = make_disposable_state_dir();
+    let mgr = Arc::new(RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap());
+
+    // 1. Mixed compiler namespace: 1 valid action + 1 corrupt sibling -> `corrupt-and-incomplete`
+    //    removes ONLY the corrupt sibling and preserves the valid action!
+    let scope = CacheNamespaceScope::new(
+        TrustBoundaryId::parse("local-trusted").unwrap(),
+        ProjectId::parse("mixed-app").unwrap(),
+        format!("sha256:{}", "d".repeat(64)),
+        "1.100.1-x86_64-unknown-linux-gnu",
+    );
+    let backend = MediatedRustcCacheBackend::open_with_governance(&state, mgr.clone()).unwrap();
+    let (pk_v, ak_v, in_v) = make_action_input("valid", vec![0x33; 4096]);
+    backend
+        .store_action(&scope, &TrustedProducerContext::new("p", "m"), in_v)
+        .unwrap();
+    let bad_sibling = backend
+        .namespace_dir(&scope)
+        .join("actions")
+        .join(format!("{}.json", "f".repeat(64)));
+    fs::write(&bad_sibling, b"corrupt-json").unwrap();
+    let mixed_gc = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_mixed").unwrap(),
+                mode: RustCacheCleanupMode::CorruptAndIncomplete,
+                store: Some(RustCacheStoreKind::CompilerCache),
+                project_id: None,
+                entry_id: None,
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(mixed_gc.reclaimed_allocated_bytes > 0);
+    assert!(!bad_sibling.exists());
+    assert!(
+        matches!(backend.fetch_action(&scope, &pk_v, &ak_v), FetchResult::Hit(_)),
+        "valid action in mixed namespace must be preserved when cleaning corrupt sibling"
+    );
+
+    // 2. Payload integrity: tampering with a vendored dep file or warm seed artifact makes status
+    //    mark BOTH as Corrupt so `corrupt-and-incomplete` reclaims them!
+    let dep_id = "rdep_4444444444444444";
+    let dep_dir = write_fake_dep_bundle(&state, dep_id, "tamper-app", RUST_DEP_BUNDLE_SCHEMA_VERSION, 4096);
+    fs::set_permissions(dep_dir.join("readonly/vendor"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        dep_dir.join("readonly/vendor/crate.bin"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::write(dep_dir.join("readonly/vendor/crate.bin"), b"tampered!").unwrap();
+    fs::set_permissions(
+        dep_dir.join("readonly/vendor/crate.bin"),
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    fs::set_permissions(dep_dir.join("readonly/vendor"), fs::Permissions::from_mode(0o500)).unwrap();
+
+    let seed_id = "rseed_44444444444444444444444444444444";
+    let seed_dir = write_fake_warm_seed(&state, seed_id, "tamper-app", RUST_WARM_SEED_SCHEMA_VERSION, 4096);
+    fs::write(seed_dir.join("payload/data/cargo-target/artifact.bin"), b"tampered!").unwrap();
+
+    let st_tamper = mgr
+        .status(&RustCacheStatusRequest::default(), &[], None)
+        .unwrap();
+    assert_eq!(
+        st_tamper
+            .stores
+            .iter()
+            .find(|s| s.store == RustCacheStoreKind::Dependencies)
+            .unwrap()
+            .corrupt_entry_count,
+        1
+    );
+    assert_eq!(
+        st_tamper
+            .stores
+            .iter()
+            .find(|s| s.store == RustCacheStoreKind::WarmSeeds)
+            .unwrap()
+            .corrupt_entry_count,
+        1
+    );
+    let reclaim_tamper = mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_reclaim_tamper").unwrap(),
+                mode: RustCacheCleanupMode::CorruptAndIncomplete,
+                store: None,
+                project_id: None,
+                entry_id: None,
+                target_free_bytes: None,
+                dry_run: false,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(reclaim_tamper.reclaimed_entries.len(), 2);
+    assert!(!dep_dir.exists());
+    assert!(!seed_dir.exists());
+
+    // 3. Disabled compiler cache lookup returns `FetchResult::Bypassed("cache_store_disabled")`
+    //    and records bypass telemetry ONCE!
+    let mut dis_cfg = RustCacheBudgetConfig::default();
+    dis_cfg.disabled_stores.insert(RustCacheStoreKind::CompilerCache);
+    let dis_mgr = Arc::new(RustCacheStoreManager::open(&state, dis_cfg).unwrap());
+    let dis_backend = MediatedRustcCacheBackend::open_with_governance(&state, dis_mgr.clone()).unwrap();
+    assert_eq!(
+        dis_backend.lookup_manifest(&scope, &pk_v),
+        FetchResult::Bypassed("cache_store_disabled".to_string())
+    );
+    let dis_status = dis_mgr
+        .status(&RustCacheStatusRequest::default(), &[], None)
+        .unwrap();
+    assert_eq!(dis_status.reuse_summary.budget_bypasses, 1);
+    assert_eq!(
+        dis_status.reuse_summary.fallback_reasons.get("cache_store_disabled"),
+        Some(&1)
+    );
+
+    // 4. Corrupt persisted `budgets.json` MUST fail closed (never silently fall back to defaults).
+    fs::write(state.join("rust-cache-meta/budgets.json"), b"{corrupt").unwrap();
+    let open_err = RustCacheStoreManager::open_with_persisted_budgets(&state).unwrap_err();
+    assert_eq!(open_err.code, ErrorCode::Conflict);
+    let _ = fs::remove_file(state.join("rust-cache-meta/budgets.json"));
+
+    // 5. Bounded wire payload: 2,500 entries MUST fit inside `Frame::control_json` (< 256 KiB)!
+    let (_tmp_big, state_big) = make_disposable_state_dir();
+    let bundles_big = state_big.join("rust-deps/bundles");
+    fs::create_dir_all(&bundles_big).unwrap();
+    fs::set_permissions(state_big.join("rust-deps"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&bundles_big, fs::Permissions::from_mode(0o700)).unwrap();
+    for i in 0..2500u32 {
+        let d = bundles_big.join(format!("rdep_{i:016x}"));
+        fs::create_dir_all(&d).unwrap();
+    }
+    let big_mgr = RustCacheStoreManager::open(&state_big, RustCacheBudgetConfig::default()).unwrap();
+    let big_report = big_mgr
+        .status(&RustCacheStatusRequest::default(), &[], None)
+        .unwrap();
+    assert!(big_report.details_truncated);
+    assert_eq!(big_report.stores[0].entry_count, 2500);
+    assert!(big_report.stores[0].entries_truncated);
+    assert!(big_report.stores[0].omitted_entry_count > 0);
+    let env = ResponseEnvelope {
+        request_id: 1,
+        outcome: ResponseOutcome::Ok {
+            response: Response::RustCacheStatus(Box::new(big_report)),
+        },
+    };
+    Frame::control_json(&env).expect("bounded status report MUST always fit in a protocol frame");
+
+    let big_gc = big_mgr
+        .cleanup(
+            &RustCacheCleanupRequest {
+                operation_id: OperationId::parse("op_big_gc").unwrap(),
+                mode: RustCacheCleanupMode::AllInactive,
+                store: Some(RustCacheStoreKind::Dependencies),
+                project_id: None,
+                entry_id: None,
+                target_free_bytes: None,
+                dry_run: true,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(big_gc.reclaimed_entry_count, 2500);
+    assert!(big_gc.details_truncated);
+    // Dry-run MUST NOT create lock files in `leases/`.
+    let lock_count = fs::read_dir(state_big.join("rust-cache-meta/leases"))
+        .unwrap()
+        .count();
+    assert_eq!(lock_count, 0, "dry-run must not create permanent .lock files");
+    let gc_env = ResponseEnvelope {
+        request_id: 2,
+        outcome: ResponseOutcome::Ok {
+            response: Response::RustCacheCleanup(big_gc),
+        },
+    };
+    Frame::control_json(&gc_env).expect("bounded cleanup response MUST always fit in a protocol frame");
 }

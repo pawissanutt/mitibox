@@ -1352,6 +1352,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     .rust_cache_status(RustCacheStatusRequest {
                         store: store.map(Into::into),
                         project_id,
+                        ..Default::default()
                     })
                     .await
                     .map_err(|e| format_client_error(&e, &socket_path))?;
@@ -1418,6 +1419,7 @@ fn run_cache_offline_command(action: CacheAction, json_output: bool) -> Result<(
                     &RustCacheStatusRequest {
                         store: store.map(Into::into),
                         project_id,
+                        ..Default::default()
                     },
                     &[],
                     None,
@@ -1463,6 +1465,24 @@ fn run_cache_offline_command(action: CacheAction, json_output: bool) -> Result<(
     }
 }
 
+fn cli_store_name(store: RustCacheStoreKind) -> &'static str {
+    match store {
+        RustCacheStoreKind::Dependencies => "dependencies",
+        RustCacheStoreKind::CompilerCache => "compiler-cache",
+        RustCacheStoreKind::WarmSeeds => "warm-seeds",
+    }
+}
+
+fn cli_cleanup_mode_name(mode: RustCacheCleanupMode) -> &'static str {
+    match mode {
+        RustCacheCleanupMode::InactiveOverBudget => "inactive-over-budget",
+        RustCacheCleanupMode::CorruptAndIncomplete => "corrupt-and-incomplete",
+        RustCacheCleanupMode::VersionMismatch => "version-mismatch",
+        RustCacheCleanupMode::Targeted => "targeted",
+        RustCacheCleanupMode::AllInactive => "all-inactive",
+    }
+}
+
 fn print_cache_status(report: &RustCacheStatusReport, json_output: bool) -> Result<(), String> {
     if json_output {
         println!(
@@ -1486,10 +1506,11 @@ fn print_cache_status(report: &RustCacheStatusReport, json_output: bool) -> Resu
         "limits:             global={:?} B  default_per_project={:?} B",
         report.limits.global_max_bytes, report.limits.default_per_project_max_bytes
     );
-    let modes: Vec<String> = report
+    let modes: Vec<&'static str> = report
         .supported_cleanup_modes
         .iter()
-        .map(ToString::to_string)
+        .copied()
+        .map(cli_cleanup_mode_name)
         .collect();
     println!("cleanup_modes:      {}", modes.join(", "));
     let r = &report.reuse_summary;
@@ -1513,10 +1534,16 @@ fn print_cache_status(report: &RustCacheStatusReport, json_output: bool) -> Resu
     if !r.fallback_reasons.is_empty() {
         println!("fallback_reasons:   {:?}", r.fallback_reasons);
     }
+    if report.details_truncated {
+        println!(
+            "details_truncated:  true (omitted_projects={} omitted_reservations={}; pass --store/--project to narrow)",
+            report.omitted_project_count, report.omitted_reservation_count
+        );
+    }
     for st in &report.stores {
         println!(
             "store {}: v{} enabled={} allocated={}B logical={}B reserved={}B reclaimable={}B pinned={}B entries={} (pinned={} corrupt={} version_mismatch={} incomplete={})",
-            st.store,
+            cli_store_name(st.store),
             st.schema_version,
             st.enabled,
             st.allocated_bytes,
@@ -1543,6 +1570,12 @@ fn print_cache_status(report: &RustCacheStatusReport, json_output: bool) -> Resu
                 e.logical_bytes,
                 e.pinned,
                 e.pin_reasons.join(", ")
+            );
+        }
+        if st.entries_truncated {
+            println!(
+                "  ... ({} additional entry(ies) omitted to fit response frame)",
+                st.omitted_entry_count
             );
         }
     }
@@ -1575,28 +1608,40 @@ fn print_cache_cleanup(resp: &RustCacheCleanupResponse, json_output: bool) -> Re
     }
     println!(
         "cleanup:            mode={} dry_run={} replayed={} within_budget={}",
-        resp.mode, resp.dry_run, resp.replayed, resp.within_budget
+        cli_cleanup_mode_name(resp.mode),
+        resp.dry_run,
+        resp.replayed,
+        resp.within_budget
     );
+    let reclaimed_total = resp
+        .reclaimed_entry_count
+        .max(resp.reclaimed_entries.len() as u32);
     println!(
         "reclaimed:          entries={} allocated={}B logical={}B incomplete_writes={} orphan_blobs={}",
-        resp.reclaimed_entries.len(),
+        reclaimed_total,
         resp.reclaimed_allocated_bytes,
         resp.reclaimed_logical_bytes,
         resp.reclaimed_incomplete_writes,
         resp.reclaimed_orphan_blobs
     );
     println!("remaining_alloc:    {} B", resp.remaining_allocated_bytes);
-    if !resp.skipped_pinned_entries.is_empty() {
-        println!("skipped_pinned:     {}", resp.skipped_pinned_entries.len());
+    let skipped_total = resp
+        .skipped_pinned_count
+        .max(resp.skipped_pinned_entries.len() as u32);
+    if skipped_total > 0 {
+        println!("skipped_pinned:     {skipped_total}");
         for s in &resp.skipped_pinned_entries {
             println!(
                 "  - {} {} ({}B): {}",
-                s.store,
+                cli_store_name(s.store),
                 s.entry_id,
                 s.allocated_bytes,
                 s.pin_reasons.join(", ")
             );
         }
+    }
+    if resp.details_truncated {
+        println!("details_truncated:  true (some entry rows omitted to fit response frame)");
     }
     if let Some(ref reason) = resp.refusal_reason {
         println!("refusal_reason:     {reason}");
