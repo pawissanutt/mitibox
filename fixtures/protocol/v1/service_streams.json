@@ -1,0 +1,44 @@
+{
+  "fixture_version": "1.0",
+  "description": "Deterministic protocol contract vectors for private internal loopback service streams (service_stream_v1).",
+  "valid_open_service_stream_request": {
+    "env_id": "env_0123456789abcdef",
+    "expected_generation": 1,
+    "internal_port": 3000
+  },
+  "forbidden_upstream_fields": [
+    "host",
+    "hostname",
+    "addr",
+    "ip",
+    "url",
+    "target",
+    "upstream"
+  ],
+  "invalid_targets": [
+    {
+      "name": "zero_port",
+      "payload": "{\"env_id\":\"env_0123456789abcdef\",\"expected_generation\":1,\"internal_port\":0}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "zero_generation",
+      "payload": "{\"env_id\":\"env_0123456789abcdef\",\"expected_generation\":0,\"internal_port\":3000}",
+      "expected_error_code": "invalid_request"
+    }
+  ],
+  "expected_error_codes": {
+    "service_unavailable": "service_unavailable",
+    "service_not_listening": "service_not_listening",
+    "stale_generation": "stale_generation",
+    "resource_limit_exceeded": "resource_limit_exceeded",
+    "not_found": "not_found"
+  },
+  "forbidden_wire_substrings": [
+    "container_id",
+    "netns_path",
+    "/proc/",
+    "podman.sock",
+    "ownership_token"
+  ]
+}

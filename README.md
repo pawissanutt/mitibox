@@ -1,100 +1,219 @@
 # MitiBox
 
-MitiBox is a standalone local development service for Linux. Its target test is to run two copies of the same web app on port 3000, edit them in separate terminals, and stop one without affecting the other.
+MitiBox is a standalone local Linux development environment service, Rust client library, and CLI usable directly from a Linux terminal without installing Kithyard. Its core proof is running two independent copies of the same offline web app on port `3000`, editing them in separate terminals, serving simultaneous HTTP and WebSocket traffic without host port publishing, and stopping or deleting one without affecting the other or the original source tree.
+
+---
 
 ## Workspace Layout
 
-- [`crates/mitibox-protocol`](crates/mitibox-protocol): Versioned wire protocol (`v1.0`), 9-byte binary framing, opaque identifiers, resource profiles, capabilities, and typed errors (zero runtime or Kithyard dependencies).
-- [`crates/mitibox-runtime`](crates/mitibox-runtime): `RuntimeAdapter` trait boundary, bounded `mitibox.snapshot.v1` (`ustar`) archive validator/packer/safe extractor, pure-Rust `mitibox-quotafs` FUSE3 quota daemon, rootless Linux `PodmanRuntime`, and deterministic in-memory `FakeRuntime`.
-- [`crates/mitibox-daemon`](crates/mitibox-daemon): Local Unix-socket daemon library and `mitiboxd` binary with `0700`/`0600` permissions, `SO_PEERCRED` same-user checks, lockfile-guarded stale-socket recovery, atomic durable lifecycle state (`<state_dir>/daemon/state.json`), bounded host capacity reservation, ownership verification, active access invalidation, startup crash reconciliation, full-duplex multiplexed resumable PTY sessions (`shell_attach_v1`), and zero TCP listeners.
-- [`crates/mitibox-client`](crates/mitibox-client): Typed async Rust client (`MitiBoxClient` + `ShellSession`) for local Unix-socket negotiation, lifecycle operations (including `resume_environment`), and resumable interactive shell streams with flow control.
-- [`crates/mitibox-cli`](crates/mitibox-cli): Minimal standalone `mitibox` CLI built over `mitibox-client` (with optional resource budget flags on `env create`, `env resume`, and recovery display on `env inspect`).
-- [`docs/api-v1.md`](docs/api-v1.md): Full versioned API specification, stream semantics, snapshot format, and downstream client contract pinning guide.
-- [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman runtime, Linux storage quota architecture, minimum supported setup, and live verification guide.
+- [`crates/mitibox-protocol`](crates/mitibox-protocol): Versioned wire protocol (`v1.0`), 9-byte binary framing, opaque identifiers, bounded resource profiles, capabilities, and typed errors (zero runtime or Kithyard dependencies).
+- [`crates/mitibox-runtime`](crates/mitibox-runtime): `RuntimeAdapter` trait boundary, bounded `mitibox.snapshot.v1` (`ustar`) archive validator/packer/safe extractor, pure-Rust `mitibox-quotafs` FUSE3 quota daemon, rootless Linux `PodmanRuntime`, container PTY bridge (`shell_attach_v1`), namespace-local `setns`/`SCM_RIGHTS` service connector (`service_stream_v1`), and deterministic in-memory `FakeRuntime`.
+- [`crates/mitibox-daemon`](crates/mitibox-daemon): Local Unix-socket daemon library and `mitiboxd` binary with `0700`/`0600` permissions, `SO_PEERCRED` same-user checks, lockfile-guarded stale-socket recovery, atomic durable lifecycle state (`<state_dir>/daemon/state.json`), host capacity reservation, ownership verification, startup crash reconciliation, multiplexed resumable PTY sessions, multiplexed private service streams, and zero TCP listeners.
+- [`crates/mitibox-client`](crates/mitibox-client): Typed async Rust client (`MitiBoxClient`, `ShellSession`, `ServiceStream`) for local Unix-socket negotiation, lifecycle operations, resumable interactive shells, and private loopback service streams (zero Podman or Kithyard dependencies).
+- [`crates/mitibox-cli`](crates/mitibox-cli): Standalone `mitibox` terminal CLI built over `mitibox-client` exposing snapshots, environment lifecycle, interactive shells, private service inspection/HTTP/WebSocket/raw stdio access, and actionable errors.
+- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
+- [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
-- [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js web app example and offline dependency prep instructions.
-- [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Golden JSON fixtures for client compatibility, version mismatch, malformed inputs, and duplicate requests.
+- [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
+- [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`).
+- [`scripts/package-client.sh`](scripts/package-client.sh): Reproducible local packaging script producing versioned `.crate` archives, an offline Cargo directory-source bundle, `fixtures/protocol/v1/`, and `SHA256SUMS` (no external publishing, zero relative path dependencies).
 
-## Build & Focused Test Commands
+---
 
-Build the entire workspace:
+## Prerequisites & Image Preparation
 
-```bash
-cargo build --workspace
-```
+### Host Prerequisites (Rootless Podman Mode)
+`mitiboxd` verifies every runtime prerequisite during preflight and fails explicitly with `runtime_unavailable` if any control is missing (never falling back to the host):
 
-Run all workspace unit, fixture, and CLI integration tests (uses `FakeRuntime`; Podman is not required):
+1. **Linux kernel >= 4.18** with unprivileged user-namespace FUSE support and read/write `/dev/fuse`.
+2. **Local rootless Podman** (`host.security.rootless == true`, `host.serviceIsRemote == false`) with `crun`.
+3. **Subordinate UID/GID ranges** configured in `/etc/subuid` and `/etc/subgid` (`size > 1`).
+4. **cgroup v2** with delegated `cpu`, `memory`, and `pids` controllers.
+5. **Private `0700` directories** for daemon state (`--state-dir`, default `$XDG_DATA_HOME/mitibox` or `$HOME/.local/share/mitibox`) and Unix socket (`--socket`, default `$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock`).
+6. **Workspace binaries built together** (`cargo build --workspace` builds `mitiboxd`, `mitibox`, and `mitibox-quotafs`; Rust >= `1.80`).
 
-```bash
-cargo test --workspace
-```
+### Preparing the Pinned OCI Profile Image
+MitiBox enforces `--pull=never` and requires an exact `<repo>@sha256:<64-hex>` image digest (bare tags such as `:latest` are rejected).
 
-Focused test commands by concern:
-
-```bash
-# Protocol framing, opaque IDs, and version negotiation
-cargo test -p mitibox-protocol
-
-# Bounded snapshot validation (traversal/symlink/special-file rejection) and FakeRuntime lifecycle
-cargo test -p mitibox-runtime
-
-# Private Unix socket permissions, stale-socket recovery, and SO_PEERCRED checks
-cargo test -p mitibox-daemon --lib
-
-# Golden protocol fixtures (compatibility, version mismatch, malformed inputs, duplicates, cancellation)
-cargo test -p mitibox-daemon --test protocol_fixtures
-
-# Durable lifecycle transitions, capacity reservation, access invalidation, lost replies, and crash reconciliation
-cargo test -p mitibox-daemon --test lifecycle_recovery
-
-# Multiplexed private service streams, HTTP/WebSocket, half-close, bounds, and one-sided stop invalidation
-cargo test -p mitibox-daemon --test service_streams
-
-# Resumable interactive PTY sessions, single-writer contention, replay, backpressure, and cleanup
-cargo test -p mitibox-daemon --test shell_pty
-
-# End-to-end minimal CLI smoke test against mitibox-daemon + FakeRuntime
-cargo test -p mitibox-cli --test cli_smoke
-
-# Build the offline reproducible Node + shell profile and run live rootless Podman integration tests
-./profiles/node-shell/build-local-profile.sh
-cargo test -p mitibox-runtime --test podman_integration -- --ignored --test-threads=1 --nocapture
-```
-
-## Running Locally (Rootless Podman)
-
-Build the workspace and offline profile image, then pass the exact pinned `@sha256:` reference:
+Build the offline reproducible shell + Node profile locally (zero network pulls):
 
 ```bash
 PINNED="$(./profiles/node-shell/build-local-profile.sh | awk '/pinned:/ {print $2}')"
+echo "$PINNED"
+```
+
+For upstream digest-pinned builds, see [`profiles/node-shell/Containerfile`](profiles/node-shell/Containerfile). For offline project dependency preparation, see [`examples/offline-node-web/README.md`](examples/offline-node-web/README.md).
+
+---
+
+## Running Locally & Standalone CLI Workflow
+
+### 1. Start the Daemon (Rootless Podman)
+
+```bash
 cargo build --workspace
+PINNED="$(./profiles/node-shell/build-local-profile.sh | awk '/pinned:/ {print $2}')"
 ./target/debug/mitiboxd \
   --image "$PINNED" \
   --state-dir "$HOME/.local/share/mitibox" \
   --socket "$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock"
 ```
 
-See [docs/runtime-podman.md](docs/runtime-podman.md) for preflight requirements and the Linux
-writable storage budget design.
+### 2. Use the Standalone CLI (`mitibox`)
 
-## Running Locally (Fake Runtime)
+Inspect daemon health and capabilities:
 
-Start the daemon on a private Unix socket:
+```bash
+mitibox status
+mitibox capabilities
+```
+
+Create two independent copies of one local offline project (packed client-side into an immutable `mitibox.snapshot.v1` archive; **the source directory is never bind-mounted**):
+
+```bash
+# Option A: pack & import directly on `env create --from-dir`
+mitibox env create \
+  --from-dir ./examples/offline-node-web \
+  --name copy-a \
+  --service web:3000 \
+  --cpu-millicores 500 --memory-mib 128 --pids-max 64 --writable-disk-mib 64
+
+# Option B: import once and reuse the snapshot ID for additional copies
+SNAP_ID="$(mitibox snapshot import ./examples/offline-node-web --from-dir --json | jq -r .snapshot.snapshot_id)"
+mitibox env create --snapshot "$SNAP_ID" --name copy-b --service web:3000
+```
+
+Manage environment lifecycle:
+
+```bash
+mitibox env list
+mitibox env inspect <env_id>
+mitibox env start <env_id>
+mitibox env stop <env_id> --generation 1
+mitibox env resume <env_id>                           # starts a new run generation, retains files
+mitibox env delete <env_id> --confirm <env_id>        # requires stopped state + exact confirmation
+```
+
+Manage interactive container PTY shells (never falls back to a host shell):
+
+```bash
+mitibox shell open <env_id>                           # interactive PTY (press Ctrl-] to detach)
+mitibox shell open <env_id> --detach                  # create detached shell and print shell_id
+mitibox shell attach <env_id> <shell_id> --replay-bytes 8192
+mitibox shell attach <env_id> <shell_id> --read-only  # observe without writer conflict
+mitibox shell resize <env_id> <shell_id> --cols 120 --rows 40
+mitibox shell signal <env_id> <shell_id> interrupt    # interrupt | terminate | hangup
+mitibox shell detach <env_id> <shell_id>
+mitibox shell close <env_id> <shell_id>
+```
+
+Inspect and access private internal loopback services (**zero host TCP listeners or published ports**):
+
+```bash
+mitibox service list <env_id>
+mitibox service inspect <env_id> --name web
+mitibox service http <env_id> --name web --path /
+mitibox service http <env_id> --name web --method POST --path /echo --body 'hello'
+mitibox service ws <env_id> --name web --path /ws --send 'hello-ws'
+printf 'payload' | mitibox service connect <env_id> --port 3001
+```
+
+Every control-plane, inspect, HTTP, and WebSocket subcommand accepts `--json` for scripting and `--socket <path>` / `MITIBOX_SOCKET` to target a specific daemon socket. Run `mitibox --help`, `mitibox env --help`, `mitibox shell --help`, or `mitibox service --help` for full usage.
+
+### Running Against the Fake Runtime (No Podman Required)
 
 ```bash
 mkdir -m 0700 -p /tmp/mitibox-dev
 cargo run -p mitibox-daemon --bin mitiboxd -- --fake-runtime --socket /tmp/mitibox-dev/mitiboxd.sock
+cargo run -p mitibox-cli --bin mitibox -- --socket /tmp/mitibox-dev/mitiboxd.sock status
 ```
 
-Query status and capabilities from another terminal:
+---
+
+## Resource Limits, Data Lifetime & Recovery
+
+- **Per-environment resource limits** (`mitibox env create` flags, enforced by cgroup v2 and `mitibox-quotafs`):
+  - `--cpu-millicores` (`100..=16000`, default `1000`)
+  - `--memory-mib` (`64..=32768`, default `512`, swap disabled: `--memory-swap == --memory`)
+  - `--pids-max` (`16..=4096`, default `256`)
+  - `--writable-disk-mib` (`64..=65536`, default `2048`, exact combined cap across `--read-only` rootfs + bounded `/tmp`, `/run`, `/dev/shm` tmpfs + FUSE3-enforced persistent `/workspace`, `/home/mitibox`, `/data`)
+  - `--max-shells` (`1..=16`, default `4`), `--max-service-streams` (`1..=64`, default `16`)
+- **Host-wide capacity limits** (`mitiboxd` flags: `--max-running-envs`, `--max-total-cpu-millicores`, `--max-total-memory-mib`, `--max-total-pids`, `--max-total-writable-disk-mib`): reserved atomically before start and released only after verified container exit.
+- **Data lifetime**:
+  - Snapshots (`snap_*`) are immutable archives copied into private environment storage at creation time; original host source directories are never mounted or modified.
+  - Persistent directories (`/workspace`, `/home/mitibox`, `/data`) survive `env stop`, `env resume`, and `mitiboxd` restarts; ephemeral mounts (`/tmp`, `/run`, `/dev/shm`) reset on every new run generation.
+  - Only `mitibox env delete <env_id> --confirm <env_id>` on a `stopped` environment permanently removes its private storage (and never touches siblings or unrelated containers).
+- **Recovery & stale-attachment safety**:
+  - Client socket disconnects never stop running environments or container PTYs.
+  - `mitiboxd` persists lifecycle state atomically to `<state_dir>/daemon/state.json`. On graceful shutdown or crash restart, running containers and persistent `mitibox-quotafs` mounts stay alive and are reconciled and adopted on startup (daemon-held interactive PTY bridges close on daemon shutdown; detached session processes inside the container stay up).
+  - Stopping or resuming advances `run_generation` and immediately invalidates all prior shell and service attachments. Stale-generation requests are explicitly rejected with `stale_generation`, and lost/exited shells are reported explicitly (`shell_lost`) rather than silently replaced.
+  - Ambiguous ownership or tampered storage moves an environment to `uncertain { reason }`, blocks destructive operations, preserves unrelated containers untouched, and surfaces concrete recovery guidance in `mitibox env inspect <env_id>`.
+
+See [docs/runtime-podman.md](docs/runtime-podman.md) for the full runtime and recovery specification.
+
+---
+
+## Trusted-Development Boundary
+
+MitiBox is designed for **trusted local development workloads**:
+- Containers share the host Linux kernel; MitiBox is **not** a hostile-code VM or multi-tenant sandbox.
+- Missing isolation or quota controls prevent startup (`runtime_unavailable`) instead of falling back to host shell execution or host loopback networking.
+- Source trees, `$HOME`, host caches, Git checkouts, `podman.sock`, and SSH agent sockets are never mounted into containers.
+- `mitiboxd` and `mitibox` open **zero** inbound TCP listeners, publish **zero** host ports, and create **zero** public links.
+- MitiBox is standalone and independent of Kithyard: it has no Kithyard crate dependencies and does not implement remote access, agent scheduling, desktop streaming, or additional runtime backends.
+
+---
+
+## Downstream Client Packaging (No Relative Path Dependencies)
+
+Downstream Rust or non-Rust consumers must not depend on a sibling checkout path such as `path = "../mitibox/crates/mitibox-client"`. Build a reproducible local bundle (never published externally) with:
 
 ```bash
-cargo run -p mitibox-cli --bin mitibox -- --socket /tmp/mitibox-dev/mitiboxd.sock status
-cargo run -p mitibox-cli --bin mitibox -- --socket /tmp/mitibox-dev/mitiboxd.sock capabilities
+./scripts/package-client.sh
 ```
 
-## Boundaries
+This creates `dist/mitibox-client-v0.1.0/` containing:
+- `crates/mitibox-protocol-0.1.0.crate` and `crates/mitibox-client-0.1.0.crate` (verified to contain zero `path` dependencies)
+- `directory-source/` (unpacked Cargo directory-source entries with `.cargo-checksum.json` for offline pinning via `mitibox-client = "=0.1.0"`)
+- `fixtures/protocol/v1/` (versioned wire contract fixtures and `manifest.json`)
+- `SHA256SUMS`
 
-MitiBox targets trusted development workloads. Containers share the host kernel. Missing isolation controls must prevent startup rather than cause commands to run on the host.
+See [docs/api-v1.md](docs/api-v1.md#8-pinning-the-contract-from-a-downstream-client-without-a-sibling-checkout) for Cargo directory-source, pinned Git tag/rev, and fixture consumption recipes.
 
-MitiBox works independently of Kithyard. Kithyard or any other local consumer can pin `mitibox-client` or `mitibox-protocol` (see [docs/api-v1.md](docs/api-v1.md#8-pinning-the-contract-from-a-downstream-client-without-a-sibling-checkout)) without a sibling checkout. MitiBox does not manage agents, tasks, trading accounts, or remote device credentials.
+---
+
+## Focused Test Commands (Fake Runtime vs Live Rootless Podman)
+
+Fake-runtime tests and live rootless Podman tests are strictly separated. Missing Podman/cgroup/FUSE prerequisites are a reported gap when running the `--ignored` suites, never a silent pass. No shared-host load generation is included.
+
+### 1. Fake-Runtime & Unit Suites (Podman Not Required)
+
+```bash
+# Full non-ignored workspace suite (FakeRuntime, protocol, snapshot, daemon recovery, PTY, services, CLI)
+cargo test --workspace
+
+# Focused commands by concern:
+cargo test -p mitibox-protocol                                  # Wire framing, opaque IDs, version negotiation
+cargo test -p mitibox-runtime                                   # Snapshot bounds, quota tracker, netns/PTY unit tests
+cargo test -p mitibox-daemon --lib                              # Private Unix socket perms, SO_PEERCRED, state store
+cargo test -p mitibox-daemon --test protocol_fixtures           # Golden v1 fixtures & contract manifest
+cargo test -p mitibox-daemon --test lifecycle_recovery          # Durable transitions, capacity, crash reconciliation
+cargo test -p mitibox-daemon --test service_streams             # Private service streams, HTTP/WS, half-close, bounds
+cargo test -p mitibox-daemon --test shell_pty                   # Resumable PTYs, single-writer, replay, backpressure
+cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, errors
+cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check
+```
+
+### 2. Live Rootless Podman Suites (Requires Host Prerequisites & Pinned Profile Image)
+
+```bash
+# Build workspace binaries and offline pinned profile image first:
+./profiles/node-shell/build-local-profile.sh
+cargo build --workspace
+
+# Disposable standalone CLI end-to-end journey (two port-3000 copies, HTTP/WS, shells, restart, stale refusal, cleanup):
+cargo test -p mitibox-cli --test podman_e2e_journey -- --ignored --test-threads=1 --nocapture
+
+# Runtime rootless Podman integration suite (isolation, cgroup v2 + FUSE3 quota, crash recovery, PTYs, netns streams):
+cargo test -p mitibox-runtime --test podman_integration -- --ignored --test-threads=1 --nocapture
+```

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Minimal standalone CLI for the local MitiBox Unix-socket API."
+description = "Standalone CLI for the local MitiBox Unix-socket API."
 
 [[bin]]
 name = "mitibox"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
 mitibox-client.workspace = true
 mitibox-protocol.workspace = true
 mitibox-runtime.workspace = true
@@ -20,4 +21,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 mitibox-daemon.workspace = true
+sha2.workspace = true
+hex.workspace = true
 tempfile.workspace = true

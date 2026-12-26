@@ -634,3 +634,59 @@ async fn snapshot_upload_supports_multi_chunk_flow_control_and_explicit_cancella
 
     daemon.shutdown().await;
 }
+
+#[test]
+fn fixture_manifest_and_service_streams_contract_are_complete_and_valid() {
+    let manifest = load_fixture("manifest.json");
+    let proto_ver: ProtocolVersion =
+        serde_json::from_value(manifest["protocol_version"].clone()).unwrap();
+    assert_eq!(proto_ver, PROTOCOL_VERSION);
+    assert_eq!(
+        manifest["crate_version"].as_str().unwrap(),
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let caps: Vec<Capability> = manifest["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).unwrap())
+        .collect();
+    assert_eq!(caps.as_slice(), Capability::ALL);
+
+    for fname in manifest["fixtures"].as_array().unwrap() {
+        let f = fname.as_str().unwrap();
+        let loaded = load_fixture(f);
+        assert_eq!(
+            loaded["fixture_version"].as_str(),
+            Some("1.0"),
+            "fixture {f} must declare fixture_version 1.0"
+        );
+    }
+
+    let svc = load_fixture("service_streams.json");
+    let valid_req: OpenServiceStreamRequest =
+        serde_json::from_value(svc["valid_open_service_stream_request"].clone()).unwrap();
+    assert!(valid_req.validate().is_ok());
+
+    for field in svc["forbidden_upstream_fields"].as_array().unwrap() {
+        let f = field.as_str().unwrap();
+        let raw = format!(
+            r#"{{"env_id":"env_0123456789abcdef","expected_generation":1,"internal_port":3000,"{f}":"127.0.0.1"}}"#
+        );
+        assert!(
+            serde_json::from_str::<OpenServiceStreamRequest>(&raw).is_err(),
+            "forbidden upstream field '{f}' must fail strict deserialization"
+        );
+    }
+
+    for case in svc["invalid_targets"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let parsed: OpenServiceStreamRequest =
+            serde_json::from_str(case["payload"].as_str().unwrap()).unwrap();
+        assert!(
+            parsed.validate().is_err(),
+            "invalid service stream target '{name}' must fail validation"
+        );
+    }
+}

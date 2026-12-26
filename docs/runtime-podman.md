@@ -74,12 +74,25 @@ Every started environment enforces:
 
 MitiBox never falls back to a host shell, never persists terminal contents to disk, and keeps daemon-side rendering absent.
 
-### Ownership & Restart Survival
+### Ownership, Data Lifetime & Restart Recovery
 
 - Every container carries 6 private ownership labels: `mitibox.managed=true`, `mitibox.instance_id`, `mitibox.env_id`, `mitibox.generation`, `mitibox.ownership_token`, and `mitibox.owner_uid`. Adoption, stop, and cleanup require exact agreement across every label, container name, and container ID.
 - Private environment storage carries `.mitibox-owner.json` (`0600`) inside `<state_dir>/envs/<env_id>/` (outside `backing/`, so container processes cannot read or forge it). Inspection and deletion use `symlink_metadata` and `O_NOFOLLOW` so symlinks swapped into `envs/` are never followed or deleted.
-- `PodmanRuntime` reloads persisted snapshot metadata from `<state_dir>/snapshots/` on startup and intentionally does **not** kill running containers when dropped.
-- `mitibox-quotafs` runs with `--persist --pid-file <env_dir>/quotafs.meta.json` inside `setsid` and ignores `SIGPIPE` and stdin EOF so quota-enforced mounts stay healthy across daemon shutdown, crash, and restart. Post-restart shutdown verifies PID `starttime` ticks (`/proc/<pid>/stat`) and `/proc/<pid>/cmdline` before signaling.
+- **Data lifetime**:
+  - Original host project directories are packed client-side into immutable snapshots and are **never** bind-mounted into containers.
+  - Persistent directories (`/workspace`, `/home/mitibox`, `/data`) live under `<state_dir>/envs/<env_id>/backing/` behind `mitibox-quotafs` and survive `env stop`, `env resume`, and `mitiboxd` restarts.
+  - Ephemeral mounts (`/tmp`, `/run`, `/dev/shm`) are fresh bounded `tmpfs` instances on every new run generation.
+  - Only `mitibox env delete <env_id> --confirm <env_id>` on a verified `stopped` environment removes its private storage.
+- **Daemon restart & recovery**:
+  - `PodmanRuntime` reloads persisted snapshot metadata from `<state_dir>/snapshots/` on startup and intentionally does **not** kill running containers when `mitiboxd` exits.
+  - `mitibox-quotafs` runs with `--persist --pid-file <env_dir>/quotafs.meta.json` inside `setsid` and ignores `SIGPIPE` and stdin EOF so quota-enforced mounts stay healthy across daemon shutdown, crash, and restart. Post-restart shutdown verifies PID `starttime` ticks (`/proc/<pid>/stat`) and `/proc/<pid>/cmdline` before signaling.
+  - Graceful `mitiboxd` shutdown closes daemon-held interactive PTY bridges (`podman exec -it`) cleanly while leaving running containers (and any session-detached container processes) alive to be adopted on the next daemon startup.
+  - Client disconnect never stops running environments or container PTYs; stopping or resuming advances `run_generation` and refuses stale generation attachments (`stale_generation`).
+  - Ambiguous container ownership or tampered storage moves the environment to `uncertain { reason }`, blocks destructive operations, leaves unrelated containers untouched, and prints actionable recovery instructions in `mitibox env inspect <env_id>`.
+
+### Trusted-Development Boundary
+
+MitiBox targets **trusted local development** on Linux. Rootless containers share the host kernel and are **not** a hostile-code VM. Missing kernel, Podman, cgroup v2, FUSE, or pinned-image prerequisites fail preflight explicitly (`runtime_unavailable`) rather than falling back to host shells or host loopback networking.
 
 Opaque API IDs (`env_*`, `snap_*`, `svc_*`) never expose Podman container IDs, image digests, ownership tokens, or host storage paths over the Unix socket protocol.
 
@@ -136,14 +149,18 @@ cargo build --workspace
   --socket "$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock"
 ```
 
-Run unit tests (Podman not required):
+Run fake-runtime and unit tests (Podman not required):
 
 ```bash
 cargo test --workspace
 ```
 
-Run the live rootless Podman integration suite (requires the staged profile image built above):
+Run the live rootless Podman suites (requires host prerequisites and the staged profile image built above; missing prerequisites are a reported gap, not a pass):
 
 ```bash
+# Disposable standalone CLI end-to-end journey (two port-3000 copies, HTTP/WS, shells, restart, stale refusal, cleanup)
+cargo test -p mitibox-cli --test podman_e2e_journey -- --ignored --test-threads=1 --nocapture
+
+# Runtime rootless Podman integration suite (isolation, cgroup v2 + FUSE3 quota, crash recovery, PTYs, netns streams)
 cargo test -p mitibox-runtime --test podman_integration -- --ignored --test-threads=1 --nocapture
 ```

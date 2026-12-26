@@ -166,8 +166,20 @@ async fn main() -> ExitCode {
         handle.socket_path().display()
     );
 
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        eprintln!("warning: signal listener error: {err}");
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            if let Err(err) = res {
+                eprintln!("warning: signal listener error: {err}");
+            }
+        }
+        _ = async {
+            match sigterm.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {}
     }
 
     eprintln!("mitiboxd shutting down");

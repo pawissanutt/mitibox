@@ -209,9 +209,31 @@ MitiBox never accepts implicit host bind mounts. To create an environment, a cli
 
 ## 8. Pinning the Contract from a Downstream Client (Without a Sibling Checkout)
 
-Downstream Rust consumers (for example, a standalone tool or a Kithyard client adapter) must **not** depend on a sibling relative path such as `path = "../mitibox/crates/mitibox-client"`. Instead, pin the contract via one of these reproducible mechanisms:
+Downstream Rust consumers (for example, a standalone tool or a Kithyard client adapter) must **not** depend on a sibling relative path such as `path = "../mitibox/crates/mitibox-client"`. MitiBox is not published to crates.io in this release; instead, pin the contract locally via one of these reproducible mechanisms:
 
-1. **Pinned Git tag + commit revision (recommended for source builds)**:
+1. **Local versioned crate bundle & Cargo directory source (recommended for offline / standalone builds)**:
+   Generate the local bundle (never published externally):
+   ```bash
+   ./scripts/package-client.sh /path/to/mitibox-client-v0.1.0
+   ```
+   The script verifies that the packaged `mitibox-protocol-0.1.0.crate` and `mitibox-client-0.1.0.crate` manifests contain **zero** `path` dependencies, unpacks Cargo directory-source entries with `.cargo-checksum.json`, copies `fixtures/protocol/v1/`, and writes `SHA256SUMS`.
+
+   In a downstream Rust project, pin exact semver versions in `Cargo.toml` (with zero relative path dependency):
+   ```toml
+   [dependencies]
+   mitibox-client = "=0.1.0"
+   mitibox-protocol = "=0.1.0"
+   ```
+   and configure `.cargo/config.toml` to resolve from your local vendored directory source (combining `directory-source/` with your vendored third-party crates):
+   ```toml
+   [source.crates-io]
+   replace-with = "local-vendor"
+
+   [source.local-vendor]
+   directory = "/path/to/vendor-dir"
+   ```
+
+2. **Pinned Git tag + commit revision (for Git-backed source builds)**:
    ```toml
    [dependencies]
    mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
@@ -219,8 +241,5 @@ Downstream Rust consumers (for example, a standalone tool or a Kithyard client a
    ```
    Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.0`) are locked reproducibly.
 
-2. **Packaged crate artifacts / Cargo vendor directory (for offline or air-gapped builds)**:
-   - Run `cargo package -p mitibox-protocol` and `cargo package -p mitibox-client` (or vendor into a local Cargo registry / `[source.<name>]` directory) and reference the exact semver version (`mitibox-client = "=0.1.0"`) without any relative path dependency.
-
 3. **Language-agnostic contract pinning via golden fixtures**:
-   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`) and verify their framing and JSON serialization against `PROTOCOL_VERSION = 1.0`.
+   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.0`.

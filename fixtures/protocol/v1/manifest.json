@@ -1,0 +1,27 @@
+{
+  "contract_version": "1.0",
+  "protocol_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "crate_version": "0.1.0",
+  "crates": [
+    "mitibox-protocol",
+    "mitibox-client"
+  ],
+  "capabilities": [
+    "lifecycle_v1",
+    "snapshot_import_v1",
+    "shell_attach_v1",
+    "service_stream_v1",
+    "stream_cancellation_v1"
+  ],
+  "fixtures": [
+    "client_compatibility.json",
+    "version_mismatch.json",
+    "malformed_inputs.json",
+    "duplicate_requests.json",
+    "shell_pty_sessions.json",
+    "service_streams.json"
+  ]
+}
