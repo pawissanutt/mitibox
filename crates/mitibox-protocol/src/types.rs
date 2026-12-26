@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::ValidationError;
+use crate::error::{ApiError, ErrorCode, ValidationError};
 use crate::ids::{EnvironmentId, RunGeneration, SnapshotDigest, SnapshotId};
 use crate::version::ProtocolVersion;
 
@@ -440,6 +440,62 @@ pub enum ShellCloseReason {
     Cancelled,
 }
 
+impl ShellCloseReason {
+    pub const DETAIL_KEY: &'static str = "shell_close_reason";
+
+    /// Encode this close reason into a typed `ApiError` suitable for `Frame::stream_reset`.
+    pub fn to_api_error(&self) -> ApiError {
+        let err = match self {
+            Self::Exited { code } => ApiError::new(
+                ErrorCode::ShellUnavailable,
+                format!("shell exited with status {code}"),
+            )
+            .with_detail("exit_code", code.to_string()),
+            Self::Signaled { signal } => ApiError::new(
+                ErrorCode::ShellUnavailable,
+                format!("shell terminated by signal {signal}"),
+            )
+            .with_detail("signal", signal.to_string()),
+            Self::Detached => ApiError::new(ErrorCode::Cancelled, "shell attachment detached"),
+            Self::EnvironmentStopped => {
+                ApiError::new(ErrorCode::ShellUnavailable, "environment stopped")
+            }
+            Self::GenerationChanged => ApiError::new(
+                ErrorCode::StaleGeneration,
+                "environment run generation changed",
+            ),
+            Self::SlowReaderDropped => ApiError::new(
+                ErrorCode::ResourceLimitExceeded,
+                "slow shell reader dropped after exhausting flow-control window",
+            ),
+            Self::ShellLost => ApiError::new(
+                ErrorCode::ShellLost,
+                "interactive shell was lost unexpectedly",
+            ),
+            Self::Cancelled => ApiError::new(ErrorCode::Cancelled, "shell attachment cancelled"),
+        };
+        let encoded = serde_json::to_string(self).expect("ShellCloseReason serialization is infallible");
+        err.with_retryable(false)
+            .with_detail(Self::DETAIL_KEY, encoded)
+    }
+
+    /// Decode a `ShellCloseReason` from an `ApiError` carried on `Frame::stream_reset`.
+    pub fn from_api_error(err: &ApiError) -> Option<Self> {
+        if let Some(raw) = err.details.get(Self::DETAIL_KEY) {
+            if let Ok(reason) = serde_json::from_str::<Self>(raw) {
+                return Some(reason);
+            }
+        }
+        match err.code {
+            ErrorCode::ShellLost => Some(Self::ShellLost),
+            ErrorCode::StaleGeneration => Some(Self::GenerationChanged),
+            ErrorCode::ResourceLimitExceeded => Some(Self::SlowReaderDropped),
+            ErrorCode::Cancelled => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
 /// Validate an optional human-readable environment display name.
 pub fn validate_env_name(name: &str) -> Result<(), ValidationError> {
     if name.is_empty() || name.len() > 64 {
@@ -464,4 +520,61 @@ pub fn validate_env_name(name: &str) -> Result<(), ValidationError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{Frame, FrameLimits};
+
+    #[test]
+    fn shell_close_reason_round_trips_through_stream_reset_frame() {
+        let reasons = [
+            ShellCloseReason::Detached,
+            ShellCloseReason::Exited { code: 0 },
+            ShellCloseReason::Exited { code: 42 },
+            ShellCloseReason::Signaled { signal: 9 },
+            ShellCloseReason::Signaled { signal: 15 },
+            ShellCloseReason::EnvironmentStopped,
+            ShellCloseReason::GenerationChanged,
+            ShellCloseReason::SlowReaderDropped,
+            ShellCloseReason::ShellLost,
+            ShellCloseReason::Cancelled,
+        ];
+
+        for reason in reasons {
+            let api_err = reason.to_api_error();
+            assert!(!api_err.retryable);
+            let frame = Frame::stream_reset(7, Some(&api_err)).unwrap();
+            let wire = frame.encode().unwrap();
+            let (decoded_frame, _) = Frame::decode_slice(&wire, FrameLimits::default()).unwrap();
+            let decoded_err: ApiError = serde_json::from_slice(&decoded_frame.payload).unwrap();
+            assert_eq!(ShellCloseReason::from_api_error(&decoded_err), Some(reason));
+        }
+
+        // Fallback mapping when detail key is absent.
+        assert_eq!(
+            ShellCloseReason::from_api_error(&ApiError::new(ErrorCode::ShellLost, "lost")),
+            Some(ShellCloseReason::ShellLost)
+        );
+        assert_eq!(
+            ShellCloseReason::from_api_error(&ApiError::new(ErrorCode::StaleGeneration, "stale")),
+            Some(ShellCloseReason::GenerationChanged)
+        );
+        assert_eq!(
+            ShellCloseReason::from_api_error(&ApiError::new(
+                ErrorCode::ResourceLimitExceeded,
+                "slow"
+            )),
+            Some(ShellCloseReason::SlowReaderDropped)
+        );
+        assert_eq!(
+            ShellCloseReason::from_api_error(&ApiError::new(ErrorCode::Cancelled, "cancel")),
+            Some(ShellCloseReason::Cancelled)
+        );
+        assert_eq!(
+            ShellCloseReason::from_api_error(&ApiError::new(ErrorCode::Internal, "other")),
+            None
+        );
+    }
 }

@@ -8,6 +8,7 @@ pub mod fake;
 pub mod netns;
 pub mod ownership;
 pub mod podman;
+pub mod pty;
 pub mod quotafs;
 pub mod snapshot;
 
@@ -28,6 +29,7 @@ pub use podman::{
     PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, PreflightReport, StartFaultStage,
     WritableBudgetSplit,
 };
+pub use pty::{build_podman_exec_pty_args, PodmanPty, RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
 pub use snapshot::{
     compute_snapshot_digest, extract_validated_ustar_snapshot, pack_directory_snapshot,
     validate_ustar_snapshot, SnapshotEntryKind, UstarBuilder, ValidatedEntry, ValidatedSnapshot,

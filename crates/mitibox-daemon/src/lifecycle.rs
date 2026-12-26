@@ -18,14 +18,14 @@ use mitibox_protocol::{
     ApiError, Capability, CreateEnvironmentRequest, CreateEnvironmentResponse, DaemonStatus,
     DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentState,
     EnvironmentSummary, ErrorCode, ImportSnapshotResponse, OperationId, Response, RunGeneration,
-    ServiceInfo, ServiceStatus, PROTOCOL_VERSION,
+    ServiceInfo, ServiceStatus, ShellCloseReason, PROTOCOL_VERSION,
 };
 use mitibox_protocol::messages::LifecycleMutationResponse;
 use mitibox_runtime::{
     container_relates_to_env, ContainerRunState, ObservedContainer, RunOwnership, RuntimeAdapter,
     RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeShellHandle, StartContainerError,
-    StorageInspection, StorageOwnership, StorageToken,
+    RuntimeOpenShell, RuntimePty, RuntimeShellHandle, StartContainerError, StorageInspection,
+    StorageOwnership, StorageToken,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -34,6 +34,7 @@ use tokio::sync::{watch, Mutex};
 use crate::access::{AccessLease, AccessRegistry, InvalidationReason};
 use crate::capacity::{CapacityLedger, CapacityUsage, HostCapacityLimits};
 use crate::operations::{mark_replayed, OperationJournal};
+use crate::pty::{ShellLimits, ShellManager};
 use crate::services::{OpenedServiceStream, ServiceStreamLimiter};
 use crate::socket::{current_euid, SocketError};
 use crate::store::{
@@ -141,14 +142,22 @@ impl Drop for InFlightTicket {
     }
 }
 
+/// Verified authorization bundle returned before spawning or controlling a shell PTY.
+pub struct AuthorizedShellTarget {
+    pub ownership: RunOwnership,
+    pub max_shells: u16,
+    pub lease: AccessLease,
+}
+
 /// Coordinates durable state persistence, ownership verification, capacity reservation,
-/// active access invalidation, and startup crash reconciliation.
+/// active access invalidation, interactive PTY sessions, and startup crash reconciliation.
 pub struct LifecycleManager {
     daemon_version: String,
     instance_id: RuntimeInstanceId,
     runtime: Arc<dyn RuntimeAdapter>,
     access: Arc<AccessRegistry>,
     service_streams: Arc<ServiceStreamLimiter>,
+    shells: Arc<ShellManager>,
     core: Mutex<DaemonCore>,
 }
 
@@ -159,6 +168,26 @@ impl LifecycleManager {
         host_capacity: HostCapacityLimits,
         max_journal_entries: usize,
         max_total_service_streams: usize,
+        runtime: Arc<dyn RuntimeAdapter>,
+    ) -> Result<Self, DaemonError> {
+        Self::open_with_shell_limits(
+            daemon_version,
+            state_dir,
+            host_capacity,
+            max_journal_entries,
+            max_total_service_streams,
+            ShellLimits::default(),
+            runtime,
+        )
+    }
+
+    pub fn open_with_shell_limits(
+        daemon_version: String,
+        state_dir: Option<&Path>,
+        host_capacity: HostCapacityLimits,
+        max_journal_entries: usize,
+        max_total_service_streams: usize,
+        shell_limits: ShellLimits,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Result<Self, DaemonError> {
         let (store, persisted) = match state_dir {
@@ -174,6 +203,7 @@ impl LifecycleManager {
             runtime,
             access: Arc::new(AccessRegistry::new()),
             service_streams: Arc::new(ServiceStreamLimiter::new(max_total_service_streams)),
+            shells: ShellManager::new(shell_limits),
             core: Mutex::new(DaemonCore {
                 store,
                 persisted,
@@ -190,8 +220,31 @@ impl LifecycleManager {
         &self.runtime
     }
 
+    pub fn shells(&self) -> &Arc<ShellManager> {
+        &self.shells
+    }
+
     pub fn instance_id(&self) -> &RuntimeInstanceId {
         &self.instance_id
+    }
+
+    /// Close all active daemon PTY bridges during graceful daemon shutdown while leaving running
+    /// containers alive.
+    pub async fn shutdown(&self) {
+        let ptys = self.shells.shutdown_all();
+        Self::close_ptys_blocking(ptys).await;
+    }
+
+    async fn close_ptys_blocking(ptys: Vec<Arc<dyn RuntimePty>>) {
+        if ptys.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for pty in ptys {
+                let _ = pty.close();
+            }
+        })
+        .await;
     }
 
     pub async fn reserved_capacity(&self) -> CapacityUsage {
@@ -708,21 +761,27 @@ impl LifecycleManager {
         let detail = rec.to_detail();
         self.access
             .invalidate_all_for_env(&env_id, InvalidationReason::EnvironmentStopped);
-        let mut core = self.core.lock().await;
-        core.capacity.release(&env_id);
-        core.persisted.environments.insert(env_id, rec);
-        if let Some(op) = pending_op {
-            if op.kind == PendingOpKind::Stop {
-                core.journal.record(
-                    op.operation_id,
-                    op.fingerprint,
-                    Response::StopEnvironment(LifecycleMutationResponse {
-                        environment: detail,
-                        replayed: false,
-                    }),
-                );
+        let removed_ptys = self
+            .shells
+            .invalidate_all_for_env(&env_id, ShellCloseReason::EnvironmentStopped);
+        {
+            let mut core = self.core.lock().await;
+            core.capacity.release(&env_id);
+            core.persisted.environments.insert(env_id, rec);
+            if let Some(op) = pending_op {
+                if op.kind == PendingOpKind::Stop {
+                    core.journal.record(
+                        op.operation_id,
+                        op.fingerprint,
+                        Response::StopEnvironment(LifecycleMutationResponse {
+                            environment: detail,
+                            replayed: false,
+                        }),
+                    );
+                }
             }
         }
+        Self::close_ptys_blocking(removed_ptys).await;
     }
 
     async fn finish_reconciled_delete(&self, mut rec: PersistedEnvRecord) {
@@ -730,22 +789,28 @@ impl LifecycleManager {
         let pending_op = rec.pending_operation.take();
         self.access
             .invalidate_all_for_env(&env_id, InvalidationReason::EnvironmentDeleted);
-        let mut core = self.core.lock().await;
-        core.capacity.release(&env_id);
-        core.persisted.environments.remove(&env_id);
-        if let Some(op) = pending_op {
-            if op.kind == PendingOpKind::Delete {
-                core.journal.record(
-                    op.operation_id,
-                    op.fingerprint,
-                    Response::DeleteEnvironment(DeleteEnvironmentResponse {
-                        env_id,
-                        deleted: true,
-                        replayed: false,
-                    }),
-                );
+        let removed_ptys = self
+            .shells
+            .invalidate_all_for_env(&env_id, ShellCloseReason::EnvironmentStopped);
+        {
+            let mut core = self.core.lock().await;
+            core.capacity.release(&env_id);
+            core.persisted.environments.remove(&env_id);
+            if let Some(op) = pending_op {
+                if op.kind == PendingOpKind::Delete {
+                    core.journal.record(
+                        op.operation_id,
+                        op.fingerprint,
+                        Response::DeleteEnvironment(DeleteEnvironmentResponse {
+                            env_id,
+                            deleted: true,
+                            replayed: false,
+                        }),
+                    );
+                }
             }
         }
+        Self::close_ptys_blocking(removed_ptys).await;
     }
 
     async fn mark_uncertain(
@@ -1108,6 +1173,7 @@ impl LifecycleManager {
                 )
             })?;
         detail.active_service_streams = self.service_streams.active_count_for_env(env_id);
+        detail.active_shells = self.shells.active_shell_count(env_id);
         Ok(detail)
     }
 
@@ -1434,9 +1500,15 @@ impl LifecycleManager {
             (action, current_gen)
         };
 
-        // Invalidate active access immediately BEFORE terminating the container process tree.
+        // Invalidate active access and interactive shells immediately BEFORE terminating the
+        // container process tree.
         self.access
             .invalidate(&env_id, current_gen, InvalidationReason::EnvironmentStopped);
+        let removed_ptys = self.shells.invalidate_env_generation(
+            &env_id,
+            current_gen,
+            ShellCloseReason::EnvironmentStopped,
+        );
 
         let stop_res = match action {
             StopAction::StopOwned(run) => {
@@ -1451,6 +1523,7 @@ impl LifecycleManager {
                     .filter(|c| container_relates_to_env(&eid, None, c))
                     .collect();
                 if !related.is_empty() {
+                    Self::close_ptys_blocking(removed_ptys).await;
                     let recovery = UncertainKind::AmbiguousOwnership.recovery_hint();
                     let mut core = self.core.lock().await;
                     if let Some(rec) = core.persisted.environments.get_mut(&env_id) {
@@ -1476,6 +1549,8 @@ impl LifecycleManager {
                     .await
             }
         };
+
+        Self::close_ptys_blocking(removed_ptys).await;
 
         match stop_res {
             Ok(()) => {
@@ -1739,6 +1814,10 @@ impl LifecycleManager {
             Ok(()) => {
                 self.access
                     .invalidate_all_for_env(&env_id, InvalidationReason::EnvironmentDeleted);
+                let removed_ptys = self
+                    .shells
+                    .invalidate_all_for_env(&env_id, ShellCloseReason::EnvironmentStopped);
+                Self::close_ptys_blocking(removed_ptys).await;
                 let mut core = self.core.lock().await;
                 core.capacity.release(&env_id);
                 core.persisted.environments.remove(&env_id);
@@ -1865,6 +1944,69 @@ impl LifecycleManager {
                 }
             })
             .collect())
+    }
+
+    pub async fn authorize_shell_target(
+        &self,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+    ) -> Result<AuthorizedShellTarget, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::ShellAttachV1) {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::ShellAttachV1)
+                .unwrap_or("shell attach not supported");
+            return Err(ApiError::unsupported_capability(
+                Capability::ShellAttachV1,
+                reason,
+            ));
+        }
+
+        let core = self.core.lock().await;
+        let rec = core.persisted.environments.get(env_id).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!("environment '{env_id}' was not found"),
+            )
+        })?;
+        if expected_generation != rec.run_generation {
+            return Err(ApiError::new(
+                ErrorCode::StaleGeneration,
+                format!(
+                    "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                    rec.run_generation
+                ),
+            )
+            .with_detail("expected_generation", expected_generation.to_string())
+            .with_detail("current_generation", rec.run_generation.to_string()));
+        }
+        if rec.state != EnvironmentState::Running {
+            return Err(ApiError::new(
+                ErrorCode::ShellUnavailable,
+                format!("environment '{env_id}' is not running"),
+            ));
+        }
+        let ownership = rec.active_run.clone().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ShellUnavailable,
+                format!("environment '{env_id}' is missing active run ownership"),
+            )
+        })?;
+        let lease = self
+            .access
+            .subscribe(env_id, expected_generation)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ShellUnavailable,
+                    format!("environment '{env_id}' generation {expected_generation} is not active"),
+                )
+            })?;
+        Ok(AuthorizedShellTarget {
+            ownership,
+            max_shells: rec.resources.max_shells,
+            lease,
+        })
     }
 
     pub async fn open_shell(&self, req: RuntimeOpenShell) -> Result<RuntimeShellHandle, ApiError> {

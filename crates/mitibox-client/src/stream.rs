@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mitibox_protocol::{
-    ApiError, EnvironmentId, ErrorCode, Frame, FrameType, Response, RunGeneration, ServiceStreamId,
+    ApiError, EnvironmentId, ErrorCode, Frame, FrameType, Request, RequestEnvelope, Response,
+    RunGeneration, ServiceStreamId,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -101,6 +102,7 @@ impl ConnState {
 
 pub(crate) struct ClientConn {
     pub(crate) writer_tx: mpsc::Sender<Frame>,
+    pub(crate) next_request_id: AtomicU64,
     pub(crate) state: StdMutex<ConnState>,
     pub(crate) max_chunk_bytes: usize,
     pub(crate) reader_task: StdMutex<Option<JoinHandle<()>>>,
@@ -181,6 +183,75 @@ impl ClientConn {
         let mut guard = self.state.lock().expect("client conn state lock");
         guard.streams.remove(&stream_id);
         guard.pending_stream_inits.remove(&stream_id);
+    }
+
+    pub(crate) async fn send_frame(&self, frame: Frame) -> Result<(), ClientError> {
+        self.writer_tx
+            .send(frame)
+            .await
+            .map_err(|_| ClientError::ConnectionClosed)
+    }
+
+    pub(crate) fn try_send_frame(&self, frame: Frame) {
+        let _ = self.write_tx_try_send(frame);
+    }
+
+    fn write_tx_try_send(&self, frame: Frame) -> Result<(), mpsc::error::TrySendError<Frame>> {
+        self.writer_tx.try_send(frame)
+    }
+
+    pub(crate) async fn send_request(
+        &self,
+        request: Request,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<Result<Response, ClientError>>), ClientError> {
+        let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = self.state.lock().expect("client conn state lock");
+            if guard.closed_err.is_some() {
+                return Err(ClientError::ConnectionClosed);
+            }
+            guard.pending_rpcs.insert(req_id, tx);
+        }
+        let envelope = RequestEnvelope {
+            request_id: req_id,
+            request,
+        };
+        let frame = match Frame::control_json(&envelope) {
+            Ok(f) => f,
+            Err(err) => {
+                self.remove_pending_rpc(req_id);
+                return Err(ClientError::Frame(err));
+            }
+        };
+        if self.writer_tx.send(frame).await.is_err() {
+            self.remove_pending_rpc(req_id);
+            return Err(ClientError::ConnectionClosed);
+        }
+        Ok((req_id, rx))
+    }
+
+    pub(crate) fn remove_pending_rpc(&self, req_id: u64) {
+        self.state
+            .lock()
+            .expect("client conn state lock")
+            .pending_rpcs
+            .remove(&req_id);
+    }
+
+    pub(crate) fn take_stream_init(&self, stream_id: u32) -> Option<StreamInit> {
+        self.state
+            .lock()
+            .expect("client conn state lock")
+            .pending_stream_inits
+            .remove(&stream_id)
+    }
+
+    pub(crate) async fn rpc(&self, request: Request) -> Result<Response, ClientError> {
+        let (req_id, mut rx) = self.send_request(request).await?;
+        let res = rx.recv().await.unwrap_or(Err(ClientError::ConnectionClosed));
+        self.remove_pending_rpc(req_id);
+        res
     }
 }
 

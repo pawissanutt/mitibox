@@ -1,0 +1,35 @@
+{
+  "fixture_version": "1.0",
+  "description": "Deterministic test vectors for resumable interactive container PTY sessions (shell_attach_v1).",
+  "utf8_samples": [
+    "café 🚀 日本語",
+    "αβγδ-€-𝄞-naïve"
+  ],
+  "secret_sentinel": "MITIBOX_SECRET_TERMINAL_ONLY_9f3c7e2a1b4d8e6f",
+  "forbidden_wire_substrings": [
+    "container_id",
+    "ownership_token",
+    "storage_token",
+    "/var/run/podman",
+    "podman.sock",
+    "bind_mount"
+  ],
+  "invalid_dimensions": [
+    { "cols": 0, "rows": 24, "expected_error_code": "invalid_request" },
+    { "cols": 80, "rows": 0, "expected_error_code": "invalid_request" },
+    { "cols": 1001, "rows": 24, "expected_error_code": "invalid_request" },
+    { "cols": 80, "rows": 501, "expected_error_code": "invalid_request" }
+  ],
+  "expected_error_codes": {
+    "writer_conflict": "writer_conflict",
+    "stale_generation": "stale_generation",
+    "shell_unavailable": "shell_unavailable",
+    "shell_lost": "shell_lost",
+    "resource_limit_exceeded": "resource_limit_exceeded",
+    "not_found": "not_found"
+  },
+  "replay_limits": {
+    "small_buffer_bytes": 1024,
+    "flood_bytes": 4096
+  }
+}

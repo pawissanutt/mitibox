@@ -10,6 +10,7 @@ pub mod access;
 pub mod capacity;
 pub mod lifecycle;
 pub mod operations;
+pub mod pty;
 pub mod server;
 pub mod services;
 pub mod socket;
@@ -17,7 +18,8 @@ pub mod store;
 
 pub use access::{AccessLease, AccessRegistry, InvalidationReason};
 pub use capacity::{CapacityLedger, CapacityUsage, HostCapacityLimits};
-pub use lifecycle::{DaemonError, LifecycleManager};
+pub use lifecycle::{AuthorizedShellTarget, DaemonError, LifecycleManager};
+pub use pty::{ShellLimits, ShellManager};
 pub use server::{DaemonConfig, DaemonHandle, MitiBoxDaemon};
 pub use services::{OpenedServiceStream, ServiceStreamLimiter, ServiceStreamPermit};
 pub use socket::{

@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,7 @@ use crate::ownership::{
     generate_random_hex_16, ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId,
     StorageInspection, StorageOwnership, StorageToken,
 };
+use crate::pty::{PodmanPty, RuntimePty, RuntimeSpawnPty};
 use crate::quotafs::{read_proc_starttime, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
 use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot};
 
@@ -1247,6 +1248,7 @@ impl PodmanRuntime {
         set.insert(Capability::LifecycleV1);
         set.insert(Capability::SnapshotImportV1);
         set.insert(Capability::ServiceStreamV1);
+        set.insert(Capability::ShellAttachV1);
         set.insert(Capability::StreamCancellationV1);
         set
     }
@@ -2624,8 +2626,51 @@ impl RuntimeAdapter for PodmanRuntime {
     }
 
     fn open_shell(&self, _req: RuntimeOpenShell) -> Result<RuntimeShellHandle, ApiError> {
+        Err(ApiError::new(
+            ErrorCode::UnsupportedCapability,
+            "use RuntimeAdapter::spawn_pty via daemon ShellManager",
+        ))
+    }
+
+    fn spawn_pty(&self, req: RuntimeSpawnPty) -> Result<Arc<dyn RuntimePty>, ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        unreachable!("shell_attach_v1 is unsupported in T-2743")
+        let target = req
+            .ownership
+            .container_id
+            .as_deref()
+            .unwrap_or(req.ownership.container_name.as_str());
+        let observed = self
+            .inspect_container_exact(
+                target,
+                req.ownership.container_id.as_deref(),
+                Some(req.ownership.container_name.as_str()),
+            )?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ShellUnavailable,
+                    "running container was not found for shell attach",
+                )
+            })?;
+        if !req.ownership.matches(&observed) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to attach shell to container with mismatched ownership",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if observed.state != ContainerRunState::Running {
+            return Err(ApiError::new(
+                ErrorCode::ShellUnavailable,
+                "container is not running",
+            ));
+        }
+        let pty = PodmanPty::spawn(
+            &self.config.podman_bin,
+            &observed.container_id,
+            req.cols,
+            req.rows,
+        )?;
+        Ok(Arc::new(pty))
     }
 
     fn resize_shell(

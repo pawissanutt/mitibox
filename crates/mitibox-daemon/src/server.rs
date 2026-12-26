@@ -9,12 +9,13 @@ use mitibox_protocol::messages::{ImportSnapshotUploadReady, ResponseOutcome};
 use mitibox_protocol::{
     negotiate_version, ApiError, CancelOperationResponse, Capability, EnvironmentId, ErrorCode,
     Frame, FrameLimits, FrameType, ImportSnapshotRequest, OpenServiceStreamRequest,
-    OpenServiceStreamResponse, Request, RequestEnvelope, Response, ResponseEnvelope, RunGeneration,
-    ServerHello, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
+    OpenServiceStreamResponse, OpenShellRequest, OpenShellResponse, Request, RequestEnvelope,
+    Response, ResponseEnvelope, RunGeneration, ServerHello, ShellCloseReason, ShellId, ShellMode,
+    ShellSignal, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
 };
 use mitibox_runtime::{
     RuntimeAdapter, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
-    RuntimeOpenShell,
+    RuntimeSpawnPty,
 };
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
@@ -24,11 +25,13 @@ use tokio::time::timeout;
 use crate::access::AccessLease;
 use crate::capacity::{CapacityUsage, HostCapacityLimits};
 use crate::lifecycle::{DaemonError, LifecycleManager};
+use crate::pty::{AttachedShell, AttachmentItem, ShellLimits};
 use crate::services::{run_service_stream_bridge, InboundStreamMsg, ServiceStreamIngress};
 use crate::socket::{current_euid, verify_peer_uid, PrivateUnixSocket};
 
 const RECENTLY_CLOSED_CAP: usize = 256;
 const WRITER_QUEUE_CAP: usize = 256;
+const MAX_OUTBOUND_SHELL_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration for `MitiBoxDaemon`.
 #[derive(Debug, Clone)]
@@ -37,6 +40,7 @@ pub struct DaemonConfig {
     pub daemon_version: String,
     pub max_connections: usize,
     pub max_total_service_streams: usize,
+    pub shell_limits: ShellLimits,
     pub handshake_timeout: Duration,
     pub max_operation_journal_entries: usize,
     /// Optional private `0700` state directory for durable daemon state.
@@ -55,6 +59,7 @@ impl DaemonConfig {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             max_connections: 64,
             max_total_service_streams: 256,
+            shell_limits: ShellLimits::default(),
             handshake_timeout: Duration::from_secs(5),
             max_operation_journal_entries: 4_096,
             state_dir: None,
@@ -104,6 +109,7 @@ impl DaemonHandle {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.join_handle.await;
+        self.lifecycle.shutdown().await;
         drop(self.lifecycle);
     }
 }
@@ -113,6 +119,7 @@ struct SharedState {
     handshake_timeout: Duration,
     lifecycle: Arc<LifecycleManager>,
     connection_permits: Arc<Semaphore>,
+    next_conn_id: AtomicU64,
 }
 
 /// Local Unix-socket daemon speaking the versioned MitiBox protocol.
@@ -132,12 +139,13 @@ impl MitiBoxDaemon {
             .clone()
             .or_else(|| runtime.state_dir().map(PathBuf::from));
         let daemon_version = config.daemon_version.clone();
-        let lifecycle = Arc::new(LifecycleManager::open(
+        let lifecycle = Arc::new(LifecycleManager::open_with_shell_limits(
             daemon_version,
             effective_state_dir.as_deref(),
             config.host_capacity,
             config.max_operation_journal_entries,
             config.max_total_service_streams,
+            config.shell_limits,
             runtime,
         )?);
 
@@ -152,6 +160,7 @@ impl MitiBoxDaemon {
             handshake_timeout: config.handshake_timeout,
             lifecycle: lifecycle.clone(),
             connection_permits: Arc::new(Semaphore::new(config.max_connections.max(1))),
+            next_conn_id: AtomicU64::new(1),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -206,9 +215,33 @@ struct UploadIngress {
     client_half_closed: bool,
 }
 
+struct ShellStreamIngress {
+    env_id: EnvironmentId,
+    generation: RunGeneration,
+    shell_id: ShellId,
+    attachment_id: u64,
+    mode: ShellMode,
+    inbound_window: Arc<AtomicU64>,
+    outbound_window: Arc<AtomicU64>,
+    outbound_window_notify: Arc<Notify>,
+    input_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    pump_handle: JoinHandle<()>,
+    input_handle: Option<JoinHandle<()>>,
+}
+
+impl ShellStreamIngress {
+    fn abort_tasks(self) {
+        self.pump_handle.abort();
+        if let Some(h) = self.input_handle {
+            h.abort();
+        }
+    }
+}
+
 enum ActiveConnStream {
     Service(ServiceStreamIngress),
     Upload(UploadIngress),
+    Shell(ShellStreamIngress),
 }
 
 #[derive(Default)]
@@ -413,11 +446,34 @@ async fn handle_connection(
         }
     }
 
-    // 3. Split socket for multiplexed control RPCs, snapshot uploads, and service streams.
+    // 3. Split socket for multiplexed control RPCs, snapshot uploads, service streams, and shells.
+    // Control frames (RPC responses, StreamReset, StreamWindowUpdate) have strict priority over
+    // bulk stream data so PTY bursts cannot head-of-line block control or invalidation signals.
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let default_window_bytes = rt_limits.default_stream_window_bytes.max(1024);
     let (mut read_half, mut write_half) = stream.into_split();
-    let (writer_tx, mut writer_rx) = mpsc::channel::<Frame>(WRITER_QUEUE_CAP);
+    let (control_tx, mut control_rx) = mpsc::channel::<Frame>(WRITER_QUEUE_CAP);
+    let (data_tx, mut data_rx) = mpsc::channel::<Frame>(WRITER_QUEUE_CAP);
+    let writer_tx = control_tx.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = writer_rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                maybe_ctrl = control_rx.recv() => match maybe_ctrl {
+                    Some(f) => f,
+                    None => match data_rx.recv().await {
+                        Some(f) => f,
+                        None => break,
+                    },
+                },
+                maybe_data = data_rx.recv() => match maybe_data {
+                    Some(f) => f,
+                    None => match control_rx.recv().await {
+                        Some(f) => f,
+                        None => break,
+                    },
+                },
+            };
             if write_frame(&mut write_half, &frame).await.is_err() {
                 break;
             }
@@ -446,9 +502,17 @@ async fn handle_connection(
         };
 
         if frame.stream_id != CONTROL_STREAM_ID {
-            if let Some(err) = route_stream_frame(&conn_streams, frame) {
-                fatal_err = Some(err);
-                break;
+            match route_stream_frame(&state, &conn_streams, frame) {
+                RouteOutcome::Ok => {}
+                RouteOutcome::SendControl(ctrl_frame) => {
+                    if control_tx.send(ctrl_frame).await.is_err() {
+                        break;
+                    }
+                }
+                RouteOutcome::Fatal(err) => {
+                    fatal_err = Some(err);
+                    break;
+                }
             }
             continue;
         }
@@ -511,7 +575,8 @@ async fn handle_connection(
             }
             Request::OpenServiceStream(req) => {
                 if handle_open_service_stream_mux(
-                    &writer_tx,
+                    &control_tx,
+                    &data_tx,
                     &state,
                     &conn_streams,
                     &mut stream_tasks,
@@ -524,6 +589,118 @@ async fn handle_connection(
                 .await
                 .is_err()
                 {
+                    break;
+                }
+            }
+            Request::OpenShell(req) => {
+                if handle_open_shell_mux(
+                    conn_id,
+                    &control_tx,
+                    &data_tx,
+                    &state,
+                    &conn_streams,
+                    env.request_id,
+                    req,
+                    frame_limits,
+                    max_streams_per_conn,
+                    default_window_bytes,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            Request::ResizeShell {
+                env_id,
+                expected_generation,
+                shell_id,
+                cols,
+                rows,
+            } => {
+                let res = handle_resize_shell(
+                    conn_id,
+                    &state,
+                    &env_id,
+                    expected_generation,
+                    &shell_id,
+                    cols,
+                    rows,
+                )
+                .await;
+                let send_res = match res {
+                    Ok(resp) => queue_ok(&control_tx, env.request_id, resp).await,
+                    Err(err) => queue_error(&control_tx, env.request_id, err).await,
+                };
+                if send_res.is_err() {
+                    break;
+                }
+            }
+            Request::SignalShell {
+                env_id,
+                expected_generation,
+                shell_id,
+                signal,
+            } => {
+                let res = handle_signal_shell(
+                    conn_id,
+                    &state,
+                    &env_id,
+                    expected_generation,
+                    &shell_id,
+                    signal,
+                )
+                .await;
+                let send_res = match res {
+                    Ok(resp) => queue_ok(&control_tx, env.request_id, resp).await,
+                    Err(err) => queue_error(&control_tx, env.request_id, err).await,
+                };
+                if send_res.is_err() {
+                    break;
+                }
+            }
+            Request::DetachShell {
+                env_id,
+                expected_generation,
+                shell_id,
+            } => {
+                let res = handle_detach_shell(
+                    conn_id,
+                    &state,
+                    &control_tx,
+                    &conn_streams,
+                    &env_id,
+                    expected_generation,
+                    &shell_id,
+                )
+                .await;
+                let send_res = match res {
+                    Ok(resp) => queue_ok(&control_tx, env.request_id, resp).await,
+                    Err(err) => queue_error(&control_tx, env.request_id, err).await,
+                };
+                if send_res.is_err() {
+                    break;
+                }
+            }
+            Request::CloseShell {
+                env_id,
+                expected_generation,
+                shell_id,
+            } => {
+                let res = handle_close_shell(
+                    conn_id,
+                    &state,
+                    &conn_streams,
+                    &env_id,
+                    expected_generation,
+                    &shell_id,
+                )
+                .await;
+                let send_res = match res {
+                    Ok(resp) => queue_ok(&control_tx, env.request_id, resp).await,
+                    Err(err) => queue_error(&control_tx, env.request_id, err).await,
+                };
+                if send_res.is_err() {
                     break;
                 }
             }
@@ -562,13 +739,35 @@ async fn handle_connection(
 
     // Abort connection-scoped stream tasks first so all container sockets and permits release
     // immediately without stopping running environments.
+    let remaining_shells: Vec<ShellStreamIngress> = {
+        let mut guard = conn_streams.lock().expect("connection streams lock");
+        let shell_ids: Vec<u32> = guard
+            .active
+            .iter()
+            .filter_map(|(&id, entry)| matches!(entry, ActiveConnStream::Shell(_)).then_some(id))
+            .collect();
+        shell_ids
+            .into_iter()
+            .filter_map(|id| match guard.active.remove(&id) {
+                Some(ActiveConnStream::Shell(s)) => Some(s),
+                _ => None,
+            })
+            .collect()
+    };
+    for shell in remaining_shells {
+        shell.abort_tasks();
+    }
+    state.lifecycle.shells().detach_all_for_connection(conn_id);
+
     stream_tasks.abort_all();
     while stream_tasks.join_next().await.is_some() {}
 
     if let Some(err) = fatal_err {
-        let _ = queue_error(&writer_tx, 0, err).await;
+        let _ = queue_error(&control_tx, 0, err).await;
     }
+    drop(control_tx);
     drop(writer_tx);
+    drop(data_tx);
     let _ = timeout(Duration::from_secs(2), writer_task).await;
 }
 
@@ -601,14 +800,24 @@ fn atomic_try_add_bounded(target: &AtomicU64, amount: u64, max: u64) -> bool {
     }
 }
 
-fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Frame) -> Option<ApiError> {
+enum RouteOutcome {
+    Ok,
+    SendControl(Frame),
+    Fatal(ApiError),
+}
+
+fn route_stream_frame(
+    state: &Arc<SharedState>,
+    conn_streams: &Arc<StdMutex<ConnectionStreams>>,
+    frame: Frame,
+) -> RouteOutcome {
     let mut guard = conn_streams.lock().expect("connection streams lock");
     let stream_id = frame.stream_id;
     let Some(entry) = guard.active.get_mut(&stream_id) else {
         if guard.is_recently_closed(stream_id) {
-            return None;
+            return RouteOutcome::Ok;
         }
-        return Some(ApiError::new(
+        return RouteOutcome::Fatal(ApiError::new(
             ErrorCode::MalformedFrame,
             format!("received frame for unknown stream {stream_id}"),
         ));
@@ -618,14 +827,14 @@ fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Fr
         ActiveConnStream::Service(ingress) => match frame.frame_type {
             FrameType::StreamData => {
                 if ingress.client_half_closed {
-                    return Some(ApiError::new(
+                    return RouteOutcome::Fatal(ApiError::new(
                         ErrorCode::MalformedFrame,
                         "client sent StreamData after StreamHalfClose",
                     ));
                 }
                 let chunk_len = frame.payload.len() as u64;
                 if !atomic_try_sub(&ingress.recv_window, chunk_len) {
-                    return Some(ApiError::new(
+                    return RouteOutcome::Fatal(ApiError::new(
                         ErrorCode::MalformedFrame,
                         "client exceeded stream flow-control window",
                     ));
@@ -633,35 +842,35 @@ fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Fr
                 let _ = ingress
                     .inbound_tx
                     .send(InboundStreamMsg::Data(frame.payload));
-                None
+                RouteOutcome::Ok
             }
             FrameType::StreamHalfClose => {
                 if !ingress.client_half_closed {
                     ingress.client_half_closed = true;
                     let _ = ingress.inbound_tx.send(InboundStreamMsg::HalfClose);
                 }
-                None
+                RouteOutcome::Ok
             }
             FrameType::StreamReset => {
                 let _ = ingress.inbound_tx.send(InboundStreamMsg::Reset);
                 guard.mark_closed(stream_id);
-                None
+                RouteOutcome::Ok
             }
             FrameType::StreamWindowUpdate => {
                 let credit = match frame.window_credit() {
                     Ok(c) => c as u64,
-                    Err(err) => return Some(err.to_api_error()),
+                    Err(err) => return RouteOutcome::Fatal(err.to_api_error()),
                 };
                 if !atomic_try_add_bounded(&ingress.send_window, credit, i64::MAX as u64) {
-                    return Some(ApiError::new(
+                    return RouteOutcome::Fatal(ApiError::new(
                         ErrorCode::MalformedFrame,
                         "stream flow-control window overflow",
                     ));
                 }
                 ingress.send_window_notify.notify_one();
-                None
+                RouteOutcome::Ok
             }
-            other => Some(ApiError::new(
+            other => RouteOutcome::Fatal(ApiError::new(
                 ErrorCode::MalformedFrame,
                 format!("unexpected frame type {other:?} on service stream {stream_id}"),
             )),
@@ -669,14 +878,14 @@ fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Fr
         ActiveConnStream::Upload(ingress) => match frame.frame_type {
             FrameType::StreamData => {
                 if ingress.client_half_closed {
-                    return Some(ApiError::new(
+                    return RouteOutcome::Fatal(ApiError::new(
                         ErrorCode::MalformedFrame,
                         "client sent StreamData after StreamHalfClose on upload",
                     ));
                 }
                 let chunk_len = frame.payload.len() as u64;
                 if !atomic_try_sub(&ingress.recv_window, chunk_len) {
-                    return Some(ApiError::new(
+                    return RouteOutcome::Fatal(ApiError::new(
                         ErrorCode::MalformedFrame,
                         "client exceeded stream flow-control window",
                     ));
@@ -684,23 +893,96 @@ fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Fr
                 let _ = ingress
                     .inbound_tx
                     .send(InboundStreamMsg::Data(frame.payload));
-                None
+                RouteOutcome::Ok
             }
             FrameType::StreamHalfClose => {
                 if !ingress.client_half_closed {
                     ingress.client_half_closed = true;
                     let _ = ingress.inbound_tx.send(InboundStreamMsg::HalfClose);
                 }
-                None
+                RouteOutcome::Ok
             }
             FrameType::StreamReset => {
                 let _ = ingress.inbound_tx.send(InboundStreamMsg::Reset);
                 guard.mark_closed(stream_id);
-                None
+                RouteOutcome::Ok
             }
-            other => Some(ApiError::new(
+            other => RouteOutcome::Fatal(ApiError::new(
                 ErrorCode::MalformedFrame,
                 format!("unexpected frame type {other:?} during snapshot upload"),
+            )),
+        },
+        ActiveConnStream::Shell(shell) => match frame.frame_type {
+            FrameType::StreamData => {
+                if shell.mode == ShellMode::ReadOnly {
+                    let removed = guard.active.remove(&stream_id);
+                    guard.mark_closed(stream_id);
+                    drop(guard);
+                    if let Some(ActiveConnStream::Shell(s)) = removed {
+                        state.lifecycle.shells().detach_attachment(
+                            &s.env_id,
+                            s.generation,
+                            &s.shell_id,
+                            s.attachment_id,
+                            ShellCloseReason::Cancelled,
+                        );
+                        s.abort_tasks();
+                    }
+                    let err = ApiError::new(
+                        ErrorCode::WriterConflict,
+                        "read-only shell attachment cannot write input",
+                    );
+                    return match Frame::stream_reset(stream_id, Some(&err)) {
+                        Ok(reset) => RouteOutcome::SendControl(reset),
+                        Err(_) => RouteOutcome::Ok,
+                    };
+                }
+                let chunk_len = frame.payload.len() as u64;
+                if !atomic_try_sub(&shell.inbound_window, chunk_len) {
+                    return RouteOutcome::Fatal(ApiError::new(
+                        ErrorCode::MalformedFrame,
+                        "client exceeded shell stream flow-control window",
+                    ));
+                }
+                if let Some(ref tx) = shell.input_tx {
+                    let _ = tx.send(frame.payload);
+                }
+                RouteOutcome::Ok
+            }
+            FrameType::StreamWindowUpdate => {
+                let credit = match frame.window_credit() {
+                    Ok(c) => c as u64,
+                    Err(err) => return RouteOutcome::Fatal(err.to_api_error()),
+                };
+                let prev = shell.outbound_window.load(Ordering::Acquire);
+                let next = prev.saturating_add(credit).min(MAX_OUTBOUND_SHELL_WINDOW_BYTES);
+                shell.outbound_window.store(next, Ordering::Release);
+                shell.outbound_window_notify.notify_waiters();
+                RouteOutcome::Ok
+            }
+            FrameType::StreamHalfClose => {
+                shell.input_tx.take();
+                RouteOutcome::Ok
+            }
+            FrameType::StreamReset => {
+                let removed = guard.active.remove(&stream_id);
+                guard.mark_closed(stream_id);
+                drop(guard);
+                if let Some(ActiveConnStream::Shell(s)) = removed {
+                    state.lifecycle.shells().detach_attachment(
+                        &s.env_id,
+                        s.generation,
+                        &s.shell_id,
+                        s.attachment_id,
+                        ShellCloseReason::Cancelled,
+                    );
+                    s.abort_tasks();
+                }
+                RouteOutcome::Ok
+            }
+            FrameType::ControlJson => RouteOutcome::Fatal(ApiError::new(
+                ErrorCode::MalformedFrame,
+                "ControlJson frame received on non-zero stream",
             )),
         },
     }
@@ -709,6 +991,7 @@ fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Fr
 #[allow(clippy::too_many_arguments)]
 async fn handle_open_service_stream_mux(
     writer_tx: &mpsc::Sender<Frame>,
+    data_tx: &mpsc::Sender<Frame>,
     state: &Arc<SharedState>,
     conn_streams: &Arc<StdMutex<ConnectionStreams>>,
     stream_tasks: &mut tokio::task::JoinSet<()>,
@@ -813,7 +1096,7 @@ async fn handle_open_service_stream_mux(
             .expect("connection streams lock")
             .mark_closed(id);
     });
-    let wtx = writer_tx.clone();
+    let wtx = data_tx.clone();
     let shutdown_sub = shutdown_rx.clone();
     stream_tasks.spawn(async move {
         run_service_stream_bridge(
@@ -1149,75 +1432,12 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
         })
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
-        Request::OpenShell(req) => {
-            req.validate()?;
-            let handle = lifecycle
-                .open_shell(RuntimeOpenShell {
-                    env_id: req.env_id,
-                    expected_generation: req.expected_generation,
-                    shell_id: req.shell_id,
-                    mode: req.mode,
-                    cols: req.cols,
-                    rows: req.rows,
-                    replay_bytes: req.replay_bytes,
-                })
-                .await?;
-            Ok(Response::OpenShell(mitibox_protocol::OpenShellResponse {
-                shell_id: handle.shell_id,
-                stream_id: 0,
-                run_generation: handle.run_generation,
-                initial_window_bytes: lifecycle.runtime().info().limits.default_stream_window_bytes,
-                replay_truncated: handle.replay_truncated,
-            }))
-        }
-        Request::ResizeShell {
-            env_id,
-            expected_generation,
-            shell_id,
-            cols,
-            rows,
-        } => {
-            if cols == 0 || cols > 1000 || rows == 0 || rows > 500 {
-                return Err(ApiError::new(
-                    ErrorCode::InvalidRequest,
-                    "cols must be 1..=1000 and rows must be 1..=500",
-                ));
-            }
-            lifecycle
-                .runtime()
-                .resize_shell(&env_id, expected_generation, &shell_id, cols, rows)?;
-            Ok(Response::Ack)
-        }
-        Request::SignalShell {
-            env_id,
-            expected_generation,
-            shell_id,
-            signal,
-        } => {
-            lifecycle
-                .runtime()
-                .signal_shell(&env_id, expected_generation, &shell_id, signal)?;
-            Ok(Response::Ack)
-        }
-        Request::DetachShell {
-            env_id,
-            expected_generation,
-            shell_id,
-        } => {
-            lifecycle
-                .runtime()
-                .detach_shell(&env_id, expected_generation, &shell_id)?;
-            Ok(Response::Ack)
-        }
-        Request::CloseShell {
-            env_id,
-            expected_generation,
-            shell_id,
-        } => {
-            lifecycle
-                .runtime()
-                .close_shell(&env_id, expected_generation, &shell_id)?;
-            Ok(Response::Ack)
+        Request::OpenShell(_)
+        | Request::ResizeShell { .. }
+        | Request::SignalShell { .. }
+        | Request::DetachShell { .. }
+        | Request::CloseShell { .. } => {
+            unreachable!("handled in multiplexed control dispatcher")
         }
         Request::ListServices {
             env_id,
@@ -1273,4 +1493,523 @@ async fn send_error(stream: &mut UnixStream, request_id: u64, error: ApiError) -
     let envelope = ResponseEnvelope::err(request_id, error);
     let frame = Frame::control_json(&envelope).map_err(|_| ())?;
     write_frame(stream, &frame).await.map_err(|_| ())
+}
+
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_open_shell_mux(
+    conn_id: u64,
+    control_tx: &mpsc::Sender<Frame>,
+    data_tx: &mpsc::Sender<Frame>,
+    state: &Arc<SharedState>,
+    conn_streams: &Arc<StdMutex<ConnectionStreams>>,
+    request_id: u64,
+    req: OpenShellRequest,
+    frame_limits: FrameLimits,
+    max_streams_per_conn: usize,
+    default_window_bytes: u32,
+) -> Result<(), ()> {
+    if let Err(err) = req.validate() {
+        return queue_error(control_tx, request_id, err.into()).await;
+    }
+
+    let at_capacity = {
+        let guard = conn_streams.lock().expect("connection streams lock");
+        guard.active.len() >= max_streams_per_conn
+    };
+    if at_capacity {
+        return queue_error(
+            control_tx,
+            request_id,
+            ApiError::new(
+                ErrorCode::ResourceLimitExceeded,
+                format!("maximum streams per connection ({max_streams_per_conn}) reached"),
+            ),
+        )
+        .await;
+    }
+
+    let target = match state
+        .lifecycle
+        .authorize_shell_target(&req.env_id, req.expected_generation)
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => return queue_error(control_tx, request_id, err).await,
+    };
+
+    let stream_id_res = {
+        let mut guard = conn_streams.lock().expect("connection streams lock");
+        guard.allocate_stream_id(max_streams_per_conn)
+    };
+    let stream_id = match stream_id_res {
+        Ok(id) => id,
+        Err(err) => return queue_error(control_tx, request_id, err).await,
+    };
+
+    let shells = state.lifecycle.shells().clone();
+    let attached: AttachedShell = match req.shell_id {
+        None => {
+            let slot_guard = match shells.reserve_slot(&req.env_id, target.max_shells) {
+                Ok(g) => g,
+                Err(err) => return queue_error(control_tx, request_id, err).await,
+            };
+            let rt = state.lifecycle.runtime().clone();
+            let spawn_req = RuntimeSpawnPty {
+                ownership: target.ownership,
+                cols: req.cols,
+                rows: req.rows,
+            };
+            let pty = match tokio::task::spawn_blocking(move || rt.spawn_pty(spawn_req)).await {
+                Ok(Ok(pty)) => pty,
+                Ok(Err(err)) => return queue_error(control_tx, request_id, err).await,
+                Err(e) => {
+                    return queue_error(
+                        control_tx,
+                        request_id,
+                        ApiError::new(ErrorCode::Internal, format!("PTY spawn panicked: {e}")),
+                    )
+                    .await;
+                }
+            };
+            shells.register_new_session(
+                slot_guard,
+                req.env_id,
+                req.expected_generation,
+                pty,
+                target.lease,
+                req.cols,
+                req.rows,
+                conn_id,
+                stream_id,
+                req.mode,
+            )
+        }
+        Some(ref existing_shell_id) => {
+            let (att, resize_target) = match shells.attach_existing(
+                &req.env_id,
+                req.expected_generation,
+                existing_shell_id,
+                conn_id,
+                stream_id,
+                req.mode,
+                req.cols,
+                req.rows,
+                req.replay_bytes,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => return queue_error(control_tx, request_id, err).await,
+            };
+            if let Some((pty, c, r)) = resize_target {
+                let _ = tokio::task::spawn_blocking(move || pty.resize(c, r)).await;
+            }
+            att
+        }
+    };
+
+    // Enqueue OpenShell response BEFORE starting the outbound pump so replay frames never precede it.
+    let resp = Response::OpenShell(OpenShellResponse {
+        shell_id: attached.shell_id.clone(),
+        stream_id,
+        run_generation: attached.generation,
+        initial_window_bytes: default_window_bytes,
+        replay_truncated: attached.replay_truncated,
+    });
+    if queue_ok(control_tx, request_id, resp).await.is_err() {
+        shells.detach_attachment(
+            &attached.env_id,
+            attached.generation,
+            &attached.shell_id,
+            attached.attachment_id,
+            ShellCloseReason::Detached,
+        );
+        return Err(());
+    }
+
+    let inbound_window = Arc::new(AtomicU64::new(default_window_bytes as u64));
+    let outbound_window = Arc::new(AtomicU64::new(default_window_bytes as u64));
+    let outbound_window_notify = Arc::new(Notify::new());
+    let max_chunk_bytes = (frame_limits.max_payload_bytes as usize).clamp(1, 64 * 1024);
+    let stall_timeout = shells.limits().slow_reader_stall_timeout;
+
+    // Spawn a sequential FIFO input worker strictly for ReadWrite attachments.
+    let (input_tx, input_handle) = if attached.mode == ShellMode::ReadWrite {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let in_shells = shells.clone();
+        let in_control = control_tx.clone();
+        let in_inbound_window = inbound_window.clone();
+        let in_env = attached.env_id.clone();
+        let in_gen = attached.generation;
+        let in_sh = attached.shell_id.clone();
+        let in_att_id = attached.attachment_id;
+        let refill_threshold = (default_window_bytes / 2).max(1);
+        let handle = tokio::spawn(async move {
+            let mut consumed_since_refill: u32 = 0;
+            while let Some(chunk) = rx.recv().await {
+                let pty = match in_shells.authorize_write(&in_env, in_gen, &in_sh, in_att_id) {
+                    Ok(pty) => pty,
+                    Err(_) => break, // Discard uncertain input; never buffer or replay.
+                };
+                let chunk_len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                let write_res = tokio::task::spawn_blocking(move || pty.write_input(&chunk)).await;
+                if !matches!(write_res, Ok(Ok(()))) {
+                    break;
+                }
+                consumed_since_refill = consumed_since_refill.saturating_add(chunk_len);
+                if consumed_since_refill >= refill_threshold {
+                    in_inbound_window.fetch_add(consumed_since_refill as u64, Ordering::AcqRel);
+                    if let Ok(win) = Frame::stream_window_update(stream_id, consumed_since_refill) {
+                        if in_control.send(win).await.is_err() {
+                            break;
+                        }
+                    }
+                    consumed_since_refill = 0;
+                }
+            }
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let pump_control = control_tx.clone();
+    let pump_data = data_tx.clone();
+    let pump_shells = shells;
+    let pump_streams = conn_streams.clone();
+    let pump_window = outbound_window.clone();
+    let pump_notify = outbound_window_notify.clone();
+    let pump_env = attached.env_id.clone();
+    let pump_gen = attached.generation;
+    let pump_sh = attached.shell_id.clone();
+    let pump_att_id = attached.attachment_id;
+    let mut pump_lease = attached.lease;
+    let pump_channel = attached.channel;
+    let initial_replay = attached.replay;
+    let input_abort = input_handle.as_ref().map(JoinHandle::abort_handle);
+
+    let pump_handle = tokio::spawn(async move {
+        let mut close_reason: Option<ShellCloseReason> = None;
+
+        if !initial_replay.is_empty() {
+            if let Err(reason) = send_shell_output_flow_controlled(
+                stream_id,
+                &initial_replay,
+                max_chunk_bytes,
+                stall_timeout,
+                &pump_data,
+                &pump_window,
+                &pump_notify,
+                &mut pump_lease,
+            )
+            .await
+            {
+                close_reason = Some(reason);
+            }
+        }
+
+        while close_reason.is_none() {
+            let item = tokio::select! {
+                inv = pump_lease.wait_invalidated() => {
+                    let reason = match inv {
+                        Some(crate::access::InvalidationReason::EnvironmentStopped)
+                        | Some(crate::access::InvalidationReason::EnvironmentDeleted) => {
+                            ShellCloseReason::EnvironmentStopped
+                        }
+                        Some(crate::access::InvalidationReason::GenerationChanged) => {
+                            ShellCloseReason::GenerationChanged
+                        }
+                        None => ShellCloseReason::Cancelled,
+                    };
+                    close_reason = Some(reason);
+                    continue;
+                }
+                item = pump_channel.next_item() => item,
+            };
+
+            match item {
+                AttachmentItem::Data(bytes) => {
+                    if let Err(reason) = send_shell_output_flow_controlled(
+                        stream_id,
+                        &bytes,
+                        max_chunk_bytes,
+                        stall_timeout,
+                        &pump_data,
+                        &pump_window,
+                        &pump_notify,
+                        &mut pump_lease,
+                    )
+                    .await
+                    {
+                        close_reason = Some(reason);
+                    }
+                }
+                AttachmentItem::Closed(reason) => {
+                    close_reason = Some(reason);
+                }
+            }
+        }
+
+        let final_reason = close_reason.unwrap_or(ShellCloseReason::Cancelled);
+        if let Some(ah) = input_abort {
+            ah.abort();
+        }
+        pump_shells.detach_attachment(
+            &pump_env,
+            pump_gen,
+            &pump_sh,
+            pump_att_id,
+            final_reason.clone(),
+        );
+        {
+            let mut guard = pump_streams.lock().expect("connection streams lock");
+            let matches = matches!(
+                guard.active.get(&stream_id),
+                Some(ActiveConnStream::Shell(s)) if s.attachment_id == pump_att_id
+            );
+            if matches {
+                guard.mark_closed(stream_id);
+            }
+        }
+        if let Ok(reset) = Frame::stream_reset(stream_id, Some(&final_reason.to_api_error())) {
+            let _ = pump_control.send(reset).await;
+        }
+    });
+
+    conn_streams
+        .lock()
+        .expect("connection streams lock")
+        .active
+        .insert(
+            stream_id,
+            ActiveConnStream::Shell(ShellStreamIngress {
+                env_id: attached.env_id,
+                generation: attached.generation,
+                shell_id: attached.shell_id,
+                attachment_id: attached.attachment_id,
+                mode: attached.mode,
+                inbound_window,
+                outbound_window,
+                outbound_window_notify,
+                input_tx,
+                pump_handle,
+                input_handle,
+            }),
+        );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_shell_output_flow_controlled(
+    stream_id: u32,
+    bytes: &[u8],
+    max_chunk_bytes: usize,
+    stall_timeout: Duration,
+    data_tx: &mpsc::Sender<Frame>,
+    outbound_window: &Arc<AtomicU64>,
+    outbound_window_notify: &Arc<Notify>,
+    lease: &mut AccessLease,
+) -> Result<(), ShellCloseReason> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let avail = outbound_window.load(Ordering::Acquire);
+        if avail == 0 {
+            let deadline = tokio::time::Instant::now() + stall_timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ShellCloseReason::SlowReaderDropped);
+                }
+                let notified = outbound_window_notify.notified();
+                if outbound_window.load(Ordering::Acquire) > 0 {
+                    break;
+                }
+                tokio::select! {
+                    inv = lease.wait_invalidated() => {
+                        return Err(match inv {
+                            Some(crate::access::InvalidationReason::EnvironmentStopped)
+                            | Some(crate::access::InvalidationReason::EnvironmentDeleted) => {
+                                ShellCloseReason::EnvironmentStopped
+                            }
+                            Some(crate::access::InvalidationReason::GenerationChanged) => {
+                                ShellCloseReason::GenerationChanged
+                            }
+                            None => ShellCloseReason::Cancelled,
+                        });
+                    }
+                    res = timeout(remaining, notified) => {
+                        if res.is_err() {
+                            return Err(ShellCloseReason::SlowReaderDropped);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let current_avail = outbound_window.load(Ordering::Acquire) as usize;
+        let to_send = (bytes.len() - offset)
+            .min(max_chunk_bytes)
+            .min(current_avail);
+        let frame = Frame::stream_data(stream_id, bytes[offset..offset + to_send].to_vec())
+            .map_err(|_| ShellCloseReason::Cancelled)?;
+        match timeout(stall_timeout, data_tx.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(ShellCloseReason::Detached),
+            Err(_) => return Err(ShellCloseReason::SlowReaderDropped),
+        }
+        outbound_window.fetch_sub(to_send as u64, Ordering::AcqRel);
+        offset += to_send;
+    }
+    Ok(())
+}
+
+async fn handle_resize_shell(
+    conn_id: u64,
+    state: &Arc<SharedState>,
+    env_id: &EnvironmentId,
+    expected_generation: RunGeneration,
+    shell_id: &ShellId,
+    cols: u16,
+    rows: u16,
+) -> Result<Response, ApiError> {
+    if cols == 0 || cols > 1000 || rows == 0 || rows > 500 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "cols must be 1..=1000 and rows must be 1..=500",
+        ));
+    }
+    state
+        .lifecycle
+        .authorize_shell_target(env_id, expected_generation)
+        .await?;
+    let pty = state.lifecycle.shells().prepare_resize(
+        conn_id,
+        env_id,
+        expected_generation,
+        shell_id,
+        cols,
+        rows,
+    )?;
+    tokio::task::spawn_blocking(move || pty.resize(cols, rows))
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("resize task panicked: {e}")))??;
+    Ok(Response::Ack)
+}
+
+async fn handle_signal_shell(
+    conn_id: u64,
+    state: &Arc<SharedState>,
+    env_id: &EnvironmentId,
+    expected_generation: RunGeneration,
+    shell_id: &ShellId,
+    signal: ShellSignal,
+) -> Result<Response, ApiError> {
+    state
+        .lifecycle
+        .authorize_shell_target(env_id, expected_generation)
+        .await?;
+    let pty = state
+        .lifecycle
+        .shells()
+        .prepare_signal(conn_id, env_id, expected_generation, shell_id)?;
+    tokio::task::spawn_blocking(move || pty.signal(signal))
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("signal task panicked: {e}")))??;
+    Ok(Response::Ack)
+}
+
+async fn handle_detach_shell(
+    conn_id: u64,
+    state: &Arc<SharedState>,
+    control_tx: &mpsc::Sender<Frame>,
+    conn_streams: &Arc<StdMutex<ConnectionStreams>>,
+    env_id: &EnvironmentId,
+    expected_generation: RunGeneration,
+    shell_id: &ShellId,
+) -> Result<Response, ApiError> {
+    state
+        .lifecycle
+        .authorize_shell_target(env_id, expected_generation)
+        .await?;
+    let detached_sids = state.lifecycle.shells().detach_connection_from_shell(
+        conn_id,
+        env_id,
+        expected_generation,
+        shell_id,
+    )?;
+    let removed_shells: Vec<(u32, ShellStreamIngress)> = {
+        let mut guard = conn_streams.lock().expect("connection streams lock");
+        detached_sids
+            .into_iter()
+            .filter_map(|sid| {
+                let entry = guard.active.remove(&sid);
+                guard.mark_closed(sid);
+                match entry {
+                    Some(ActiveConnStream::Shell(s)) => Some((sid, s)),
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+    for (sid, s) in removed_shells {
+        s.abort_tasks();
+        if let Ok(reset) = Frame::stream_reset(sid, Some(&ShellCloseReason::Detached.to_api_error()))
+        {
+            let _ = control_tx.send(reset).await;
+        }
+    }
+    Ok(Response::Ack)
+}
+
+async fn handle_close_shell(
+    conn_id: u64,
+    state: &Arc<SharedState>,
+    conn_streams: &Arc<StdMutex<ConnectionStreams>>,
+    env_id: &EnvironmentId,
+    expected_generation: RunGeneration,
+    shell_id: &ShellId,
+) -> Result<Response, ApiError> {
+    state
+        .lifecycle
+        .authorize_shell_target(env_id, expected_generation)
+        .await?;
+    let pty = state
+        .lifecycle
+        .shells()
+        .close_shell(conn_id, env_id, expected_generation, shell_id)?;
+    let removed_shells: Vec<ShellStreamIngress> = {
+        let mut guard = conn_streams.lock().expect("connection streams lock");
+        let matching_sids: Vec<u32> = guard
+            .active
+            .iter()
+            .filter_map(|(&sid, entry)| match entry {
+                ActiveConnStream::Shell(s)
+                    if &s.env_id == env_id
+                        && s.generation == expected_generation
+                        && &s.shell_id == shell_id =>
+                {
+                    Some(sid)
+                }
+                _ => None,
+            })
+            .collect();
+        matching_sids
+            .into_iter()
+            .filter_map(|sid| {
+                let entry = guard.active.remove(&sid);
+                guard.mark_closed(sid);
+                match entry {
+                    Some(ActiveConnStream::Shell(s)) => Some(s),
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+    for s in removed_shells {
+        s.abort_tasks();
+    }
+    tokio::task::spawn_blocking(move || pty.close())
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("close task panicked: {e}")))??;
+    Ok(Response::Ack)
 }

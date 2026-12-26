@@ -68,6 +68,12 @@ Every started environment enforces:
 - `--pids-limit=<pids_max>`
 - Explicit clean environment (`HOME=/home/mitibox`, `MITIBOX_PROJECT_DIR=/workspace`, `MITIBOX_DATA_DIR=/data`, `NPM_CONFIG_OFFLINE=true`, `NPM_CONFIG_CACHE=/home/mitibox/.npm`, `XDG_*` under `/home/mitibox`). Host credentials, `$HOME`, Git checkouts, `podman.sock`, SSH agent sockets, and shared writable caches are never mounted or passed in.
 
+### Interactive Container PTYs (`shell_attach_v1`)
+
+`PodmanRuntime` spawns independent interactive PTYs inside the verified running container at `/workspace` (`--user 1000:1000`) via `podman exec -it --detach-keys= --preserve-fds=1` bridged to a host `posix_openpt` / `ptsname_r` master-slave pair configured in raw mode. The container shell reports its PID over FD 3 (closed before `exec /bin/sh`) so `SignalShell` (`Interrupt`, `Terminate`, `Hangup`) and `CloseShell` target only that shell's session/foreground process group via pure POSIX `/proc/<pid>/stat` parsing without affecting PID 1 or sibling shells.
+
+MitiBox never falls back to a host shell, never persists terminal contents to disk, and keeps daemon-side rendering absent.
+
 ### Ownership & Restart Survival
 
 - Every container carries 6 private ownership labels: `mitibox.managed=true`, `mitibox.instance_id`, `mitibox.env_id`, `mitibox.generation`, `mitibox.ownership_token`, and `mitibox.owner_uid`. Adoption, stop, and cleanup require exact agreement across every label, container name, and container ID.

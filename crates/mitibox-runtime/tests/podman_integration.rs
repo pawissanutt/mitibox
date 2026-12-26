@@ -189,7 +189,7 @@ async fn two_offline_node_instances_share_port_3000_with_distinct_persistent_wri
     assert!(!status.runtime.is_test_runtime);
     assert!(client.supports(Capability::LifecycleV1));
     assert!(client.supports(Capability::SnapshotImportV1));
-    assert!(!client.supports(Capability::ShellAttachV1));
+    assert!(client.supports(Capability::ShellAttachV1));
     assert!(client.supports(Capability::ServiceStreamV1));
 
     // Pack and import the offline Node web example snapshot ONCE.
@@ -1818,4 +1818,534 @@ async fn podman_private_service_streams_same_port_host_decoy_websocket_half_clos
 
     assert_eq!(decoy_hits.load(Ordering::SeqCst), 0, "host decoy on 127.0.0.1:3000 must never be contacted");
     decoy_task.abort();
+}
+
+async fn pty_read_until_contains(
+    session: &mut mitibox_client::ShellSession,
+    needle: &str,
+    max_wait: std::time::Duration,
+) -> String {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let needle_bytes = needle.as_bytes();
+    let mut acc = Vec::new();
+    let mut scanned = 0usize;
+    loop {
+        if !needle_bytes.is_empty() && acc.len() >= needle_bytes.len() {
+            let start = scanned.saturating_sub(needle_bytes.len() + 4);
+            if acc[start..].windows(needle_bytes.len()).any(|w| w == needle_bytes) {
+                return String::from_utf8_lossy(&acc).into_owned();
+            }
+            scanned = acc.len();
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let text = String::from_utf8_lossy(&acc);
+            panic!("timed out waiting for {needle:?}; output:\n{text}");
+        }
+        match tokio::time::timeout(remaining, session.next_event()).await {
+            Ok(Ok(Some(mitibox_client::ShellEvent::Output(bytes)))) => acc.extend_from_slice(&bytes),
+            Ok(Ok(Some(mitibox_client::ShellEvent::Closed(reason)))) => {
+                panic!(
+                    "PTY closed ({reason:?}) before seeing {needle:?}; output:\n{}",
+                    String::from_utf8_lossy(&acc)
+                );
+            }
+            Ok(Ok(None)) => panic!("PTY stream ended before {needle:?}"),
+            Ok(Err(e)) => panic!("PTY error ({e}) before {needle:?}"),
+            Err(_) => {
+                let text = String::from_utf8_lossy(&acc);
+                panic!("timed out waiting for {needle:?}; output:\n{text}");
+            }
+        }
+    }
+}
+
+async fn pty_read_until_closed(
+    session: &mut mitibox_client::ShellSession,
+    max_wait: std::time::Duration,
+) -> (Vec<u8>, mitibox_protocol::ShellCloseReason) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let mut acc = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("timed out waiting for PTY close; collected {} bytes", acc.len());
+        }
+        match tokio::time::timeout(remaining, session.next_event()).await {
+            Ok(Ok(Some(mitibox_client::ShellEvent::Output(bytes)))) => acc.extend_from_slice(&bytes),
+            Ok(Ok(Some(mitibox_client::ShellEvent::Closed(reason)))) => return (acc, reason),
+            Ok(Ok(None)) => panic!("PTY ended without ShellEvent::Closed"),
+            Ok(Err(e)) => panic!("PTY error waiting for close: {e}"),
+            Err(_) => panic!("timed out waiting for PTY close"),
+        }
+    }
+}
+
+fn scan_state_dir_for_needle(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name().is_some_and(|n| n == "mnt" || n == "backing") {
+                continue;
+            }
+            if p.is_dir() {
+                hits.extend(scan_state_dir_for_needle(&p, needle));
+            } else if let Ok(bytes) = fs::read(&p) {
+                if bytes.windows(needle.len()).any(|w| w == needle) {
+                    hits.push(p);
+                }
+            }
+        }
+    }
+    hits
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+async fn podman_pty_server_in_shell_one_disconnect_inspect_in_shell_two_utf8_resize_interrupt_exit()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = make_private_state_dir(tmp.path(), "state");
+    let sock_path = tmp.path().join("sock/mitiboxd.sock");
+    let image = resolve_test_pinned_image();
+
+    let runtime = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image)).unwrap());
+    let daemon = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), runtime.clone())
+        .await
+        .unwrap();
+    let mut c1 = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    assert!(c1.supports(Capability::ShellAttachV1));
+
+    let limits = c1.status().await.unwrap().limits.snapshot;
+    let (archive, _) = pack_directory_snapshot(&example_app_dir(), &limits).unwrap();
+    let snap = c1
+        .import_snapshot(
+            OperationId::parse("op_pty_snap_1").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+    let env = c1
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_pty_env_1").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id,
+            name: Some("pty-e2e".to_string()),
+            resources: ResourceProfile {
+                cpu_millicores: 500,
+                memory_mib: 128,
+                pids_max: 64,
+                writable_disk_mib: 64,
+                max_shells: 4,
+                ..ResourceProfile::default()
+            },
+            declared_services: vec![DeclaredService {
+                name: "web".to_string(),
+                internal_port: 3000,
+            }],
+        })
+        .await
+        .unwrap()
+        .environment;
+    let started = c1
+        .start_environment(OperationId::parse("op_pty_start_1").unwrap(), env.env_id.clone())
+        .await
+        .unwrap()
+        .environment;
+    let env_id = started.env_id;
+    let gen = started.run_generation;
+
+    // Shell 1 inside real rootless Podman container: verify TTY, pwd, uid, start server.
+    let mut sh1 = c1
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_id.clone(),
+            expected_generation: gen,
+            shell_id: None,
+            mode: mitibox_protocol::ShellMode::ReadWrite,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .unwrap();
+    let sh1_id = sh1.shell_id().clone();
+    pty_read_until_contains(&mut sh1, "$ ", std::time::Duration::from_secs(5)).await;
+    sh1.write(b"pwd && id && node -e \"console.log('IS_TTY=' + process.stdout.isTTY + ':' + process.stdout.columns + 'x' + process.stdout.rows)\"\n")
+        .await
+        .unwrap();
+    let check_out =
+        pty_read_until_contains(&mut sh1, "IS_TTY=true:80x24", std::time::Duration::from_secs(5))
+            .await;
+    assert!(check_out.contains("/workspace"));
+    assert!(check_out.contains("uid=1000(mitibox)"));
+
+    // Start foreground web server on port 3000 in Shell 1.
+    sh1.write(b"PORT=3000 node /workspace/server.js\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // Abruptly disconnect Client 1 while the server keeps running inside Shell 1.
+    drop(sh1);
+    drop(c1);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Client 2 opens Shell 2 to verify the server in Shell 1 is still serving HTTP 200.
+    let mut c2 = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let mut sh2 = c2
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_id.clone(),
+            expected_generation: gen,
+            shell_id: None,
+            mode: mitibox_protocol::ShellMode::ReadWrite,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .unwrap();
+    pty_read_until_contains(&mut sh2, "$ ", std::time::Duration::from_secs(5)).await;
+    sh2.write(
+        b"node -e \"require('node:http').get('http://127.0.0.1:3000/', r => { console.log('HTTP_STATUS=' + r.statusCode); r.resume(); })\"\n",
+    )
+    .await
+    .unwrap();
+    pty_read_until_contains(&mut sh2, "HTTP_STATUS=200", std::time::Duration::from_secs(5)).await;
+
+    // Reconnect to Shell 1 with replay and stop the foreground server with Ctrl-C.
+    let mut sh1_re = c2
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_id.clone(),
+            expected_generation: gen,
+            shell_id: Some(sh1_id),
+            mode: mitibox_protocol::ShellMode::ReadWrite,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 4096,
+        })
+        .await
+        .unwrap();
+    pty_read_until_contains(&mut sh1_re, "IS_TTY=true:80x24", std::time::Duration::from_secs(5))
+        .await;
+    sh1_re.write(b"\x03").await.unwrap();
+    pty_read_until_contains(&mut sh1_re, "$ ", std::time::Duration::from_secs(5)).await;
+
+    // UTF-8 round-trip, live PTY resize event in Node, interactive Node readline program, exit 42.
+    sh1_re.write("printf '%s\\n' 'café 🚀 日本語'\n".as_bytes()).await.unwrap();
+    pty_read_until_contains(&mut sh1_re, "\r\ncafé 🚀 日本語\r\n", std::time::Duration::from_secs(5)).await;
+
+    sh1_re
+        .write(
+            b"node -e \"const t = setTimeout(() => process.exit(1), 5000); process.stdout.on('resize', () => { clearTimeout(t); console.log('NODE_' + 'RESIZED=' + process.stdout.columns + 'x' + process.stdout.rows); process.exit(0); }); console.log('WAIT_' + 'RESIZE');\"\n",
+        )
+        .await
+        .unwrap();
+    pty_read_until_contains(&mut sh1_re, "WAIT_RESIZE", std::time::Duration::from_secs(5)).await;
+    sh1_re.resize(132, 45).await.unwrap();
+    pty_read_until_contains(&mut sh1_re, "NODE_RESIZED=132x45", std::time::Duration::from_secs(5))
+        .await;
+
+    sh1_re
+        .write(
+            b"node -e \"const rl = require('node:readline').createInterface({input:process.stdin,output:process.stdout}); rl.on('line', l => { console.log('RL_' + 'ECHO:' + l); if (l === 'quit') process.exit(0); }); console.log('RL_' + 'READY');\"\n",
+        )
+        .await
+        .unwrap();
+    pty_read_until_contains(&mut sh1_re, "RL_READY", std::time::Duration::from_secs(5)).await;
+    sh1_re.write(b"ping-interactive\n").await.unwrap();
+    pty_read_until_contains(
+        &mut sh1_re,
+        "RL_ECHO:ping-interactive",
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    sh1_re.write(b"quit\n").await.unwrap();
+    pty_read_until_contains(&mut sh1_re, "$ ", std::time::Duration::from_secs(5)).await;
+
+    sh1_re.write(b"exit 42\n").await.unwrap();
+    let (_, exit_reason) = pty_read_until_closed(&mut sh1_re, std::time::Duration::from_secs(5)).await;
+    assert_eq!(exit_reason, mitibox_protocol::ShellCloseReason::Exited { code: 42 });
+
+    // Explicitly close Shell 2 and verify no orphan shell processes remain inside the container.
+    sh2.write(b"sleep 120 &\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    sh2.close().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ps_out = runtime.exec_in_environment(&env_id, &["ps", "-ef"]).unwrap();
+    assert!(
+        !ps_out.stdout.contains("sleep 120"),
+        "orphan background process survived CloseShell:\n{}",
+        ps_out.stdout
+    );
+
+    c2.stop_environment(
+        OperationId::parse("op_pty_stop_1").unwrap(),
+        env_id.clone(),
+        Some(gen),
+    )
+    .await
+    .unwrap();
+    c2.delete_environment(
+        OperationId::parse("op_pty_del_1").unwrap(),
+        env_id.clone(),
+        env_id.clone(),
+        Some(gen),
+    )
+    .await
+    .unwrap();
+    assert_no_orphan_containers_for_env(env_id.as_str());
+    assert_not_mounted_in_podman_unshare(&state_dir.join("envs").join(env_id.as_str()).join("mnt"));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+async fn podman_pty_contention_cross_env_backpressure_invalidation_no_log_leak_and_cleanup() {
+    let secret = "MITIBOX_PODMAN_SECRET_7c1d9a4e2b8f0365";
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = make_private_state_dir(tmp.path(), "state");
+    let sock_path = tmp.path().join("sock/mitiboxd.sock");
+    let image = resolve_test_pinned_image();
+
+    let runtime = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image)).unwrap());
+    let mut d_cfg = DaemonConfig::new(&sock_path);
+    d_cfg.shell_limits = mitibox_daemon::ShellLimits {
+        max_replay_buffer_bytes: 32 * 1024,
+        max_slow_reader_buffer_bytes: 256 * 1024,
+        slow_reader_stall_timeout: std::time::Duration::from_millis(500),
+        ..mitibox_daemon::ShellLimits::default()
+    };
+    let daemon = MitiBoxDaemon::start(d_cfg, runtime).await.unwrap();
+
+    let mut c1 = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let mut c2 = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let mut c3 = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+
+    let limits = c1.status().await.unwrap().limits.snapshot;
+    let (archive, _) = pack_directory_snapshot(&example_app_dir(), &limits).unwrap();
+    let snap = c1
+        .import_snapshot(
+            OperationId::parse("op_pty2_snap").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+    let profile = ResourceProfile {
+        cpu_millicores: 500,
+        memory_mib: 128,
+        pids_max: 64,
+        writable_disk_mib: 64,
+        max_shells: 2,
+        ..ResourceProfile::default()
+    };
+    let env_a = c1
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_pty2_create_a").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id.clone(),
+            name: Some("pty-a".to_string()),
+            resources: profile.clone(),
+            declared_services: vec![],
+        })
+        .await
+        .unwrap()
+        .environment;
+    let env_b = c1
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_pty2_create_b").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id,
+            name: Some("pty-b".to_string()),
+            resources: profile,
+            declared_services: vec![],
+        })
+        .await
+        .unwrap()
+        .environment;
+    let gen_a1 = c1
+        .start_environment(OperationId::parse("op_pty2_start_a").unwrap(), env_a.env_id.clone())
+        .await
+        .unwrap()
+        .environment
+        .run_generation;
+    let gen_b1 = c1
+        .start_environment(OperationId::parse("op_pty2_start_b").unwrap(), env_b.env_id.clone())
+        .await
+        .unwrap()
+        .environment
+        .run_generation;
+
+    let mut sh_a = c1
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: gen_a1,
+            shell_id: None,
+            mode: mitibox_protocol::ShellMode::ReadWrite,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .unwrap();
+    let sh_a_id = sh_a.shell_id().clone();
+    pty_read_until_contains(&mut sh_a, "$ ", std::time::Duration::from_secs(5)).await;
+
+    // Cross-env attach rejected.
+    let xenv_err = c2
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_b.env_id.clone(),
+            expected_generation: gen_b1,
+            shell_id: Some(sh_a_id.clone()),
+            mode: mitibox_protocol::ShellMode::ReadOnly,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .err()
+        .expect("cross-env shell attach must fail");
+    assert!(matches!(xenv_err, mitibox_client::ClientError::Api(a) if a.code == ErrorCode::NotFound));
+
+    // Writer conflict + slow ReadOnly reader backpressure while fast ReadOnly observer succeeds.
+    let conflict_err = c2
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: gen_a1,
+            shell_id: Some(sh_a_id.clone()),
+            mode: mitibox_protocol::ShellMode::ReadWrite,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .err()
+        .expect("second writer must fail");
+    assert!(
+        matches!(conflict_err, mitibox_client::ClientError::Api(a) if a.code == ErrorCode::WriterConflict)
+    );
+
+    let mut slow_ro = c2
+        .attach_shell_with_config(
+            mitibox_protocol::OpenShellRequest {
+                env_id: env_a.env_id.clone(),
+                expected_generation: gen_a1,
+                shell_id: Some(sh_a_id.clone()),
+                mode: mitibox_protocol::ShellMode::ReadOnly,
+                cols: 80,
+                rows: 24,
+                replay_bytes: 0,
+            },
+            mitibox_client::ShellSessionConfig {
+                auto_window_update: false,
+                window_update_threshold_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut fast_ro = c3
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: gen_a1,
+            shell_id: Some(sh_a_id),
+            mode: mitibox_protocol::ShellMode::ReadOnly,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .unwrap();
+
+    sh_a.write(format!("echo {secret}\n").as_bytes()).await.unwrap();
+    pty_read_until_contains(&mut sh_a, &format!("\r\n{secret}\r\n$ "), std::time::Duration::from_secs(5)).await;
+    pty_read_until_contains(&mut fast_ro, &format!("\r\n{secret}\r\n$ "), std::time::Duration::from_secs(5)).await;
+    sh_a.write(
+        b"node -e \"let i = 0; const chunk = 'X'.repeat(8192); const t = setInterval(() => { process.stdout.write(chunk); if (++i >= 120) { clearInterval(t); process.stdout.write('\\nFLOOD_' + 'DONE\\n'); } }, 2);\"\n",
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        pty_read_until_contains(&mut sh_a, "FLOOD_DONE", std::time::Duration::from_secs(15)),
+        pty_read_until_contains(&mut fast_ro, "FLOOD_DONE", std::time::Duration::from_secs(15)),
+    );
+    let (_, slow_reason) = pty_read_until_closed(&mut slow_ro, std::time::Duration::from_secs(5)).await;
+    assert_eq!(slow_reason, mitibox_protocol::ShellCloseReason::SlowReaderDropped);
+    // Confirm writer sh_a stays alive and responsive after slow_ro is dropped.
+    sh_a.write(b"echo STILL_ALIVE\n").await.unwrap();
+    pty_read_until_contains(&mut sh_a, "STILL_ALIVE", std::time::Duration::from_secs(5)).await;
+
+    // Stop invalidates active shell with EnvironmentStopped.
+    c1.stop_environment(
+        OperationId::parse("op_pty2_stop_a").unwrap(),
+        env_a.env_id.clone(),
+        Some(gen_a1),
+    )
+    .await
+    .unwrap();
+    let (_, stop_reason) = pty_read_until_closed(&mut fast_ro, std::time::Duration::from_secs(5)).await;
+    assert_eq!(stop_reason, mitibox_protocol::ShellCloseReason::EnvironmentStopped);
+
+    // Resume to gen 2 rejects stale gen 1 attach.
+    let gen_a2 = c1
+        .resume_environment(OperationId::parse("op_pty2_resume_a").unwrap(), env_a.env_id.clone())
+        .await
+        .unwrap()
+        .environment
+        .run_generation;
+    assert_eq!(gen_a2, RunGeneration::new(2));
+    let stale_err = c1
+        .attach_shell(mitibox_protocol::OpenShellRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: gen_a1,
+            shell_id: None,
+            mode: mitibox_protocol::ShellMode::ReadWrite,
+            cols: 80,
+            rows: 24,
+            replay_bytes: 0,
+        })
+        .await
+        .err()
+        .expect("stale generation attach must fail");
+    assert!(
+        matches!(stale_err, mitibox_client::ClientError::Api(a) if a.code == ErrorCode::StaleGeneration)
+    );
+
+    // Stop and delete both environments cleanly.
+    c1.stop_environment(
+        OperationId::parse("op_pty2_stop_a2").unwrap(),
+        env_a.env_id.clone(),
+        Some(gen_a2),
+    )
+    .await
+    .unwrap();
+    c1.stop_environment(
+        OperationId::parse("op_pty2_stop_b1").unwrap(),
+        env_b.env_id.clone(),
+        Some(gen_b1),
+    )
+    .await
+    .unwrap();
+    c1.delete_environment(
+        OperationId::parse("op_pty2_del_a").unwrap(),
+        env_a.env_id.clone(),
+        env_a.env_id.clone(),
+        Some(gen_a2),
+    )
+    .await
+    .unwrap();
+    c1.delete_environment(
+        OperationId::parse("op_pty2_del_b").unwrap(),
+        env_b.env_id.clone(),
+        env_b.env_id.clone(),
+        Some(gen_b1),
+    )
+    .await
+    .unwrap();
+
+    assert_no_orphan_containers_for_env(env_a.env_id.as_str());
+    assert_no_orphan_containers_for_env(env_b.env_id.as_str());
+    assert_not_mounted_in_podman_unshare(&state_dir.join("envs").join(env_a.env_id.as_str()).join("mnt"));
+    assert_not_mounted_in_podman_unshare(&state_dir.join("envs").join(env_b.env_id.as_str()).join("mnt"));
+    daemon.shutdown().await;
+
+    // Confirm terminal contents never touched durable daemon state or logs.
+    let hits = scan_state_dir_for_needle(&state_dir, secret.as_bytes());
+    assert!(hits.is_empty(), "terminal secret leaked to durable state: {hits:?}");
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
@@ -9,6 +10,7 @@ use mitibox_protocol::{
 };
 
 use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
+use crate::pty::{RuntimePty, RuntimeSpawnPty};
 
 /// Failure outcome from `RuntimeAdapter::start_owned_container`.
 #[derive(Debug, Clone)]
@@ -181,6 +183,9 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> Result<(), ApiError>;
 
     fn open_shell(&self, req: RuntimeOpenShell) -> Result<RuntimeShellHandle, ApiError>;
+
+    /// Spawn a fresh interactive PTY inside the verified running container bound to `req.ownership`.
+    fn spawn_pty(&self, req: RuntimeSpawnPty) -> Result<Arc<dyn RuntimePty>, ApiError>;
 
     fn resize_shell(
         &self,

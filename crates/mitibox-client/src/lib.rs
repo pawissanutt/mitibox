@@ -3,10 +3,11 @@
 //! Downstream consumers (including standalone tools or higher-level orchestrators) can pin
 //! this crate without a sibling checkout or any dependency on Podman or Kithyard.
 
+pub mod shell;
 pub mod stream;
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
@@ -17,13 +18,14 @@ use mitibox_protocol::{
     EnvironmentId, EnvironmentSummary, ErrorCode, Frame, FrameError, FrameLimits, FrameType,
     HelloRequest, ImportSnapshotRequest, ImportSnapshotResponse, OpenServiceStreamRequest,
     OpenShellRequest, OpenShellResponse, OperationId, ProtocolVersion, Request, RequestEnvelope,
-    Response, ResponseEnvelope, RunGeneration, ServerHello, ServiceInfo, SnapshotDigest,
+    Response, ResponseEnvelope, RunGeneration, ServerHello, ServiceInfo, ShellId, ShellSignal, SnapshotDigest,
     SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
+pub use shell::{ShellEvent, ShellSession, ShellSessionConfig};
 pub use stream::{ServiceStream, ServiceStreamReader, ServiceStreamWriter};
 use stream::{ClientConn, ConnState, StreamInit};
 
@@ -79,7 +81,6 @@ impl Default for ClientConfig {
 /// Typed async client connected to a local MitiBox daemon over a private Unix socket.
 pub struct MitiBoxClient {
     conn: Arc<ClientConn>,
-    next_request_id: u64,
     server_hello: ServerHello,
 }
 
@@ -161,6 +162,7 @@ impl MitiBoxClient {
 
         let conn = Arc::new(ClientConn {
             writer_tx,
+            next_request_id: AtomicU64::new(2),
             state: StdMutex::new(ConnState::new()),
             max_chunk_bytes,
             reader_task: StdMutex::new(None),
@@ -220,6 +222,11 @@ impl MitiBoxClient {
                         // Register any newly opened stream slot BEFORE notifying the caller and
                         // BEFORE reading the next frame so stream frames never race ahead.
                         match &outcome_res {
+                            Ok(Response::OpenShell(resp)) => {
+                                let (slot, init) = StreamInit::new_pair(resp.initial_window_bytes);
+                                guard.streams.insert(resp.stream_id, slot);
+                                guard.pending_stream_inits.insert(resp.stream_id, init);
+                            }
                             Ok(Response::OpenServiceStream(resp)) => {
                                 let (slot, init) = StreamInit::new_pair(resp.initial_window_bytes);
                                 guard.streams.insert(resp.stream_id, slot);
@@ -253,7 +260,6 @@ impl MitiBoxClient {
 
         Ok(Self {
             conn,
-            next_request_id: 2,
             server_hello,
         })
     }
@@ -516,6 +522,128 @@ impl MitiBoxClient {
         }
     }
 
+    /// Open a new shell or reconnect to an existing shell session with default flow control.
+    pub async fn attach_shell(
+        &mut self,
+        req: OpenShellRequest,
+    ) -> Result<ShellSession, ClientError> {
+        self.attach_shell_with_config(req, ShellSessionConfig::default())
+            .await
+    }
+
+    /// Open a new shell or reconnect to an existing shell session with custom flow control.
+    pub async fn attach_shell_with_config(
+        &mut self,
+        req: OpenShellRequest,
+        config: ShellSessionConfig,
+    ) -> Result<ShellSession, ClientError> {
+        let env_id = req.env_id.clone();
+        let mode = req.mode;
+        match self.rpc(Request::OpenShell(req)).await? {
+            Response::OpenShell(resp) => {
+                let init = self
+                    .take_stream_init(resp.stream_id)
+                    .ok_or(ClientError::ConnectionClosed)?;
+                Ok(ShellSession::new(
+                    self.conn.clone(),
+                    env_id,
+                    resp.run_generation,
+                    resp.shell_id,
+                    resp.stream_id,
+                    mode,
+                    resp.replay_truncated,
+                    config,
+                    init,
+                ))
+            }
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "open_shell",
+            }),
+        }
+    }
+
+    pub async fn resize_shell(
+        &mut self,
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ClientError> {
+        match self
+            .rpc(Request::ResizeShell {
+                env_id,
+                expected_generation,
+                shell_id,
+                cols,
+                rows,
+            })
+            .await?
+        {
+            Response::Ack => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse { expected: "ack" }),
+        }
+    }
+
+    pub async fn signal_shell(
+        &mut self,
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+        signal: ShellSignal,
+    ) -> Result<(), ClientError> {
+        match self
+            .rpc(Request::SignalShell {
+                env_id,
+                expected_generation,
+                shell_id,
+                signal,
+            })
+            .await?
+        {
+            Response::Ack => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse { expected: "ack" }),
+        }
+    }
+
+    pub async fn detach_shell(
+        &mut self,
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+    ) -> Result<(), ClientError> {
+        match self
+            .rpc(Request::DetachShell {
+                env_id,
+                expected_generation,
+                shell_id,
+            })
+            .await?
+        {
+            Response::Ack => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse { expected: "ack" }),
+        }
+    }
+
+    pub async fn close_shell(
+        &mut self,
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+    ) -> Result<(), ClientError> {
+        match self
+            .rpc(Request::CloseShell {
+                env_id,
+                expected_generation,
+                shell_id,
+            })
+            .await?
+        {
+            Response::Ack => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse { expected: "ack" }),
+        }
+    }
+
     pub async fn list_services(
         &mut self,
         env_id: EnvironmentId,
@@ -625,32 +753,7 @@ impl MitiBoxClient {
         &mut self,
         request: Request,
     ) -> Result<(u64, mpsc::UnboundedReceiver<Result<Response, ClientError>>), ClientError> {
-        let req_id = self.next_request_id;
-        self.next_request_id += 1;
-        let (tx, rx) = mpsc::unbounded_channel();
-        {
-            let mut guard = self.conn.state.lock().expect("client conn state lock");
-            if guard.closed_err.is_some() {
-                return Err(ClientError::ConnectionClosed);
-            }
-            guard.pending_rpcs.insert(req_id, tx);
-        }
-        let envelope = RequestEnvelope {
-            request_id: req_id,
-            request,
-        };
-        let frame = match Frame::control_json(&envelope) {
-            Ok(f) => f,
-            Err(err) => {
-                self.remove_pending_rpc(req_id);
-                return Err(ClientError::Frame(err));
-            }
-        };
-        if self.conn.writer_tx.send(frame).await.is_err() {
-            self.remove_pending_rpc(req_id);
-            return Err(ClientError::ConnectionClosed);
-        }
-        Ok((req_id, rx))
+        self.conn.send_request(request).await
     }
 
     async fn recv_rpc_msg(
@@ -662,20 +765,10 @@ impl MitiBoxClient {
     }
 
     fn remove_pending_rpc(&self, req_id: u64) {
-        self.conn
-            .state
-            .lock()
-            .expect("client conn state lock")
-            .pending_rpcs
-            .remove(&req_id);
+        self.conn.remove_pending_rpc(req_id);
     }
 
     fn take_stream_init(&self, stream_id: u32) -> Option<StreamInit> {
-        self.conn
-            .state
-            .lock()
-            .expect("client conn state lock")
-            .pending_stream_inits
-            .remove(&stream_id)
+        self.conn.take_stream_init(stream_id)
     }
 }

@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
@@ -19,6 +20,7 @@ use crate::ownership::{
     generate_random_hex_16, ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId,
     StorageInspection, StorageOwnership, StorageToken,
 };
+use crate::pty::{RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
 use crate::snapshot::validate_ustar_snapshot;
 
 /// Handler invoked by `FakeRuntime` when a client connects to a simulated internal service port.
@@ -79,6 +81,13 @@ impl FakeRuntimeConfig {
         let mut cfg = Self::default();
         cfg.supported_capabilities
             .insert(Capability::ServiceStreamV1);
+        cfg
+    }
+
+    /// Configuration enabling `Capability::ShellAttachV1` backed by pure in-memory simulated PTYs.
+    pub fn with_shell_attach() -> Self {
+        let mut cfg = Self::default();
+        cfg.supported_capabilities.insert(Capability::ShellAttachV1);
         cfg
     }
 }
@@ -143,6 +152,8 @@ struct FakeState {
     storage: BTreeMap<EnvironmentId, FakeStorage>,
     containers: BTreeMap<String, ObservedContainer>,
     adopted: BTreeSet<EnvironmentId>,
+    simulated_servers: BTreeMap<(EnvironmentId, RunGeneration), BTreeSet<String>>,
+    active_ptys: Vec<(EnvironmentId, Arc<FakePty>)>,
     create_fault: Option<String>,
     start_fault: Option<FakeStartFault>,
     stop_fault: Option<FakeStopFault>,
@@ -174,7 +185,7 @@ impl std::fmt::Debug for FakeState {
 pub struct FakeRuntime {
     config: FakeRuntimeConfig,
     standalone_instance_id: RuntimeInstanceId,
-    state: Mutex<FakeState>,
+    state: Arc<Mutex<FakeState>>,
 }
 
 impl FakeRuntime {
@@ -182,7 +193,7 @@ impl FakeRuntime {
         Self {
             config,
             standalone_instance_id: RuntimeInstanceId::generate(),
-            state: Mutex::new(FakeState::default()),
+            state: Arc::new(Mutex::new(FakeState::default())),
         }
     }
 
@@ -192,6 +203,11 @@ impl FakeRuntime {
 
     pub fn with_service_streams() -> Self {
         Self::new(FakeRuntimeConfig::with_service_streams())
+    }
+
+    /// Construct a `FakeRuntime` with pure in-memory simulated PTYs (`Capability::ShellAttachV1`).
+    pub fn with_shell_attach() -> Self {
+        Self::new(FakeRuntimeConfig::with_shell_attach())
     }
 
     fn capability_set(&self) -> CapabilitySet {
@@ -501,6 +517,441 @@ impl FakeRuntime {
             ErrorCode::ServiceUnavailable,
             format!("environment '{env_id}' is not running"),
         ))
+    }
+
+    #[doc(hidden)]
+    pub fn force_lose_all_ptys(&self, env_id: &EnvironmentId) {
+        let ptys: Vec<Arc<FakePty>> = {
+            let state = self.state.lock().expect("fake state lock");
+            state
+                .active_ptys
+                .iter()
+                .filter(|(eid, _)| eid == env_id)
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        for pty in ptys {
+            pty.force_lose("simulated PTY loss");
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn active_pty_count(&self) -> usize {
+        let mut state = self.state.lock().expect("fake state lock");
+        state.active_ptys.retain(|(_, p)| !p.is_closed());
+        state.active_ptys.len()
+    }
+
+    #[doc(hidden)]
+    pub fn simulated_servers(&self, env_id: &EnvironmentId, gen: RunGeneration) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .simulated_servers
+            .get(&(env_id.clone(), gen))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FakeForeground {
+    Prompt,
+    Repl,
+    WatchResize,
+    ServerFg(String),
+    Sleep,
+}
+
+#[derive(Debug)]
+struct FakePtyInner {
+    output: VecDeque<u8>,
+    eof: bool,
+    closed: bool,
+    line_buf: Vec<u8>,
+    cols: u16,
+    rows: u16,
+    fg: FakeForeground,
+    exit: Option<RuntimePtyExit>,
+}
+
+struct FakePty {
+    env_id: EnvironmentId,
+    generation: RunGeneration,
+    runtime_state: Arc<Mutex<FakeState>>,
+    inner: Mutex<FakePtyInner>,
+    cv: Condvar,
+}
+
+impl std::fmt::Debug for FakePty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakePty")
+            .field("env_id", &self.env_id)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl FakePty {
+    fn new(
+        env_id: EnvironmentId,
+        generation: RunGeneration,
+        cols: u16,
+        rows: u16,
+        runtime_state: Arc<Mutex<FakeState>>,
+    ) -> Self {
+        let mut output = VecDeque::new();
+        output.extend(b"$ ");
+        Self {
+            env_id,
+            generation,
+            runtime_state,
+            inner: Mutex::new(FakePtyInner {
+                output,
+                eof: false,
+                closed: false,
+                line_buf: Vec::new(),
+                cols,
+                rows,
+                fg: FakeForeground::Prompt,
+                exit: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        let g = self.inner.lock().expect("fake pty lock");
+        g.closed || g.eof
+    }
+
+    fn push_bytes(inner: &mut FakePtyInner, bytes: &[u8]) {
+        inner.output.extend(bytes);
+    }
+
+    fn finish_locked(&self, inner: &mut FakePtyInner, exit: RuntimePtyExit) {
+        if inner.exit.is_none() {
+            inner.exit = Some(exit);
+        }
+        inner.eof = true;
+        inner.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn force_lose(&self, reason: &str) {
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        self.finish_locked(
+            &mut inner,
+            RuntimePtyExit::Lost {
+                reason: reason.to_string(),
+            },
+        );
+    }
+
+    fn register_server(&self, name: &str) {
+        let mut st = self.runtime_state.lock().expect("fake state lock");
+        st.simulated_servers
+            .entry((self.env_id.clone(), self.generation))
+            .or_default()
+            .insert(name.to_string());
+    }
+
+    fn unregister_server(&self, name: &str) {
+        let mut st = self.runtime_state.lock().expect("fake state lock");
+        if let Some(set) = st
+            .simulated_servers
+            .get_mut(&(self.env_id.clone(), self.generation))
+        {
+            set.remove(name);
+        }
+    }
+
+    fn list_servers(&self) -> Vec<String> {
+        let st = self.runtime_state.lock().expect("fake state lock");
+        st.simulated_servers
+            .get(&(self.env_id.clone(), self.generation))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn interrupt_locked(&self, inner: &mut FakePtyInner) {
+        if inner.closed || inner.eof {
+            return;
+        }
+        let fg = std::mem::replace(&mut inner.fg, FakeForeground::Prompt);
+        inner.line_buf.clear();
+        match fg {
+            FakeForeground::Prompt => {
+                Self::push_bytes(inner, b"^C\r\n$ ");
+            }
+            FakeForeground::Repl => {
+                Self::push_bytes(inner, b"^C\r\nINTERRUPTED\r\n$ ");
+            }
+            FakeForeground::WatchResize | FakeForeground::Sleep => {
+                Self::push_bytes(inner, b"^C\r\n$ ");
+            }
+            FakeForeground::ServerFg(name) => {
+                self.unregister_server(&name);
+                Self::push_bytes(inner, format!("^C\r\nSERVER_STOPPED:{name}\r\n$ ").as_bytes());
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    fn execute_prompt_line(&self, inner: &mut FakePtyInner, raw_line: &str) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            Self::push_bytes(inner, b"$ ");
+            return;
+        }
+        if line == "pwd" {
+            Self::push_bytes(inner, b"/workspace\r\n$ ");
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("echo ") {
+            Self::push_bytes(inner, rest.as_bytes());
+            Self::push_bytes(inner, b"\r\n$ ");
+            return;
+        }
+        if line == "echo" {
+            Self::push_bytes(inner, b"\r\n$ ");
+            return;
+        }
+        if line == "env_id" {
+            Self::push_bytes(
+                inner,
+                format!("{}:{}\r\n$ ", self.env_id, self.generation).as_bytes(),
+            );
+            return;
+        }
+        if line == "size" {
+            Self::push_bytes(inner, format!("{}x{}\r\n$ ", inner.cols, inner.rows).as_bytes());
+            return;
+        }
+        if line == "watch-resize" {
+            inner.fg = FakeForeground::WatchResize;
+            Self::push_bytes(
+                inner,
+                format!("WATCHING:{}x{}\r\n", inner.cols, inner.rows).as_bytes(),
+            );
+            return;
+        }
+        if line == "repl" {
+            inner.fg = FakeForeground::Repl;
+            Self::push_bytes(inner, b"REPL_READY\r\n");
+            return;
+        }
+        if line == "sleep" {
+            inner.fg = FakeForeground::Sleep;
+            Self::push_bytes(inner, b"SLEEPING\r\n");
+            return;
+        }
+        if let Some(name) = line.strip_prefix("server start ") {
+            let trimmed = name.trim();
+            self.register_server(trimmed);
+            Self::push_bytes(inner, format!("SERVER_STARTED:{trimmed}\r\n$ ").as_bytes());
+            return;
+        }
+        if let Some(name) = line.strip_prefix("server fg ") {
+            let trimmed = name.trim().to_string();
+            self.register_server(&trimmed);
+            inner.fg = FakeForeground::ServerFg(trimmed.clone());
+            Self::push_bytes(inner, format!("SERVER_STARTED:{trimmed}\r\n").as_bytes());
+            return;
+        }
+        if line == "server list" {
+            let list = self.list_servers().join(",");
+            Self::push_bytes(inner, format!("SERVERS:{list}\r\n$ ").as_bytes());
+            return;
+        }
+        if let Some(n_str) = line.strip_prefix("flood ") {
+            let target: usize = n_str.trim().parse().unwrap_or(0).min(16 * 1024 * 1024);
+            let mut emitted = 0usize;
+            let mut seq = 1usize;
+            while emitted < target {
+                let chunk = format!(
+                    "LINE-{seq:06}: 0123456789abcdef0123456789abcdef0123456789abcdef\r\n"
+                );
+                emitted += chunk.len();
+                Self::push_bytes(inner, chunk.as_bytes());
+                seq += 1;
+            }
+            Self::push_bytes(inner, b"$ ");
+            return;
+        }
+        if let Some(code_str) = line.strip_prefix("exit ") {
+            let code: i32 = code_str.trim().parse().unwrap_or(0);
+            self.finish_locked(inner, RuntimePtyExit::Exited { code });
+            return;
+        }
+        if line == "exit" {
+            self.finish_locked(inner, RuntimePtyExit::Exited { code: 0 });
+            return;
+        }
+        if let Some(sig_str) = line.strip_prefix("kill ") {
+            let signal: i32 = sig_str.trim().parse().unwrap_or(9);
+            self.finish_locked(inner, RuntimePtyExit::Signaled { signal });
+            return;
+        }
+        Self::push_bytes(inner, format!("unknown command: {line}\r\n$ ").as_bytes());
+    }
+}
+
+impl RuntimePty for FakePty {
+    fn read_output(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        while inner.output.is_empty() && !inner.eof {
+            inner = self.cv.wait(inner).expect("fake pty cv");
+        }
+        if inner.output.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(inner.output.len());
+        for slot in &mut buf[..n] {
+            *slot = inner.output.pop_front().expect("checked length");
+        }
+        Ok(n)
+    }
+
+    fn write_input(&self, data: &[u8]) -> Result<(), ApiError> {
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        if inner.closed || inner.eof {
+            return Err(ApiError::new(
+                ErrorCode::ShellLost,
+                "simulated interactive shell is closed",
+            ));
+        }
+
+        for &b in data {
+            if inner.closed || inner.eof {
+                break;
+            }
+            match b {
+                0x03 => {
+                    self.interrupt_locked(&mut inner);
+                }
+                0x04 => {
+                    let fg = std::mem::replace(&mut inner.fg, FakeForeground::Prompt);
+                    inner.line_buf.clear();
+                    match fg {
+                        FakeForeground::Repl => {
+                            Self::push_bytes(&mut inner, b"EOF\r\n$ ");
+                        }
+                        FakeForeground::Prompt => {
+                            self.finish_locked(&mut inner, RuntimePtyExit::Exited { code: 0 });
+                        }
+                        FakeForeground::ServerFg(name) => {
+                            self.unregister_server(&name);
+                            Self::push_bytes(
+                                &mut inner,
+                                format!("EOF\r\nSERVER_STOPPED:{name}\r\n$ ").as_bytes(),
+                            );
+                        }
+                        FakeForeground::WatchResize | FakeForeground::Sleep => {
+                            Self::push_bytes(&mut inner, b"EOF\r\n$ ");
+                        }
+                    }
+                }
+                b'\r' | b'\n' => {
+                    let raw = std::mem::take(&mut inner.line_buf);
+                    let line = String::from_utf8_lossy(&raw).into_owned();
+                    Self::push_bytes(&mut inner, b"\r\n");
+                    match inner.fg.clone() {
+                        FakeForeground::Prompt => self.execute_prompt_line(&mut inner, &line),
+                        FakeForeground::Repl => {
+                            Self::push_bytes(&mut inner, format!("> {line}\r\n").as_bytes());
+                        }
+                        FakeForeground::WatchResize
+                        | FakeForeground::ServerFg(_)
+                        | FakeForeground::Sleep => {}
+                    }
+                }
+                other => {
+                    inner.line_buf.push(other);
+                    Self::push_bytes(&mut inner, &[other]);
+                }
+            }
+        }
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), ApiError> {
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        if inner.closed || inner.eof {
+            return Err(ApiError::new(
+                ErrorCode::ShellLost,
+                "simulated interactive shell is closed",
+            ));
+        }
+        inner.cols = cols;
+        inner.rows = rows;
+        if inner.fg == FakeForeground::WatchResize {
+            Self::push_bytes(&mut inner, format!("RESIZED:{cols}x{rows}\r\n").as_bytes());
+            self.cv.notify_all();
+        }
+        Ok(())
+    }
+
+    fn signal(&self, signal: ShellSignal) -> Result<(), ApiError> {
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        if inner.closed || inner.eof {
+            return Err(ApiError::new(
+                ErrorCode::ShellLost,
+                "simulated interactive shell is closed",
+            ));
+        }
+        match signal {
+            ShellSignal::Interrupt => self.interrupt_locked(&mut inner),
+            ShellSignal::Terminate => {
+                if inner.fg == FakeForeground::Prompt {
+                    self.finish_locked(&mut inner, RuntimePtyExit::Signaled { signal: 15 });
+                } else {
+                    let fg = std::mem::replace(&mut inner.fg, FakeForeground::Prompt);
+                    inner.line_buf.clear();
+                    if let FakeForeground::ServerFg(name) = fg {
+                        self.unregister_server(&name);
+                        Self::push_bytes(
+                            &mut inner,
+                            format!("TERM\r\nSERVER_STOPPED:{name}\r\n$ ").as_bytes(),
+                        );
+                    } else {
+                        Self::push_bytes(&mut inner, b"TERM\r\n$ ");
+                    }
+                    self.cv.notify_all();
+                }
+            }
+            ShellSignal::Hangup => {
+                self.finish_locked(&mut inner, RuntimePtyExit::Signaled { signal: 1 });
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), ApiError> {
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        if let FakeForeground::ServerFg(ref name) = inner.fg.clone() {
+            self.unregister_server(name);
+        }
+        self.finish_locked(&mut inner, RuntimePtyExit::Signaled { signal: 1 });
+        Ok(())
+    }
+
+    fn wait_exit(&self) -> RuntimePtyExit {
+        let mut inner = self.inner.lock().expect("fake pty lock");
+        if let Some(ref exit) = inner.exit {
+            return exit.clone();
+        }
+        self.finish_locked(
+            &mut inner,
+            RuntimePtyExit::Lost {
+                reason: "simulated PTY terminated unexpectedly".to_string(),
+            },
+        );
+        inner.exit.clone().unwrap()
     }
 }
 
@@ -862,6 +1313,17 @@ impl RuntimeAdapter for FakeRuntime {
         }
         state.containers.remove(&found_id);
         state.adopted.remove(&ownership.env_id);
+        state
+            .simulated_servers
+            .remove(&(ownership.env_id.clone(), ownership.generation));
+        state.active_ptys.retain(|(eid, p)| {
+            if eid == &ownership.env_id {
+                let _ = p.close();
+                false
+            } else {
+                true
+            }
+        });
         Ok(())
     }
 
@@ -897,6 +1359,17 @@ impl RuntimeAdapter for FakeRuntime {
         }
         state.containers.remove(&found_id);
         state.adopted.remove(&ownership.env_id);
+        state
+            .simulated_servers
+            .remove(&(ownership.env_id.clone(), ownership.generation));
+        state.active_ptys.retain(|(eid, p)| {
+            if eid == &ownership.env_id {
+                let _ = p.close();
+                false
+            } else {
+                true
+            }
+        });
         Ok(())
     }
 
@@ -1117,10 +1590,56 @@ impl RuntimeAdapter for FakeRuntime {
 
     fn open_shell(&self, _req: RuntimeOpenShell) -> Result<RuntimeShellHandle, ApiError> {
         self.require_capability(Capability::ShellAttachV1)?;
-        Err(ApiError::unsupported_capability(
-            Capability::ShellAttachV1,
-            "interactive PTY backend is not implemented in fake runtime",
+        Err(ApiError::new(
+            ErrorCode::UnsupportedCapability,
+            "use RuntimeAdapter::spawn_pty via daemon ShellManager",
         ))
+    }
+
+    fn spawn_pty(&self, req: RuntimeSpawnPty) -> Result<Arc<dyn RuntimePty>, ApiError> {
+        self.require_ready()?;
+        self.require_capability(Capability::ShellAttachV1)?;
+        let mut state = self.state.lock().expect("fake state lock");
+        let found = state
+            .containers
+            .values()
+            .find(|c| {
+                req.ownership
+                    .container_id
+                    .as_deref()
+                    .is_some_and(|cid| c.container_id == cid)
+                    || c.container_name == req.ownership.container_name
+            })
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ShellUnavailable,
+                    "running container not found for simulated shell",
+                )
+            })?;
+        if !req.ownership.matches(&found) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "refusing to attach simulated shell with mismatched ownership",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        if found.state != ContainerRunState::Running {
+            return Err(ApiError::new(
+                ErrorCode::ShellUnavailable,
+                "simulated container is not running",
+            ));
+        }
+        let pty = Arc::new(FakePty::new(
+            req.ownership.env_id.clone(),
+            req.ownership.generation,
+            req.cols,
+            req.rows,
+            self.state.clone(),
+        ));
+        state.active_ptys.retain(|(_, p)| !p.is_closed());
+        state.active_ptys.push((req.ownership.env_id, pty.clone()));
+        Ok(pty)
     }
 
     fn resize_shell(
