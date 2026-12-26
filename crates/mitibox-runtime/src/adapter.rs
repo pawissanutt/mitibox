@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use mitibox_protocol::{
-    ApiError, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail, EnvironmentId,
-    EnvironmentSummary, ResourceProfile, RunGeneration, RuntimeHealth, ServiceInfo,
-    ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest, SnapshotFormat, SnapshotId,
-    SnapshotMetadata,
+    ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
+    EnvironmentId, EnvironmentSummary, ResourceProfile, RunGeneration, RuntimeHealth, ServiceInfo,
+    ServiceStatus, ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest,
+    SnapshotFormat, SnapshotId, SnapshotMetadata,
 };
 
 use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
@@ -79,12 +80,22 @@ pub struct RuntimeOpenServiceStream {
     pub internal_port: u16,
 }
 
+/// Connected private byte-stream transport backing an open internal service stream.
+#[derive(Debug)]
+pub enum RuntimeServiceTransport {
+    /// Connected native TCP socket inside a container's private network namespace.
+    Tcp(std::net::TcpStream),
+    /// Connected Unix socket pair endpoint used by the deterministic in-memory `FakeRuntime`.
+    Unix(std::os::unix::net::UnixStream),
+}
+
 /// Runtime-returned descriptor for an open internal loopback service stream.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RuntimeServiceStreamHandle {
     pub service_stream_id: ServiceStreamId,
     pub run_generation: RunGeneration,
     pub internal_port: u16,
+    pub transport: RuntimeServiceTransport,
 }
 
 /// Abstract runtime boundary implemented by production (rootless Podman) and test (`FakeRuntime`)
@@ -207,6 +218,24 @@ pub trait RuntimeAdapter: Send + Sync {
         env_id: &EnvironmentId,
         expected_generation: RunGeneration,
     ) -> Result<Vec<ServiceInfo>, ApiError>;
+
+    /// Passively inspect which numeric loopback ports are actively listening inside the running
+    /// environment's private network namespace.
+    fn probe_service_ports(
+        &self,
+        _env_id: &EnvironmentId,
+        _expected_generation: RunGeneration,
+        _ports: &[u16],
+    ) -> Result<BTreeMap<u16, ServiceStatus>, ApiError> {
+        let caps = self.info().capabilities;
+        let reason = caps
+            .unsupported_reason(Capability::ServiceStreamV1)
+            .unwrap_or("service stream probing is not supported by active runtime");
+        Err(ApiError::unsupported_capability(
+            Capability::ServiceStreamV1,
+            reason,
+        ))
+    }
 
     fn open_service_stream(
         &self,

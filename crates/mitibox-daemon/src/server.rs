@@ -1,28 +1,34 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
 use mitibox_protocol::messages::{ImportSnapshotUploadReady, ResponseOutcome};
 use mitibox_protocol::{
     negotiate_version, ApiError, CancelOperationResponse, Capability, EnvironmentId, ErrorCode,
-    Frame, FrameLimits, FrameType, ImportSnapshotRequest, Request, RequestEnvelope, Response,
-    ResponseEnvelope, RunGeneration, ServerHello, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES,
-    MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
+    Frame, FrameLimits, FrameType, ImportSnapshotRequest, OpenServiceStreamRequest,
+    OpenServiceStreamResponse, Request, RequestEnvelope, Response, ResponseEnvelope, RunGeneration,
+    ServerHello, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
 };
 use mitibox_runtime::{
     RuntimeAdapter, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
     RuntimeOpenShell,
 };
 use tokio::net::UnixStream;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::access::AccessLease;
 use crate::capacity::{CapacityUsage, HostCapacityLimits};
 use crate::lifecycle::{DaemonError, LifecycleManager};
+use crate::services::{run_service_stream_bridge, InboundStreamMsg, ServiceStreamIngress};
 use crate::socket::{current_euid, verify_peer_uid, PrivateUnixSocket};
+
+const RECENTLY_CLOSED_CAP: usize = 256;
+const WRITER_QUEUE_CAP: usize = 256;
 
 /// Configuration for `MitiBoxDaemon`.
 #[derive(Debug, Clone)]
@@ -30,6 +36,7 @@ pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub daemon_version: String,
     pub max_connections: usize,
+    pub max_total_service_streams: usize,
     pub handshake_timeout: Duration,
     pub max_operation_journal_entries: usize,
     /// Optional private `0700` state directory for durable daemon state.
@@ -47,6 +54,7 @@ impl DaemonConfig {
             socket_path: socket_path.into(),
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             max_connections: 64,
+            max_total_service_streams: 256,
             handshake_timeout: Duration::from_secs(5),
             max_operation_journal_entries: 4_096,
             state_dir: None,
@@ -129,6 +137,7 @@ impl MitiBoxDaemon {
             effective_state_dir.as_deref(),
             config.host_capacity,
             config.max_operation_journal_entries,
+            config.max_total_service_streams,
             runtime,
         )?);
 
@@ -191,6 +200,102 @@ impl MitiBoxDaemon {
     }
 }
 
+struct UploadIngress {
+    inbound_tx: mpsc::UnboundedSender<InboundStreamMsg>,
+    recv_window: Arc<AtomicU64>,
+    client_half_closed: bool,
+}
+
+enum ActiveConnStream {
+    Service(ServiceStreamIngress),
+    Upload(UploadIngress),
+}
+
+#[derive(Default)]
+struct ConnectionStreams {
+    next_stream_id: u32,
+    active: HashMap<u32, ActiveConnStream>,
+    recently_closed: VecDeque<u32>,
+}
+
+impl ConnectionStreams {
+    fn new() -> Self {
+        Self {
+            next_stream_id: 1,
+            active: HashMap::new(),
+            recently_closed: VecDeque::new(),
+        }
+    }
+
+    fn allocate_stream_id(&mut self, max_streams: usize) -> Result<u32, ApiError> {
+        if self.active.len() >= max_streams {
+            return Err(ApiError::new(
+                ErrorCode::ResourceLimitExceeded,
+                format!("connection active stream limit ({max_streams}) reached"),
+            )
+            .with_detail("limit_scope", "connection")
+            .with_detail("limit", max_streams.to_string()));
+        }
+        for _ in 0..1024 {
+            let id = self.next_stream_id;
+            self.next_stream_id = if id == u32::MAX { 1 } else { id + 1 };
+            if id != CONTROL_STREAM_ID
+                && !self.active.contains_key(&id)
+                && !self.recently_closed.contains(&id)
+            {
+                return Ok(id);
+            }
+        }
+        Err(ApiError::new(
+            ErrorCode::ResourceLimitExceeded,
+            "no stream identifiers available on this connection",
+        ))
+    }
+
+    fn mark_closed(&mut self, stream_id: u32) {
+        self.active.remove(&stream_id);
+        if !self.recently_closed.contains(&stream_id) {
+            if self.recently_closed.len() >= RECENTLY_CLOSED_CAP {
+                self.recently_closed.pop_front();
+            }
+            self.recently_closed.push_back(stream_id);
+        }
+    }
+
+    fn is_recently_closed(&self, stream_id: u32) -> bool {
+        self.recently_closed.contains(&stream_id)
+    }
+}
+
+struct UploadCloseGuard {
+    stream_id: u32,
+    streams: Arc<StdMutex<ConnectionStreams>>,
+}
+
+impl Drop for UploadCloseGuard {
+    fn drop(&mut self) {
+        self.streams
+            .lock()
+            .expect("connection streams lock")
+            .mark_closed(self.stream_id);
+    }
+}
+
+async fn queue_ok(writer_tx: &mpsc::Sender<Frame>, request_id: u64, response: Response) -> Result<(), ()> {
+    let envelope = ResponseEnvelope {
+        request_id,
+        outcome: ResponseOutcome::Ok { response },
+    };
+    let frame = Frame::control_json(&envelope).map_err(|_| ())?;
+    writer_tx.send(frame).await.map_err(|_| ())
+}
+
+async fn queue_error(writer_tx: &mpsc::Sender<Frame>, request_id: u64, error: ApiError) -> Result<(), ()> {
+    let envelope = ResponseEnvelope::err(request_id, error);
+    let frame = Frame::control_json(&envelope).map_err(|_| ())?;
+    writer_tx.send(frame).await.map_err(|_| ())
+}
+
 async fn handle_connection(
     mut stream: UnixStream,
     state: Arc<SharedState>,
@@ -204,15 +309,13 @@ async fn handle_connection(
         return;
     }
 
+    let rt_limits = state.lifecycle.runtime().info().limits;
     let frame_limits = FrameLimits {
-        max_payload_bytes: state
-            .lifecycle
-            .runtime()
-            .info()
-            .limits
+        max_payload_bytes: rt_limits
             .max_frame_payload_bytes
             .min(MAX_FRAME_PAYLOAD_BYTES),
     };
+    let max_streams_per_conn = (rt_limits.max_streams_per_connection as usize).max(1);
 
     // 2. Enforce handshake-first within `handshake_timeout`.
     let hello_frame = tokio::select! {
@@ -310,66 +413,424 @@ async fn handle_connection(
         }
     }
 
-    // 3. Process post-handshake RPCs and streams sequentially on this connection.
-    let mut next_stream_id: u32 = 1;
+    // 3. Split socket for multiplexed control RPCs, snapshot uploads, and service streams.
+    let (mut read_half, mut write_half) = stream.into_split();
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Frame>(WRITER_QUEUE_CAP);
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = writer_rx.recv().await {
+            if write_frame(&mut write_half, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let conn_streams = Arc::new(StdMutex::new(ConnectionStreams::new()));
+    let mut stream_tasks = tokio::task::JoinSet::new();
+    let mut fatal_err: Option<ApiError> = None;
+
     loop {
+        while stream_tasks.try_join_next().is_some() {}
         if *shutdown_rx.borrow() {
-            return;
+            break;
         }
         let frame = tokio::select! {
-            _ = shutdown_rx.changed() => return,
-            res = read_frame(&mut stream, frame_limits) => match res {
+            _ = shutdown_rx.changed() => break,
+            res = read_frame(&mut read_half, frame_limits) => match res {
                 Ok(Some(frame)) => frame,
-                Ok(None) => return,
+                Ok(None) => break,
                 Err(err) => {
-                    let _ = send_error(&mut stream, 0, err.to_api_error()).await;
-                    return;
+                    fatal_err = Some(err.to_api_error());
+                    break;
                 }
             }
         };
 
-        let Some(env) = decode_control_request(&mut stream, frame).await else {
-            return;
-        };
-
-        if env.request_id == 0 {
-            let _ = send_error(
-                &mut stream,
-                0,
-                ApiError::new(ErrorCode::InvalidRequest, "request_id must be >= 1"),
-            )
-            .await;
-            continue;
-        }
-
-        if let Request::ImportSnapshot(req) = env.request {
-            let fingerprint = Request::ImportSnapshot(req.clone()).canonical_fingerprint();
-            if handle_import_snapshot(
-                &mut stream,
-                &state,
-                env.request_id,
-                req,
-                fingerprint,
-                &mut next_stream_id,
-                frame_limits,
-            )
-            .await
-            .is_err()
-            {
-                return;
+        if frame.stream_id != CONTROL_STREAM_ID {
+            if let Some(err) = route_stream_frame(&conn_streams, frame) {
+                fatal_err = Some(err);
+                break;
             }
             continue;
         }
 
-        let response = dispatch_request(&state, env.request).await;
-        let send_res = match response {
-            Ok(resp) => send_ok(&mut stream, env.request_id, resp).await,
-            Err(err) => send_error(&mut stream, env.request_id, err).await,
+        if frame.frame_type != FrameType::ControlJson {
+            fatal_err = Some(ApiError::new(
+                ErrorCode::MalformedFrame,
+                format!(
+                    "expected ControlJson on stream 0, received {:?}",
+                    frame.frame_type
+                ),
+            ));
+            break;
+        }
+
+        let env = match serde_json::from_slice::<RequestEnvelope>(&frame.payload) {
+            Ok(env) => env,
+            Err(err) => {
+                fatal_err = Some(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("malformed control request JSON: {err}"),
+                ));
+                break;
+            }
         };
-        if send_res.is_err() {
-            return;
+
+        if env.request_id == 0 {
+            if queue_error(
+                &writer_tx,
+                0,
+                ApiError::new(ErrorCode::InvalidRequest, "request_id must be >= 1"),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        match env.request {
+            Request::ImportSnapshot(req) => {
+                let fingerprint = Request::ImportSnapshot(req.clone()).canonical_fingerprint();
+                if handle_import_snapshot_mux(
+                    &writer_tx,
+                    &state,
+                    &conn_streams,
+                    &mut stream_tasks,
+                    env.request_id,
+                    req,
+                    fingerprint,
+                    frame_limits,
+                    max_streams_per_conn,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            Request::OpenServiceStream(req) => {
+                if handle_open_service_stream_mux(
+                    &writer_tx,
+                    &state,
+                    &conn_streams,
+                    &mut stream_tasks,
+                    &shutdown_rx,
+                    env.request_id,
+                    req,
+                    frame_limits,
+                    max_streams_per_conn,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            Request::CreateEnvironment(_)
+            | Request::StartEnvironment { .. }
+            | Request::StopEnvironment { .. }
+            | Request::DeleteEnvironment { .. } => {
+                // Spawn mutating lifecycle operations detached so client disconnects leave work
+                // running AND concurrent service streams on the same socket stay responsive.
+                let state_cl = state.clone();
+                let wtx = writer_tx.clone();
+                let req_id = env.request_id;
+                let req = env.request;
+                tokio::spawn(async move {
+                    match dispatch_request(&state_cl, req).await {
+                        Ok(resp) => {
+                            let _ = queue_ok(&wtx, req_id, resp).await;
+                        }
+                        Err(err) => {
+                            let _ = queue_error(&wtx, req_id, err).await;
+                        }
+                    }
+                });
+            }
+            other => {
+                let send_res = match dispatch_request(&state, other).await {
+                    Ok(resp) => queue_ok(&writer_tx, env.request_id, resp).await,
+                    Err(err) => queue_error(&writer_tx, env.request_id, err).await,
+                };
+                if send_res.is_err() {
+                    break;
+                }
+            }
         }
     }
+
+    // Abort connection-scoped stream tasks first so all container sockets and permits release
+    // immediately without stopping running environments.
+    stream_tasks.abort_all();
+    while stream_tasks.join_next().await.is_some() {}
+
+    if let Some(err) = fatal_err {
+        let _ = queue_error(&writer_tx, 0, err).await;
+    }
+    drop(writer_tx);
+    let _ = timeout(Duration::from_secs(2), writer_task).await;
+}
+
+fn atomic_try_sub(target: &AtomicU64, amount: u64) -> bool {
+    let mut cur = target.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_sub(amount) else {
+            return false;
+        };
+        match target.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn atomic_try_add_bounded(target: &AtomicU64, amount: u64, max: u64) -> bool {
+    let mut cur = target.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(amount) else {
+            return false;
+        };
+        if next > max {
+            return false;
+        }
+        match target.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn route_stream_frame(conn_streams: &Arc<StdMutex<ConnectionStreams>>, frame: Frame) -> Option<ApiError> {
+    let mut guard = conn_streams.lock().expect("connection streams lock");
+    let stream_id = frame.stream_id;
+    let Some(entry) = guard.active.get_mut(&stream_id) else {
+        if guard.is_recently_closed(stream_id) {
+            return None;
+        }
+        return Some(ApiError::new(
+            ErrorCode::MalformedFrame,
+            format!("received frame for unknown stream {stream_id}"),
+        ));
+    };
+
+    match entry {
+        ActiveConnStream::Service(ingress) => match frame.frame_type {
+            FrameType::StreamData => {
+                if ingress.client_half_closed {
+                    return Some(ApiError::new(
+                        ErrorCode::MalformedFrame,
+                        "client sent StreamData after StreamHalfClose",
+                    ));
+                }
+                let chunk_len = frame.payload.len() as u64;
+                if !atomic_try_sub(&ingress.recv_window, chunk_len) {
+                    return Some(ApiError::new(
+                        ErrorCode::MalformedFrame,
+                        "client exceeded stream flow-control window",
+                    ));
+                }
+                let _ = ingress
+                    .inbound_tx
+                    .send(InboundStreamMsg::Data(frame.payload));
+                None
+            }
+            FrameType::StreamHalfClose => {
+                if !ingress.client_half_closed {
+                    ingress.client_half_closed = true;
+                    let _ = ingress.inbound_tx.send(InboundStreamMsg::HalfClose);
+                }
+                None
+            }
+            FrameType::StreamReset => {
+                let _ = ingress.inbound_tx.send(InboundStreamMsg::Reset);
+                guard.mark_closed(stream_id);
+                None
+            }
+            FrameType::StreamWindowUpdate => {
+                let credit = match frame.window_credit() {
+                    Ok(c) => c as u64,
+                    Err(err) => return Some(err.to_api_error()),
+                };
+                if !atomic_try_add_bounded(&ingress.send_window, credit, i64::MAX as u64) {
+                    return Some(ApiError::new(
+                        ErrorCode::MalformedFrame,
+                        "stream flow-control window overflow",
+                    ));
+                }
+                ingress.send_window_notify.notify_one();
+                None
+            }
+            other => Some(ApiError::new(
+                ErrorCode::MalformedFrame,
+                format!("unexpected frame type {other:?} on service stream {stream_id}"),
+            )),
+        },
+        ActiveConnStream::Upload(ingress) => match frame.frame_type {
+            FrameType::StreamData => {
+                if ingress.client_half_closed {
+                    return Some(ApiError::new(
+                        ErrorCode::MalformedFrame,
+                        "client sent StreamData after StreamHalfClose on upload",
+                    ));
+                }
+                let chunk_len = frame.payload.len() as u64;
+                if !atomic_try_sub(&ingress.recv_window, chunk_len) {
+                    return Some(ApiError::new(
+                        ErrorCode::MalformedFrame,
+                        "client exceeded stream flow-control window",
+                    ));
+                }
+                let _ = ingress
+                    .inbound_tx
+                    .send(InboundStreamMsg::Data(frame.payload));
+                None
+            }
+            FrameType::StreamHalfClose => {
+                if !ingress.client_half_closed {
+                    ingress.client_half_closed = true;
+                    let _ = ingress.inbound_tx.send(InboundStreamMsg::HalfClose);
+                }
+                None
+            }
+            FrameType::StreamReset => {
+                let _ = ingress.inbound_tx.send(InboundStreamMsg::Reset);
+                guard.mark_closed(stream_id);
+                None
+            }
+            other => Some(ApiError::new(
+                ErrorCode::MalformedFrame,
+                format!("unexpected frame type {other:?} during snapshot upload"),
+            )),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_open_service_stream_mux(
+    writer_tx: &mpsc::Sender<Frame>,
+    state: &Arc<SharedState>,
+    conn_streams: &Arc<StdMutex<ConnectionStreams>>,
+    stream_tasks: &mut tokio::task::JoinSet<()>,
+    shutdown_rx: &watch::Receiver<bool>,
+    request_id: u64,
+    req: OpenServiceStreamRequest,
+    frame_limits: FrameLimits,
+    max_streams_per_conn: usize,
+) -> Result<(), ()> {
+    if let Err(err) = req.validate() {
+        return queue_error(writer_tx, request_id, err.into()).await;
+    }
+
+    // Reserve a connection stream ID slot check before dialing container loopback.
+    let at_capacity = {
+        let guard = conn_streams.lock().expect("connection streams lock");
+        guard.active.len() >= max_streams_per_conn
+    };
+    if at_capacity {
+        return queue_error(
+            writer_tx,
+            request_id,
+            ApiError::new(
+                ErrorCode::ResourceLimitExceeded,
+                format!("connection active stream limit ({max_streams_per_conn}) reached"),
+            )
+            .with_detail("limit_scope", "connection")
+            .with_detail("limit", max_streams_per_conn.to_string()),
+        )
+        .await;
+    }
+
+    let opened = match state
+        .lifecycle
+        .open_service_stream(RuntimeOpenServiceStream {
+            env_id: req.env_id,
+            expected_generation: req.expected_generation,
+            internal_port: req.internal_port,
+        })
+        .await
+    {
+        Ok(opened) => opened,
+        Err(err) => return queue_error(writer_tx, request_id, err).await,
+    };
+
+    let initial_window_bytes = opened.initial_window_bytes;
+    let max_chunk_bytes = frame_limits.max_payload_bytes.min(64 * 1024);
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    let recv_window = Arc::new(AtomicU64::new(initial_window_bytes as u64));
+    let send_window = Arc::new(AtomicU64::new(initial_window_bytes as u64));
+    let send_window_notify = Arc::new(Notify::new());
+
+    let alloc_res = {
+        let mut guard = conn_streams.lock().expect("connection streams lock");
+        guard.allocate_stream_id(max_streams_per_conn).inspect(|&id| {
+            guard.active.insert(
+                id,
+                ActiveConnStream::Service(ServiceStreamIngress {
+                    inbound_tx,
+                    recv_window: recv_window.clone(),
+                    send_window: send_window.clone(),
+                    send_window_notify: send_window_notify.clone(),
+                    client_half_closed: false,
+                }),
+            );
+        })
+    };
+    let stream_id = match alloc_res {
+        Ok(id) => id,
+        Err(err) => {
+            drop(opened);
+            return queue_error(writer_tx, request_id, err).await;
+        }
+    };
+
+    let resp = OpenServiceStreamResponse {
+        service_stream_id: opened.handle.service_stream_id.clone(),
+        stream_id,
+        run_generation: opened.handle.run_generation,
+        internal_port: opened.handle.internal_port,
+        initial_window_bytes,
+    };
+
+    // Send OpenServiceStream response BEFORE spawning bridge so the client never observes
+    // stream frames before the open response arrives on stream 0.
+    if queue_ok(writer_tx, request_id, Response::OpenServiceStream(resp))
+        .await
+        .is_err()
+    {
+        conn_streams
+            .lock()
+            .expect("connection streams lock")
+            .mark_closed(stream_id);
+        drop(opened);
+        return Err(());
+    }
+
+    let streams_for_close = conn_streams.clone();
+    let on_closed: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |id| {
+        streams_for_close
+            .lock()
+            .expect("connection streams lock")
+            .mark_closed(id);
+    });
+    let wtx = writer_tx.clone();
+    let shutdown_sub = shutdown_rx.clone();
+    stream_tasks.spawn(async move {
+        run_service_stream_bridge(
+            stream_id,
+            opened,
+            max_chunk_bytes,
+            wtx,
+            inbound_rx,
+            recv_window,
+            send_window,
+            send_window_notify,
+            shutdown_sub,
+            on_closed,
+        )
+        .await;
+    });
+    Ok(())
 }
 
 async fn decode_control_request(
@@ -409,14 +870,17 @@ async fn decode_control_request(
     }
 }
 
-async fn handle_import_snapshot(
-    stream: &mut UnixStream,
-    state: &SharedState,
+#[allow(clippy::too_many_arguments)]
+async fn handle_import_snapshot_mux(
+    writer_tx: &mpsc::Sender<Frame>,
+    state: &Arc<SharedState>,
+    conn_streams: &Arc<StdMutex<ConnectionStreams>>,
+    stream_tasks: &mut tokio::task::JoinSet<()>,
     request_id: u64,
     req: ImportSnapshotRequest,
     fingerprint: String,
-    next_stream_id: &mut u32,
     frame_limits: FrameLimits,
+    max_streams_per_conn: usize,
 ) -> Result<(), ()> {
     let rt_info = state.lifecycle.runtime().info();
     if !rt_info.capabilities.supports(Capability::SnapshotImportV1) {
@@ -424,14 +888,13 @@ async fn handle_import_snapshot(
             .capabilities
             .unsupported_reason(Capability::SnapshotImportV1)
             .unwrap_or("snapshot import not supported");
-        let _ = send_error(
-            stream,
+        return queue_error(
+            writer_tx,
             request_id,
             ApiError::unsupported_capability(Capability::SnapshotImportV1, reason)
                 .with_operation_id(req.operation_id),
         )
         .await;
-        return Ok(());
     }
 
     match state
@@ -439,20 +902,14 @@ async fn handle_import_snapshot(
         .check_duplicate_before_upload(&req.operation_id, &fingerprint)
         .await
     {
-        Ok(Some(replayed)) => {
-            send_ok(stream, request_id, replayed).await?;
-            return Ok(());
-        }
+        Ok(Some(replayed)) => return queue_ok(writer_tx, request_id, replayed).await,
         Ok(None) => {}
-        Err(err) => {
-            send_error(stream, request_id, err).await?;
-            return Ok(());
-        }
+        Err(err) => return queue_error(writer_tx, request_id, err).await,
     }
 
     if req.declared_bytes == 0 || req.declared_bytes > rt_info.limits.snapshot.max_archive_bytes {
-        send_error(
-            stream,
+        return queue_error(
+            writer_tx,
             request_id,
             ApiError::new(
                 ErrorCode::SnapshotInvalid,
@@ -463,21 +920,39 @@ async fn handle_import_snapshot(
             )
             .with_operation_id(req.operation_id),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
-
-    let stream_id = *next_stream_id;
-    *next_stream_id = next_stream_id.checked_add(1).unwrap_or(1);
 
     let max_chunk_bytes = frame_limits.max_payload_bytes.min(64 * 1024);
     let initial_window_bytes = rt_info
         .limits
         .default_stream_window_bytes
         .max(max_chunk_bytes);
+    let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+    let recv_window = Arc::new(AtomicU64::new(initial_window_bytes as u64));
 
-    send_ok(
-        stream,
+    let alloc_res = {
+        let mut guard = conn_streams.lock().expect("connection streams lock");
+        guard.allocate_stream_id(max_streams_per_conn).inspect(|&id| {
+            guard.active.insert(
+                id,
+                ActiveConnStream::Upload(UploadIngress {
+                    inbound_tx,
+                    recv_window: recv_window.clone(),
+                    client_half_closed: false,
+                }),
+            );
+        })
+    };
+    let stream_id = match alloc_res {
+        Ok(id) => id,
+        Err(err) => {
+            return queue_error(writer_tx, request_id, err).await;
+        }
+    };
+
+    if queue_ok(
+        writer_tx,
         request_id,
         Response::ImportSnapshotUploadReady(ImportSnapshotUploadReady {
             stream_id,
@@ -485,139 +960,110 @@ async fn handle_import_snapshot(
             initial_window_bytes,
         }),
     )
-    .await?;
-
-    let mut archive_bytes = Vec::with_capacity(
-        usize::try_from(req.declared_bytes.min(1024 * 1024)).unwrap_or(1024 * 1024),
-    );
-    let mut window_remaining = initial_window_bytes as u64;
-
-    loop {
-        let frame = match read_frame(stream, frame_limits).await {
-            Ok(Some(f)) => f,
-            Ok(None) => return Err(()),
-            Err(err) => {
-                let _ = send_error(stream, request_id, err.to_api_error()).await;
-                return Err(());
-            }
-        };
-
-        if frame.stream_id != stream_id {
-            let _ = send_error(
-                stream,
-                request_id,
-                ApiError::new(
-                    ErrorCode::MalformedFrame,
-                    format!(
-                        "expected frame for snapshot upload stream {stream_id}, got stream {}",
-                        frame.stream_id
-                    ),
-                ),
-            )
-            .await;
-            return Err(());
-        }
-
-        match frame.frame_type {
-            FrameType::StreamData => {
-                let chunk_len = frame.payload.len() as u64;
-                if chunk_len > window_remaining {
-                    send_error(
-                        stream,
-                        request_id,
-                        ApiError::new(
-                            ErrorCode::MalformedFrame,
-                            "client exceeded stream flow-control window",
-                        )
-                        .with_operation_id(req.operation_id),
-                    )
-                    .await?;
-                    return Err(());
-                }
-                window_remaining -= chunk_len;
-
-                let new_total = archive_bytes.len() as u64 + chunk_len;
-                if new_total > req.declared_bytes {
-                    send_error(
-                        stream,
-                        request_id,
-                        ApiError::new(
-                            ErrorCode::SnapshotInvalid,
-                            format!(
-                                "uploaded bytes ({new_total}) exceed declared_bytes ({})",
-                                req.declared_bytes
-                            ),
-                        )
-                        .with_operation_id(req.operation_id),
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                archive_bytes.extend_from_slice(&frame.payload);
-
-                if window_remaining <= (initial_window_bytes as u64 / 2)
-                    && (archive_bytes.len() as u64) < req.declared_bytes
-                {
-                    let refill = initial_window_bytes - window_remaining as u32;
-                    if refill > 0 {
-                        let win_frame = Frame::stream_window_update(stream_id, refill)
-                            .expect("non-zero credit on non-zero stream");
-                        write_frame(stream, &win_frame).await.map_err(|_| ())?;
-                        window_remaining += refill as u64;
-                    }
-                }
-            }
-            FrameType::StreamHalfClose => break,
-            FrameType::StreamReset => {
-                send_error(
-                    stream,
-                    request_id,
-                    ApiError::new(
-                        ErrorCode::Cancelled,
-                        "snapshot upload cancelled by client via StreamReset",
-                    )
-                    .with_operation_id(req.operation_id),
-                )
-                .await?;
-                return Ok(());
-            }
-            other => {
-                send_error(
-                    stream,
-                    request_id,
-                    ApiError::new(
-                        ErrorCode::MalformedFrame,
-                        format!("unexpected frame type {other:?} during snapshot upload"),
-                    ),
-                )
-                .await?;
-                return Err(());
-            }
-        }
-    }
-
-    if archive_bytes.len() as u64 != req.declared_bytes {
-        send_error(
-            stream,
-            request_id,
-            ApiError::new(
-                ErrorCode::SnapshotInvalid,
-                format!(
-                    "truncated snapshot upload: received {} bytes, expected {}",
-                    archive_bytes.len(),
-                    req.declared_bytes
-                ),
-            )
-            .with_operation_id(req.operation_id),
-        )
-        .await?;
-        return Ok(());
+    .await
+    .is_err()
+    {
+        conn_streams
+            .lock()
+            .expect("connection streams lock")
+            .mark_closed(stream_id);
+        return Err(());
     }
 
     let lifecycle = state.lifecycle.clone();
-    let op_id = req.operation_id;
-    let res = tokio::spawn(async move {
-        lifecycle
+    let wtx = writer_tx.clone();
+    let streams_for_guard = conn_streams.clone();
+    stream_tasks.spawn(async move {
+        let _guard = UploadCloseGuard {
+            stream_id,
+            streams: streams_for_guard,
+        };
+        let mut archive_bytes = Vec::with_capacity(
+            usize::try_from(req.declared_bytes.min(1024 * 1024)).unwrap_or(1024 * 1024),
+        );
+        let mut consumed_since_update: u64 = 0;
+        let refill_threshold = (initial_window_bytes as u64 / 2).max(1);
+        let mut got_eof = false;
+
+        while let Some(msg) = inbound_rx.recv().await {
+            match msg {
+                InboundStreamMsg::Data(chunk) => {
+                    let new_total = archive_bytes.len() as u64 + chunk.len() as u64;
+                    if new_total > req.declared_bytes {
+                        let _ = queue_error(
+                            &wtx,
+                            request_id,
+                            ApiError::new(
+                                ErrorCode::SnapshotInvalid,
+                                format!(
+                                    "uploaded bytes ({new_total}) exceed declared_bytes ({})",
+                                    req.declared_bytes
+                                ),
+                            )
+                            .with_operation_id(req.operation_id),
+                        )
+                        .await;
+                        return;
+                    }
+                    archive_bytes.extend_from_slice(&chunk);
+                    consumed_since_update = consumed_since_update.saturating_add(chunk.len() as u64);
+
+                    if consumed_since_update >= refill_threshold
+                        && (archive_bytes.len() as u64) < req.declared_bytes
+                    {
+                        let refill = consumed_since_update.min(u32::MAX as u64) as u32;
+                        recv_window.fetch_add(refill as u64, Ordering::AcqRel);
+                        consumed_since_update -= refill as u64;
+                        if let Ok(win_frame) = Frame::stream_window_update(stream_id, refill) {
+                            if wtx.send(win_frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                InboundStreamMsg::HalfClose => {
+                    got_eof = true;
+                    break;
+                }
+                InboundStreamMsg::Reset => {
+                    let _ = queue_error(
+                        &wtx,
+                        request_id,
+                        ApiError::new(
+                            ErrorCode::Cancelled,
+                            "snapshot upload cancelled by client via StreamReset",
+                        )
+                        .with_operation_id(req.operation_id),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        if !got_eof {
+            return;
+        }
+        if archive_bytes.len() as u64 != req.declared_bytes {
+            let _ = queue_error(
+                &wtx,
+                request_id,
+                ApiError::new(
+                    ErrorCode::SnapshotInvalid,
+                    format!(
+                        "truncated snapshot upload: received {} bytes, expected {}",
+                        archive_bytes.len(),
+                        req.declared_bytes
+                    ),
+                )
+                .with_operation_id(req.operation_id),
+            )
+            .await;
+            return;
+        }
+
+        let op_id = req.operation_id;
+        let res = lifecycle
             .import_snapshot(
                 op_id,
                 fingerprint,
@@ -627,15 +1073,16 @@ async fn handle_import_snapshot(
                     archive_bytes,
                 },
             )
-            .await
-    })
-    .await
-    .map_err(|_| ())?;
-
-    match res {
-        Ok(response) => send_ok(stream, request_id, response).await?,
-        Err(err) => send_error(stream, request_id, err).await?,
-    }
+            .await;
+        match res {
+            Ok(response) => {
+                let _ = queue_ok(&wtx, request_id, response).await;
+            }
+            Err(err) => {
+                let _ = queue_error(&wtx, request_id, err).await;
+            }
+        }
+    });
     Ok(())
 }
 
@@ -788,27 +1235,7 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
             Ok(Response::ListServices { services })
         }
         Request::OpenServiceStream(req) => {
-            req.validate()?;
-            let handle = lifecycle
-                .open_service_stream(RuntimeOpenServiceStream {
-                    env_id: req.env_id,
-                    expected_generation: req.expected_generation,
-                    internal_port: req.internal_port,
-                })
-                .await?;
-            Ok(Response::OpenServiceStream(
-                mitibox_protocol::OpenServiceStreamResponse {
-                    service_stream_id: handle.service_stream_id,
-                    stream_id: 0,
-                    run_generation: handle.run_generation,
-                    internal_port: handle.internal_port,
-                    initial_window_bytes: lifecycle
-                        .runtime()
-                        .info()
-                        .limits
-                        .default_stream_window_bytes,
-                },
-            ))
+            unreachable!("handled in multiplexed stream path: {req:?}")
         }
         Request::CancelOperation { operation_id } => {
             let rt_info = lifecycle.runtime().info();

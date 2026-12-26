@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod fake;
+pub mod netns;
 pub mod ownership;
 pub mod podman;
 pub mod quotafs;
@@ -12,9 +13,11 @@ pub mod snapshot;
 
 pub use adapter::{
     RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeServiceTransport, RuntimeShellHandle,
+    StartContainerError,
 };
-pub use fake::{FakeRuntime, FakeRuntimeConfig, FakeStartFault, FakeStopFault};
+pub use fake::{FakeRuntime, FakeRuntimeConfig, FakeServiceHandler, FakeStartFault, FakeStopFault};
+pub use netns::{ContainerNetnsTarget, NamespaceId};
 pub use ownership::{
     container_relates_to_env, generate_random_hex_16, ContainerRunState, ObservedContainer,
     OwnershipToken, RunOwnership, RuntimeInstanceId, StorageInspection, StorageOwnership,

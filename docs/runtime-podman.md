@@ -75,7 +75,33 @@ Every started environment enforces:
 - `PodmanRuntime` reloads persisted snapshot metadata from `<state_dir>/snapshots/` on startup and intentionally does **not** kill running containers when dropped.
 - `mitibox-quotafs` runs with `--persist --pid-file <env_dir>/quotafs.meta.json` inside `setsid` and ignores `SIGPIPE` and stdin EOF so quota-enforced mounts stay healthy across daemon shutdown, crash, and restart. Post-restart shutdown verifies PID `starttime` ticks (`/proc/<pid>/stat`) and `/proc/<pid>/cmdline` before signaling.
 
-Opaque API IDs (`env_*`, `snap_*`) never expose Podman container IDs, image digests, ownership tokens, or host storage paths over the Unix socket protocol.
+Opaque API IDs (`env_*`, `snap_*`, `svc_*`) never expose Podman container IDs, image digests, ownership tokens, or host storage paths over the Unix socket protocol.
+
+---
+
+## 3.1 Namespace-Local Private Service Connector (`service_stream_v1`)
+
+MitiBox exposes internal web services inside `--network=none` rootless Podman containers without
+publishing host ports, joining the host network, or running any inbound TCP listener:
+
+- **Namespace entry + `SCM_RIGHTS` FD passing** (`crates/mitibox-runtime/src/netns.rs`):
+  - Before dialing, the runtime validates `HostConfig.NetworkMode == "none"`, captures the
+    container init PID's `/proc/<pid>/stat` starttime ticks and `/proc/<pid>/ns/net` `(dev, ino)`,
+    and confirms the target namespace differs from `/proc/self/ns/net`.
+  - A short-lived `fork()` child running strictly async-signal-safe raw `libc` syscalls enters the
+    owning user namespace (`ioctl(net_fd, NS_GET_USERNS)` with `/proc/<pid>/ns/user` fallback) and
+    the container network namespace (`setns(CLONE_NEWNET)`), re-verifies `/proc/self/ns/net`, dials
+    hardcoded IPv4 `127.0.0.1:<internal_port>`, passes the connected kernel TCP socket back over
+    `SCM_RIGHTS`, and exits immediately. No container PIDs are consumed and no proxy daemon lingers.
+  - `ECONNREFUSED` inside the container maps distinctly to `ErrorCode::ServiceNotListening`; stopped
+    environments, namespace mismatches, connector faults, and timeouts map to
+    `ErrorCode::ServiceUnavailable`.
+  - Passive service inspection (`list_services` / `inspect_service`) verifies starttime and netns
+    identity before and after reading `/proc/<pid>/net/tcp` and `/proc/<pid>/net/tcp6` (`TCP_LISTEN`
+    on loopback/wildcard).
+  - Active streams preserve native HTTP, WebSocket, TCP half-close (`shutdown(SHUT_WR)`),
+    credit-based backpressure, cancellation, and immediate teardown on stop, delete, or generation
+    change.
 
 ---
 

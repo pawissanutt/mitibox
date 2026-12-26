@@ -332,6 +332,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                     }
                     println!("generation: {}", detail.run_generation);
                     println!("snapshot:   {} ({})", detail.snapshot_id, detail.snapshot_digest);
+                    println!("streams:    {} active service stream(s)", detail.active_service_streams);
+                    if !detail.declared_services.is_empty() {
+                        let list: Vec<String> = detail
+                            .declared_services
+                            .iter()
+                            .map(|s| format!("{}:{}", s.name, s.internal_port))
+                            .collect();
+                        println!("services:   {}", list.join(", "));
+                    }
                 }
             }
             EnvAction::Create {

@@ -25,25 +25,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentState, EnvironmentSummary, ErrorCode, NetworkMode, ResourceProfile,
-    RunGeneration, RuntimeHealth, ServiceInfo, ServiceStatus, ShellId, ShellSignal, SnapshotDigest,
-    SnapshotId, SnapshotMetadata, UnsupportedCapability,
+    RunGeneration, RuntimeHealth, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId,
+    ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeServiceTransport, RuntimeShellHandle,
+    StartContainerError,
+};
+use crate::netns::{
+    dial_container_loopback, inspect_process_netns, probe_loopback_listening_ports,
+    ContainerNetnsTarget,
 };
 use crate::ownership::{
-    ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId, StorageInspection,
-    StorageOwnership, StorageToken,
+    generate_random_hex_16, ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId,
+    StorageInspection, StorageOwnership, StorageToken,
 };
 use crate::quotafs::{read_proc_starttime, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
 use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot};
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SERVICE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER_MARKER_FILE: &str = ".mitibox-owner.json";
 const QUOTAFS_META_FILE: &str = "quotafs.meta.json";
 const CPU_PERIOD_MICROS: u64 = 100_000;
@@ -1020,6 +1026,8 @@ fn force_unmount(podman_bin: &Path, mountpoint: &Path) {
 struct ActiveContainer {
     container_id: String,
     _container_name: String,
+    generation: RunGeneration,
+    netns_target: ContainerNetnsTarget,
 }
 
 struct StandaloneEnvRecord {
@@ -1238,6 +1246,7 @@ impl PodmanRuntime {
         let mut set = BTreeSet::new();
         set.insert(Capability::LifecycleV1);
         set.insert(Capability::SnapshotImportV1);
+        set.insert(Capability::ServiceStreamV1);
         set.insert(Capability::StreamCancellationV1);
         set
     }
@@ -1458,6 +1467,100 @@ impl PodmanRuntime {
             );
             StartContainerError::Uncertain { reason, error: err }
         }
+    }
+
+    fn resolve_container_netns_target(
+        &self,
+        container_id: &str,
+    ) -> Result<ContainerNetnsTarget, ApiError> {
+        let out = run_command(
+            &self.config.podman_bin,
+            &["inspect", "--format", "json", container_id],
+        )?;
+        if !out.status.success() {
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!(
+                    "failed to inspect container network namespace: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+        let items: Vec<Value> = serde_json::from_slice(&out.stdout).map_err(|e| {
+            ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!("invalid container inspect JSON: {e}"),
+            )
+        })?;
+        let item = items.first().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                "container not found during network namespace inspection",
+            )
+        })?;
+        let running = item
+            .get("State")
+            .and_then(|s| s.get("Running"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !running {
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                "container is not running",
+            ));
+        }
+        let network_mode = item
+            .get("HostConfig")
+            .and_then(|h| h.get("NetworkMode"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if network_mode != "none" {
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!(
+                    "refusing service stream for container with unsupported network mode '{network_mode}'"
+                ),
+            ));
+        }
+        let pid = item
+            .get("State")
+            .and_then(|s| s.get("Pid"))
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    "container has no active init PID",
+                )
+            })?;
+        inspect_process_netns(pid)
+    }
+
+    fn lookup_active_netns(
+        &self,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+    ) -> Result<ContainerNetnsTarget, ApiError> {
+        let state = self.state.lock().expect("podman state lock");
+        let Some(active) = state.active_containers.get(env_id) else {
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!("environment '{env_id}' is not running"),
+            ));
+        };
+        if active.generation != expected_generation {
+            return Err(ApiError::new(
+                ErrorCode::StaleGeneration,
+                format!(
+                    "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                    active.generation
+                ),
+            )
+            .with_detail("expected_generation", expected_generation.to_string())
+            .with_detail("current_generation", active.generation.to_string()));
+        }
+        Ok(active.netns_target)
     }
 
     /// Execute a command inside a running environment (helper for integration verification).
@@ -2026,11 +2129,20 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
 
+        let netns_target = match self.resolve_container_netns_target(&observed.container_id) {
+            Ok(target) => target,
+            Err(e) => {
+                return Err(self.rollback_failed_start(&owned_with_id, &env_dir, e));
+            }
+        };
+
         self.state.lock().expect("podman state lock").active_containers.insert(
             ownership.env_id.clone(),
             ActiveContainer {
                 container_id: observed.container_id.clone(),
                 _container_name: observed.container_name,
+                generation: ownership.generation,
+                netns_target,
             },
         );
         Ok(observed.container_id)
@@ -2066,11 +2178,14 @@ impl RuntimeAdapter for PodmanRuntime {
                 "container is not running and cannot be adopted",
             ));
         }
+        let netns_target = self.resolve_container_netns_target(&observed.container_id)?;
         self.state.lock().expect("podman state lock").active_containers.insert(
             ownership.env_id.clone(),
             ActiveContainer {
                 container_id: observed.container_id,
                 _container_name: observed.container_name,
+                generation: ownership.generation,
+                netns_target,
             },
         );
         Ok(())
@@ -2562,44 +2677,102 @@ impl RuntimeAdapter for PodmanRuntime {
         expected_generation: RunGeneration,
     ) -> Result<Vec<ServiceInfo>, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
-        let state = self.state.lock().expect("podman state lock");
-        let rec = state.standalone_envs.get(env_id).ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::NotFound,
-                format!("environment '{env_id}' was not found"),
+        let (is_running, declared) = {
+            let state = self.state.lock().expect("podman state lock");
+            let rec = state.standalone_envs.get(env_id).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("environment '{env_id}' was not found"),
+                )
+            })?;
+            if expected_generation != rec.run_generation {
+                return Err(ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    format!(
+                        "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                        rec.run_generation
+                    ),
+                )
+                .with_detail("expected_generation", expected_generation.to_string())
+                .with_detail("current_generation", rec.run_generation.to_string()));
+            }
+            (
+                rec.state == EnvironmentState::Running,
+                rec.declared_services.clone(),
             )
-        })?;
-        if expected_generation != rec.run_generation {
-            return Err(ApiError::new(
-                ErrorCode::StaleGeneration,
-                format!(
-                    "stale run generation for '{env_id}': expected {expected_generation}, current {}",
-                    rec.run_generation
-                ),
-            ));
-        }
-        let status = if rec.state == EnvironmentState::Running {
-            ServiceStatus::Declared
-        } else {
-            ServiceStatus::Unavailable
         };
-        Ok(rec
-            .declared_services
-            .iter()
-            .map(|svc| ServiceInfo {
-                name: svc.name.clone(),
-                internal_port: svc.internal_port,
-                status,
+        if !is_running {
+            return Ok(declared
+                .into_iter()
+                .map(|svc| ServiceInfo {
+                    name: svc.name,
+                    internal_port: svc.internal_port,
+                    status: ServiceStatus::Unavailable,
+                })
+                .collect());
+        }
+        let ports: Vec<u16> = declared.iter().map(|s| s.internal_port).collect();
+        let probed = if ports.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.probe_service_ports(env_id, expected_generation, &ports)
+                .unwrap_or_default()
+        };
+        Ok(declared
+            .into_iter()
+            .map(|svc| {
+                let status = probed
+                    .get(&svc.internal_port)
+                    .copied()
+                    .unwrap_or(ServiceStatus::Unavailable);
+                ServiceInfo {
+                    name: svc.name,
+                    internal_port: svc.internal_port,
+                    status,
+                }
             })
             .collect())
     }
 
+    fn probe_service_ports(
+        &self,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+        ports: &[u16],
+    ) -> Result<BTreeMap<u16, ServiceStatus>, ApiError> {
+        self.require_capability(Capability::ServiceStreamV1)?;
+        let netns_target = self.lookup_active_netns(env_id, expected_generation)?;
+        probe_loopback_listening_ports(&netns_target, ports)
+    }
+
     fn open_service_stream(
         &self,
-        _req: RuntimeOpenServiceStream,
+        req: RuntimeOpenServiceStream,
     ) -> Result<RuntimeServiceStreamHandle, ApiError> {
         self.require_capability(Capability::ServiceStreamV1)?;
-        unreachable!("service_stream_v1 is unsupported in T-2742")
+        if !req.expected_generation.is_started() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "expected_generation must be >= 1 for a running environment",
+            ));
+        }
+        if req.internal_port == 0 {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "internal_port must be in 1..=65535",
+            ));
+        }
+        let netns_target = self.lookup_active_netns(&req.env_id, req.expected_generation)?;
+        let tcp = dial_container_loopback(&netns_target, req.internal_port, SERVICE_DIAL_TIMEOUT)?;
+        let service_stream_id =
+            ServiceStreamId::parse(format!("svc_{}", generate_random_hex_16()))
+                .expect("generated ServiceStreamId is valid");
+        Ok(RuntimeServiceStreamHandle {
+            service_stream_id,
+            run_generation: req.expected_generation,
+            internal_port: req.internal_port,
+            transport: RuntimeServiceTransport::Tcp(tcp),
+        })
     }
 }
 

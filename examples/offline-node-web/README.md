@@ -6,6 +6,16 @@ no host bind mounts and no network downloads.
 It binds exclusively to `127.0.0.1:${PORT:-3000}` inside the environment's private network
 namespace and persists hit counts atomically to `${MITIBOX_DATA_DIR:-/data}/hits.json`.
 
+Endpoints on `server.js`:
+- `GET /health` — plain-text `ok`
+- `GET /` — JSON instance metadata and persistent hit counter
+- `POST /echo` — JSON echoing `{ instance, port, body }`
+- `GET /ws` — zero-dependency RFC 6455 WebSocket upgrade echoing text (`echo:<instance>:<payload>`), binary (`<instance>:<bytes>`), Ping/Pong, and Close frames
+
+Optional TCP half-close fixture (`halfclose.js`):
+- Listens on `127.0.0.1:${HALFCLOSE_PORT:-3001}` with `allowHalfOpen: true`
+- Buffers all client bytes until client sends write-side EOF (`FIN`), then replies `HALFCLOSE_OK:<instance>:<bytes>:<payload>\n` and closes its write side
+
 ## Preparing Dependencies Offline
 
 MitiBox environments default to offline networking and set `NPM_CONFIG_OFFLINE=true` and

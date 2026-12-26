@@ -163,8 +163,15 @@ impl CreateEnvironmentRequest {
             });
         }
         let mut seen_ports = std::collections::BTreeSet::new();
+        let mut seen_names = std::collections::BTreeSet::new();
         for svc in &self.declared_services {
             svc.validate()?;
+            if !seen_names.insert(svc.name.as_str()) {
+                return Err(ValidationError::OutOfBounds {
+                    field: "declared_services",
+                    reason: format!("duplicate service name '{}'", svc.name),
+                });
+            }
             if !seen_ports.insert(svc.internal_port) {
                 return Err(ValidationError::OutOfBounds {
                     field: "declared_services",
@@ -399,4 +406,100 @@ pub enum Response {
     },
     OpenServiceStream(OpenServiceStreamResponse),
     CancelOperation(CancelOperationResponse),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_create_req(services: Vec<DeclaredService>) -> CreateEnvironmentRequest {
+        CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_test_create_1").unwrap(),
+            snapshot_id: SnapshotId::parse("snap_0123456789abcdef").unwrap(),
+            name: Some("svc-test".to_string()),
+            resources: ResourceProfile::default(),
+            declared_services: services,
+        }
+    }
+
+    #[test]
+    fn create_env_validates_declared_service_bounds_and_uniqueness() {
+        let valid = sample_create_req(vec![
+            DeclaredService {
+                name: "web".to_string(),
+                internal_port: 3000,
+            },
+            DeclaredService {
+                name: "halfclose".to_string(),
+                internal_port: 3001,
+            },
+        ]);
+        assert!(valid.validate(2).is_ok());
+        assert!(valid.validate(1).is_err());
+
+        let dup_name = sample_create_req(vec![
+            DeclaredService {
+                name: "web".to_string(),
+                internal_port: 3000,
+            },
+            DeclaredService {
+                name: "web".to_string(),
+                internal_port: 3001,
+            },
+        ]);
+        assert!(dup_name.validate(4).is_err());
+
+        let dup_port = sample_create_req(vec![
+            DeclaredService {
+                name: "web".to_string(),
+                internal_port: 3000,
+            },
+            DeclaredService {
+                name: "api".to_string(),
+                internal_port: 3000,
+            },
+        ]);
+        assert!(dup_port.validate(4).is_err());
+
+        let zero_port = sample_create_req(vec![DeclaredService {
+            name: "web".to_string(),
+            internal_port: 0,
+        }]);
+        assert!(zero_port.validate(4).is_err());
+
+        let bad_name = sample_create_req(vec![DeclaredService {
+            name: "web/host".to_string(),
+            internal_port: 3000,
+        }]);
+        assert!(bad_name.validate(4).is_err());
+    }
+
+    #[test]
+    fn open_service_stream_rejects_invalid_target_and_arbitrary_upstream_fields() {
+        let env_id = EnvironmentId::parse("env_0123456789abcdef").unwrap();
+
+        let zero_gen = OpenServiceStreamRequest {
+            env_id: env_id.clone(),
+            expected_generation: RunGeneration::NEVER_STARTED,
+            internal_port: 3000,
+        };
+        assert!(zero_gen.validate().is_err());
+
+        let zero_port = OpenServiceStreamRequest {
+            env_id,
+            expected_generation: RunGeneration::new(1),
+            internal_port: 0,
+        };
+        assert!(zero_port.validate().is_err());
+
+        for field in ["host", "addr", "ip", "url", "target"] {
+            let payload = format!(
+                r#"{{"env_id":"env_0123456789abcdef","expected_generation":1,"internal_port":3000,"{field}":"127.0.0.1"}}"#
+            );
+            assert!(
+                serde_json::from_str::<OpenServiceStreamRequest>(&payload).is_err(),
+                "expected unknown field '{field}' to be rejected"
+            );
+        }
+    }
 }

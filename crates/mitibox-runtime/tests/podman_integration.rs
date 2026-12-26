@@ -190,7 +190,7 @@ async fn two_offline_node_instances_share_port_3000_with_distinct_persistent_wri
     assert!(client.supports(Capability::LifecycleV1));
     assert!(client.supports(Capability::SnapshotImportV1));
     assert!(!client.supports(Capability::ShellAttachV1));
-    assert!(!client.supports(Capability::ServiceStreamV1));
+    assert!(client.supports(Capability::ServiceStreamV1));
 
     // Pack and import the offline Node web example snapshot ONCE.
     let (archive, _validated) =
@@ -1360,4 +1360,462 @@ async fn podman_interrupted_create_and_delete_cleanup() {
     assert_not_mounted_in_podman_unshare(&env_del_dir.join("mnt"));
 
     d2.shutdown().await;
+}
+
+fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | (opcode & 0x0f));
+    if payload.len() < 126 {
+        out.push(0x80 | (payload.len() as u8));
+    } else if payload.len() <= u16::MAX as usize {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    let key = [0x21u8, 0x43, 0x65, 0x87];
+    out.extend_from_slice(&key);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ key[i & 3]);
+    }
+    out
+}
+
+async fn read_ws_server_frame(stream: &mut mitibox_client::ServiceStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 2];
+    let mut got = 0;
+    while got < 2 {
+        let n = stream.read(&mut hdr[got..]).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading websocket frame header");
+        got += n;
+    }
+    let opcode = hdr[0] & 0x0f;
+    let lb = hdr[1] & 0x7f;
+    let len = if lb < 126 {
+        lb as usize
+    } else if lb == 126 {
+        let mut ext = [0u8; 2];
+        let mut k = 0;
+        while k < 2 {
+            k += stream.read(&mut ext[k..]).await.unwrap();
+        }
+        u16::from_be_bytes(ext) as usize
+    } else {
+        let mut ext = [0u8; 8];
+        let mut k = 0;
+        while k < 8 {
+            k += stream.read(&mut ext[k..]).await.unwrap();
+        }
+        u64::from_be_bytes(ext) as usize
+    };
+    let mut payload = vec![0u8; len];
+    let mut k = 0;
+    while k < len {
+        let n = stream.read(&mut payload[k..]).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading websocket frame payload");
+        k += n;
+    }
+    (opcode, payload)
+}
+
+async fn read_http_upgrade_headers(stream: &mut mitibox_client::ServiceStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF before HTTP 101 headers");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
+        }
+    }
+}
+
+async fn http_request_over_stream(
+    client: &mut MitiBoxClient,
+    env_id: &mitibox_protocol::EnvironmentId,
+    generation: RunGeneration,
+    port: u16,
+    raw_req: &[u8],
+) -> String {
+    let mut stream = client
+        .open_service_stream(mitibox_protocol::OpenServiceStreamRequest {
+            env_id: env_id.clone(),
+            expected_generation: generation,
+            internal_port: port,
+        })
+        .await
+        .unwrap();
+    stream.write_all(raw_req).await.unwrap();
+    let bytes = stream.read_to_end().await.unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+async fn podman_private_service_streams_same_port_host_decoy_websocket_half_close_and_one_sided_stop()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    // 1. Bind a real host loopback decoy on 127.0.0.1:3000.
+    let decoy = TcpListener::bind("127.0.0.1:3000")
+        .await
+        .expect("host port 3000 must be free for host decoy test");
+    let decoy_hits = Arc::new(AtomicUsize::new(0));
+    let decoy_hits_cl = decoy_hits.clone();
+    let decoy_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = decoy.accept().await {
+            decoy_hits_cl.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nHOST_DECOY")
+                .await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = make_private_state_dir(tmp.path(), "state");
+    let sock_path = tmp.path().join("sock/mitiboxd.sock");
+    let image = resolve_test_pinned_image();
+
+    let runtime = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image.clone())).unwrap());
+    let daemon = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), runtime.clone())
+        .await
+        .unwrap();
+    let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    assert!(client.supports(Capability::ServiceStreamV1));
+
+    let status = client.status().await.unwrap();
+    let (archive, _) =
+        pack_directory_snapshot(&example_app_dir(), &status.limits.snapshot).unwrap();
+    let snap = client
+        .import_snapshot(
+            OperationId::parse("op_svc_snap").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+
+    let profile = ResourceProfile {
+        cpu_millicores: 500,
+        memory_mib: 128,
+        pids_max: 64,
+        writable_disk_mib: 64,
+        max_service_streams: 4,
+        ..ResourceProfile::default()
+    };
+
+    let services = vec![
+        DeclaredService {
+            name: "web".to_string(),
+            internal_port: 3000,
+        },
+        DeclaredService {
+            name: "halfclose".to_string(),
+            internal_port: 3001,
+        },
+    ];
+
+    let env_a = client
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_svc_create_a").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id.clone(),
+            name: Some("svc-copy-a".to_string()),
+            resources: profile.clone(),
+            declared_services: services.clone(),
+        })
+        .await
+        .unwrap()
+        .environment;
+    let env_b = client
+        .create_environment(CreateEnvironmentRequest {
+            operation_id: OperationId::parse("op_svc_create_b").unwrap(),
+            snapshot_id: snap.snapshot.snapshot_id.clone(),
+            name: Some("svc-copy-b".to_string()),
+            resources: profile,
+            declared_services: services,
+        })
+        .await
+        .unwrap()
+        .environment;
+
+    client
+        .start_environment(OperationId::parse("op_svc_start_a1").unwrap(), env_a.env_id.clone())
+        .await
+        .unwrap();
+    client
+        .start_environment(OperationId::parse("op_svc_start_b1").unwrap(), env_b.env_id.clone())
+        .await
+        .unwrap();
+
+    // 2. Before starting in-container servers: NotListening (never hits host decoy).
+    let pre_svcs = client
+        .list_services(env_a.env_id.clone(), RunGeneration::new(1))
+        .await
+        .unwrap();
+    assert_eq!(pre_svcs[0].status, mitibox_protocol::ServiceStatus::NotListening);
+    let err = client
+        .open_service_stream(mitibox_protocol::OpenServiceStreamRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: RunGeneration::new(1),
+            internal_port: 3000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mitibox_client::ClientError::Api(e) if e.code == ErrorCode::ServiceNotListening));
+    assert_eq!(decoy_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Start server.js (3000) and halfclose.js (3001) inside both offline containers.
+    for (eid, label) in [(&env_a.env_id, "copy-a"), (&env_b.env_id, "copy-b")] {
+        let out = runtime
+            .exec_in_environment(
+                eid,
+                &[
+                    "/bin/sh",
+                    "-c",
+                    &format!(
+                        "echo {label} > /workspace/instance.txt && \
+                         node /workspace/server.js >/tmp/srv.log 2>&1 & \
+                         node /workspace/halfclose.js >/tmp/hc.log 2>&1 &"
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(out.exit_code, 0, "start servers stderr: {}", out.stderr);
+    }
+
+    // Wait until both containers report Listening on 3000 and 3001.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let sa = client
+            .list_services(env_a.env_id.clone(), RunGeneration::new(1))
+            .await
+            .unwrap();
+        let sb = client
+            .list_services(env_b.env_id.clone(), RunGeneration::new(1))
+            .await
+            .unwrap();
+        if sa.iter().all(|s| s.status == mitibox_protocol::ServiceStatus::Listening)
+            && sb.iter().all(|s| s.status == mitibox_protocol::ServiceStatus::Listening)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for container services to listen: sa={sa:?} sb={sb:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // Confirm host port bindings remain completely empty.
+    for eid in [&env_a.env_id, &env_b.env_id] {
+        let insp = runtime.inspect_private_container_json(eid).unwrap();
+        assert_eq!(insp["HostConfig"]["NetworkMode"], "none");
+        let port_bindings = insp["HostConfig"]["PortBindings"].as_object();
+        assert!(port_bindings.is_none_or(|m| m.is_empty()));
+    }
+
+    // 4. Concurrent HTTP GET / and POST /echo on port 3000 return distinct responses.
+    let get_req = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let resp_a = http_request_over_stream(&mut client, &env_a.env_id, RunGeneration::new(1), 3000, get_req).await;
+    let resp_b = http_request_over_stream(&mut client, &env_b.env_id, RunGeneration::new(1), 3000, get_req).await;
+    assert!(resp_a.contains("\"instance\":\"copy-a\""), "resp_a={resp_a}");
+    assert!(resp_b.contains("\"instance\":\"copy-b\""), "resp_b={resp_b}");
+    assert!(!resp_a.contains("HOST_DECOY") && !resp_b.contains("HOST_DECOY"));
+
+    let echo_req = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nping-body";
+    let echo_a = http_request_over_stream(&mut client, &env_a.env_id, RunGeneration::new(1), 3000, echo_req).await;
+    let echo_b = http_request_over_stream(&mut client, &env_b.env_id, RunGeneration::new(1), 3000, echo_req).await;
+    assert!(echo_a.contains("\"instance\":\"copy-a\"") && echo_a.contains("\"body\":\"ping-body\""));
+    assert!(echo_b.contains("\"instance\":\"copy-b\"") && echo_b.contains("\"body\":\"ping-body\""));
+
+    // 5. True TCP half-close on port 3001.
+    let hc = client
+        .open_named_service_stream(env_a.env_id.clone(), RunGeneration::new(1), "halfclose")
+        .await
+        .unwrap();
+    let (mut hc_r, mut hc_w) = hc.split();
+    hc_w.write_all(b"half-close-payload").await.unwrap();
+    hc_w.half_close().await.unwrap();
+    drop(hc_w);
+    let hc_reply = String::from_utf8(hc_r.read_to_end().await.unwrap()).unwrap();
+    assert_eq!(hc_reply, "HALFCLOSE_OK:copy-a:18:half-close-payload\n");
+
+    // 6. Concurrent RFC 6455 WebSocket exchange on both envs on port 3000.
+    let mut ws_a = client
+        .open_named_service_stream(env_a.env_id.clone(), RunGeneration::new(1), "web")
+        .await
+        .unwrap();
+    let mut ws_b = client
+        .open_named_service_stream(env_b.env_id.clone(), RunGeneration::new(1), "web")
+        .await
+        .unwrap();
+    let ws_upgrade = "GET /ws HTTP/1.1\r\n\
+                      Host: localhost\r\n\
+                      Upgrade: websocket\r\n\
+                      Connection: Upgrade\r\n\
+                      Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                      Sec-WebSocket-Version: 13\r\n\r\n";
+    ws_a.write_all(ws_upgrade.as_bytes()).await.unwrap();
+    ws_b.write_all(ws_upgrade.as_bytes()).await.unwrap();
+    let ha = read_http_upgrade_headers(&mut ws_a).await;
+    let hb = read_http_upgrade_headers(&mut ws_b).await;
+    assert!(ha.starts_with("HTTP/1.1 101") && ha.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    assert!(hb.starts_with("HTTP/1.1 101") && hb.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+    ws_a.write_all(&encode_ws_client_frame(0x1, b"ws-alpha")).await.unwrap();
+    ws_b.write_all(&encode_ws_client_frame(0x1, b"ws-beta")).await.unwrap();
+    let (oa, pa) = read_ws_server_frame(&mut ws_a).await;
+    let (ob, pb) = read_ws_server_frame(&mut ws_b).await;
+    assert_eq!(oa, 0x1);
+    assert_eq!(ob, 0x1);
+    assert_eq!(String::from_utf8(pa).unwrap(), "echo:copy-a:ws-alpha");
+    assert_eq!(String::from_utf8(pb).unwrap(), "echo:copy-b:ws-beta");
+
+    ws_a.write_all(&encode_ws_client_frame(0x2, b"\x00\x01\x02")).await.unwrap();
+    let (bin_op, bin_payload) = read_ws_server_frame(&mut ws_a).await;
+    assert_eq!(bin_op, 0x2);
+    assert_eq!(bin_payload, b"copy-a:\x00\x01\x02");
+
+    ws_a.write_all(&encode_ws_client_frame(0x9, b"hb")).await.unwrap();
+    let (pong_op, pong_payload) = read_ws_server_frame(&mut ws_a).await;
+    assert_eq!(pong_op, 0xA);
+    assert_eq!(pong_payload, b"hb");
+
+    // 7. Per-env active stream cap (max_service_streams = 4) and cancel release.
+    let extra1 = client.open_named_service_stream(env_a.env_id.clone(), RunGeneration::new(1), "web").await.unwrap();
+    let extra2 = client.open_named_service_stream(env_a.env_id.clone(), RunGeneration::new(1), "web").await.unwrap();
+    let extra3 = client.open_named_service_stream(env_a.env_id.clone(), RunGeneration::new(1), "web").await.unwrap();
+    assert_eq!(client.inspect_environment(env_a.env_id.clone()).await.unwrap().active_service_streams, 4);
+    let cap_err = client
+        .open_named_service_stream(env_a.env_id.clone(), RunGeneration::new(1), "web")
+        .await
+        .unwrap_err();
+    assert!(matches!(cap_err, mitibox_client::ClientError::Api(e) if e.code == ErrorCode::ResourceLimitExceeded));
+    extra1.cancel().await.unwrap();
+    extra2.cancel().await.unwrap();
+    extra3.cancel().await.unwrap();
+
+    // 8. One-sided stop: stopping copy-a resets ws_a while ws_b keeps exchanging frames.
+    client
+        .stop_environment(
+            OperationId::parse("op_svc_stop_a1").unwrap(),
+            env_a.env_id.clone(),
+            Some(RunGeneration::new(1)),
+        )
+        .await
+        .unwrap();
+    let ws_a_err = timeout(std::time::Duration::from_secs(3), ws_a.read_to_end())
+        .await
+        .expect("ws_a should terminate promptly on stop")
+        .unwrap_err();
+    assert!(matches!(ws_a_err, mitibox_client::ClientError::Api(e) if e.code == ErrorCode::ServiceUnavailable));
+
+    ws_b.write_all(&encode_ws_client_frame(0x1, b"still-serving")).await.unwrap();
+    let (ob2, pb2) = read_ws_server_frame(&mut ws_b).await;
+    assert_eq!(ob2, 0x1);
+    assert_eq!(String::from_utf8(pb2).unwrap(), "echo:copy-b:still-serving");
+    ws_b.cancel().await.unwrap();
+
+    let stopped_svcs = client
+        .list_services(env_a.env_id.clone(), RunGeneration::new(1))
+        .await
+        .unwrap();
+    assert_eq!(stopped_svcs[0].status, mitibox_protocol::ServiceStatus::Unavailable);
+    let unavail_err = client
+        .open_service_stream(mitibox_protocol::OpenServiceStreamRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: RunGeneration::new(1),
+            internal_port: 3000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(unavail_err, mitibox_client::ClientError::Api(e) if e.code == ErrorCode::ServiceUnavailable));
+
+    // 9. Resume copy-a (gen 2): stale gen 1 refused; gen 2 works after restarting server with persisted hits.
+    let a_gen2 = client
+        .resume_environment(OperationId::parse("op_svc_resume_a2").unwrap(), env_a.env_id.clone())
+        .await
+        .unwrap()
+        .environment;
+    assert_eq!(a_gen2.run_generation, RunGeneration::new(2));
+
+    let stale_err = client
+        .open_service_stream(mitibox_protocol::OpenServiceStreamRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: RunGeneration::new(1),
+            internal_port: 3000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_err, mitibox_client::ClientError::Api(e) if e.code == ErrorCode::StaleGeneration));
+
+    let not_yet = client
+        .open_service_stream(mitibox_protocol::OpenServiceStreamRequest {
+            env_id: env_a.env_id.clone(),
+            expected_generation: RunGeneration::new(2),
+            internal_port: 3000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(not_yet, mitibox_client::ClientError::Api(e) if e.code == ErrorCode::ServiceNotListening));
+
+    let start_a2 = runtime
+        .exec_in_environment(
+            &env_a.env_id,
+            &["/bin/sh", "-c", "node /workspace/server.js >/tmp/srv2.log 2>&1 &"],
+        )
+        .unwrap();
+    assert_eq!(start_a2.exit_code, 0);
+    let wait_a2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let sa2 = client
+            .inspect_service(env_a.env_id.clone(), RunGeneration::new(2), 3000)
+            .await
+            .unwrap()
+            .unwrap();
+        if sa2.status == mitibox_protocol::ServiceStatus::Listening {
+            break;
+        }
+        assert!(std::time::Instant::now() < wait_a2);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let resp_a2 = http_request_over_stream(&mut client, &env_a.env_id, RunGeneration::new(2), 3000, get_req).await;
+    assert!(resp_a2.contains("\"instance\":\"copy-a\"") && resp_a2.contains("\"hits\":2"), "resp_a2={resp_a2}");
+
+    // 10. Restart daemon with copy-b still running: adopted copy-b stays reachable over service streams.
+    drop(client);
+    daemon.shutdown().await;
+    let rt2 = Arc::new(PodmanRuntime::new(make_podman_config(&state_dir, image)).unwrap());
+    let d2 = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), rt2)
+        .await
+        .unwrap();
+    let mut c2 = MitiBoxClient::connect(d2.socket_path()).await.unwrap();
+    let sb_adopted = c2
+        .inspect_service(env_b.env_id.clone(), RunGeneration::new(1), 3000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sb_adopted.status, mitibox_protocol::ServiceStatus::Listening);
+    let resp_b2 = http_request_over_stream(&mut c2, &env_b.env_id, RunGeneration::new(1), 3000, get_req).await;
+    assert!(resp_b2.contains("\"instance\":\"copy-b\"") && resp_b2.contains("\"hits\":2"), "resp_b2={resp_b2}");
+
+    // 11. Clean shutdown, delete, and verify zero orphan containers/mounts and zero host decoy hits.
+    c2.stop_environment(OperationId::parse("op_svc_stop_a2").unwrap(), env_a.env_id.clone(), Some(RunGeneration::new(2))).await.unwrap();
+    c2.stop_environment(OperationId::parse("op_svc_stop_b1").unwrap(), env_b.env_id.clone(), Some(RunGeneration::new(1))).await.unwrap();
+    c2.delete_environment(OperationId::parse("op_svc_del_a").unwrap(), env_a.env_id.clone(), env_a.env_id.clone(), Some(RunGeneration::new(2))).await.unwrap();
+    c2.delete_environment(OperationId::parse("op_svc_del_b").unwrap(), env_b.env_id.clone(), env_b.env_id.clone(), Some(RunGeneration::new(1))).await.unwrap();
+    d2.shutdown().await;
+
+    assert_no_orphan_containers_for_env(env_a.env_id.as_str());
+    assert_no_orphan_containers_for_env(env_b.env_id.as_str());
+    assert_not_mounted_in_podman_unshare(&state_dir.join("envs").join(env_a.env_id.as_str()).join("mnt"));
+    assert_not_mounted_in_podman_unshare(&state_dir.join("envs").join(env_b.env_id.as_str()).join("mnt"));
+
+    assert_eq!(decoy_hits.load(Ordering::SeqCst), 0, "host decoy on 127.0.0.1:3000 must never be contacted");
+    decoy_task.abort();
 }

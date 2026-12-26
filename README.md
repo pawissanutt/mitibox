@@ -47,6 +47,9 @@ cargo test -p mitibox-daemon --test protocol_fixtures
 # Durable lifecycle transitions, capacity reservation, access invalidation, lost replies, and crash reconciliation
 cargo test -p mitibox-daemon --test lifecycle_recovery
 
+# Multiplexed private service streams, HTTP/WebSocket, half-close, bounds, and one-sided stop invalidation
+cargo test -p mitibox-daemon --test service_streams
+
 # End-to-end minimal CLI smoke test against mitibox-daemon + FakeRuntime
 cargo test -p mitibox-cli --test cli_smoke
 

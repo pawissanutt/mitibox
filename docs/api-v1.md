@@ -157,13 +157,13 @@ Every error response carries `{ code, message, retryable, operation_id?, details
 - **Cancellation**: Either side may send `StreamReset` on the shell's `stream_id` to terminate the attachment cleanly.
 
 ### 5.3 Internal Service Stream Semantics (`service_stream_v1`)
-- `OpenServiceStream` accepts **only** `{ env_id, expected_generation, internal_port }` where `internal_port` is `1..=65535`. Arbitrary hostnames, IP addresses, and URLs are rejected by the schema (`deny_unknown_fields`).
-- Connects **exclusively** to `127.0.0.1:<internal_port>` inside the target environment's private offline network namespace. Never falls back to host loopback and never publishes host ports.
-- **Protocol preservation**: Raw bidirectional byte stream over `StreamData` + `StreamHalfClose`, preserving HTTP/1.1, HTTP/2, and WebSocket framing and one-sided EOF.
+- `OpenServiceStream` accepts **only** `{ env_id, expected_generation, internal_port }` where `internal_port` is `1..=65535`. Arbitrary hostnames, IP addresses, and URLs are rejected by the schema (`deny_unknown_fields`). `CreateEnvironmentRequest.declared_services` enforces unique service names and unique ports up to `max_declared_services_per_env`.
+- Connects **exclusively** to `127.0.0.1:<internal_port>` inside the target environment's private offline network namespace via the daemon's namespace-local `setns` + `SCM_RIGHTS` connector. Never falls back to host loopback, never publishes host ports, and opens zero inbound TCP listeners.
+- **Protocol preservation**: Raw bidirectional byte stream multiplexed over `StreamData` + `StreamHalfClose`, preserving HTTP/1.1, HTTP/2, WebSocket framing, and true TCP half-close.
 - **Distinct failure codes**:
   - `service_unavailable`: environment is stopped/unavailable or namespace connector failed.
   - `service_not_listening`: namespace connector reached container loopback, and `127.0.0.1:<internal_port>` actively refused the connection.
-- **Bounds & invalidation**: Active streams are capped by `ResourceProfile.max_service_streams` and connection `max_streams_per_connection`, governed by `StreamWindowUpdate` credits. `StopEnvironment`, `DeleteEnvironment`, or generation change immediately resets active streams (`StreamReset`). Either peer may cancel at any time via `StreamReset`.
+- **Bounds & invalidation**: Active streams are capped by `ResourceProfile.max_service_streams`, connection `max_streams_per_connection`, and daemon `max_total_service_streams`, governed by `StreamWindowUpdate` credits. `StopEnvironment`, `DeleteEnvironment`, or generation change immediately resets active streams (`StreamReset`) and tears down the underlying container sockets. Either peer may cancel at any time via `StreamReset`.
 
 ### 5.4 Cancellation
 - In-flight binary streams (including `ImportSnapshot` uploads, shells, and service streams) are cancelled immediately by sending `StreamReset` on that `stream_id`. For `ImportSnapshot`, a cancelled upload discards all buffered bytes without storing a snapshot and returns `ErrorCode::Cancelled`.

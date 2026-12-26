@@ -1,23 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentState, EnvironmentSummary, ErrorCode, ResourceProfile, RunGeneration,
-    RuntimeHealth, ServiceInfo, ServiceStatus, ShellId, ShellSignal, SnapshotDigest, SnapshotId,
-    SnapshotMetadata, UnsupportedCapability,
+    RuntimeHealth, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal,
+    SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
+    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeServiceTransport, RuntimeShellHandle,
+    StartContainerError,
 };
 use crate::ownership::{
-    ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId, StorageInspection,
-    StorageOwnership, StorageToken,
+    generate_random_hex_16, ContainerRunState, ObservedContainer, RunOwnership, RuntimeInstanceId,
+    StorageInspection, StorageOwnership, StorageToken,
 };
 use crate::snapshot::validate_ustar_snapshot;
+
+/// Handler invoked by `FakeRuntime` when a client connects to a simulated internal service port.
+pub type FakeServiceHandler = Arc<dyn Fn(UnixStream) + Send + Sync>;
 
 /// Fault injection modes for `FakeRuntime::start_owned_container`.
 #[derive(Debug, Clone)]
@@ -64,6 +69,17 @@ impl Default for FakeRuntimeConfig {
             limits: DaemonLimits::default(),
             supported_capabilities: supported,
         }
+    }
+}
+
+impl FakeRuntimeConfig {
+    /// Configuration enabling `Capability::ServiceStreamV1` for deterministic non-Podman
+    /// service stream integration tests.
+    pub fn with_service_streams() -> Self {
+        let mut cfg = Self::default();
+        cfg.supported_capabilities
+            .insert(Capability::ServiceStreamV1);
+        cfg
     }
 }
 
@@ -133,6 +149,8 @@ struct FakeState {
     delete_fault: Option<String>,
     start_hook: Option<StartHook>,
     stop_hook: Option<StopHook>,
+    simulated_services: BTreeMap<(EnvironmentId, u16), FakeServiceHandler>,
+    service_connector_faults: BTreeMap<EnvironmentId, String>,
 }
 
 impl std::fmt::Debug for FakeState {
@@ -170,6 +188,10 @@ impl FakeRuntime {
 
     pub fn default_fake() -> Self {
         Self::new(FakeRuntimeConfig::default())
+    }
+
+    pub fn with_service_streams() -> Self {
+        Self::new(FakeRuntimeConfig::with_service_streams())
     }
 
     fn capability_set(&self) -> CapabilitySet {
@@ -375,6 +397,110 @@ impl FakeRuntime {
     #[doc(hidden)]
     pub fn set_stop_hook(&self, hook: Option<StopHook>) {
         self.state.lock().expect("fake state lock").stop_hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn bind_simulated_service(
+        &self,
+        env_id: EnvironmentId,
+        port: u16,
+        handler: FakeServiceHandler,
+    ) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .simulated_services
+            .insert((env_id, port), handler);
+    }
+
+    #[doc(hidden)]
+    pub fn unbind_simulated_service(&self, env_id: &EnvironmentId, port: u16) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .simulated_services
+            .remove(&(env_id.clone(), port));
+    }
+
+    #[doc(hidden)]
+    pub fn set_service_connector_fault(&self, env_id: EnvironmentId, fault: Option<String>) {
+        let mut state = self.state.lock().expect("fake state lock");
+        match fault {
+            Some(msg) => {
+                state.service_connector_faults.insert(env_id, msg);
+            }
+            None => {
+                state.service_connector_faults.remove(&env_id);
+            }
+        }
+    }
+
+    fn verify_service_target_locked(
+        state: &FakeState,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+    ) -> Result<(), ApiError> {
+        if let Some(fault) = state.service_connector_faults.get(env_id) {
+            return Err(ApiError::new(ErrorCode::ServiceUnavailable, fault.clone()));
+        }
+        let matching: Vec<&ObservedContainer> = state
+            .containers
+            .values()
+            .filter(|c| c.env_id.as_deref() == Some(env_id.as_str()))
+            .collect();
+        if matching.len() > 1 {
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!("ambiguous containers for environment '{env_id}'"),
+            ));
+        }
+        if let Some(ctr) = matching.first() {
+            if ctr.generation != Some(expected_generation) {
+                let current = ctr
+                    .generation
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    format!(
+                        "stale run generation for '{env_id}': expected {expected_generation}, current {current}"
+                    ),
+                )
+                .with_detail("expected_generation", expected_generation.to_string())
+                .with_detail("current_generation", current));
+            }
+            if ctr.state != ContainerRunState::Running {
+                return Err(ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!("environment '{env_id}' is not running"),
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(rec) = state.environments.get(env_id) {
+            if rec.run_generation != expected_generation {
+                return Err(ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    format!(
+                        "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                        rec.run_generation
+                    ),
+                )
+                .with_detail("expected_generation", expected_generation.to_string())
+                .with_detail("current_generation", rec.run_generation.to_string()));
+            }
+            if rec.state != EnvironmentState::Running {
+                return Err(ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!("environment '{env_id}' is not running"),
+                ));
+            }
+            return Ok(());
+        }
+        Err(ApiError::new(
+            ErrorCode::ServiceUnavailable,
+            format!("environment '{env_id}' is not running"),
+        ))
     }
 }
 
@@ -1090,15 +1216,82 @@ impl RuntimeAdapter for FakeRuntime {
             .collect())
     }
 
+    fn probe_service_ports(
+        &self,
+        env_id: &EnvironmentId,
+        expected_generation: RunGeneration,
+        ports: &[u16],
+    ) -> Result<BTreeMap<u16, ServiceStatus>, ApiError> {
+        self.require_ready()?;
+        self.require_capability(Capability::ServiceStreamV1)?;
+        let state = self.state.lock().expect("fake state lock");
+        Self::verify_service_target_locked(&state, env_id, expected_generation)?;
+        let mut out = BTreeMap::new();
+        for &port in ports {
+            let status = if state
+                .simulated_services
+                .contains_key(&(env_id.clone(), port))
+            {
+                ServiceStatus::Listening
+            } else {
+                ServiceStatus::NotListening
+            };
+            out.insert(port, status);
+        }
+        Ok(out)
+    }
+
     fn open_service_stream(
         &self,
-        _req: RuntimeOpenServiceStream,
+        req: RuntimeOpenServiceStream,
     ) -> Result<RuntimeServiceStreamHandle, ApiError> {
+        self.require_ready()?;
         self.require_capability(Capability::ServiceStreamV1)?;
-        Err(ApiError::unsupported_capability(
-            Capability::ServiceStreamV1,
-            "internal service stream connector is not implemented in fake runtime",
-        ))
+        if !req.expected_generation.is_started() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "expected_generation must be >= 1 for a running environment",
+            ));
+        }
+        if req.internal_port == 0 {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "internal_port must be in 1..=65535",
+            ));
+        }
+        let handler = {
+            let state = self.state.lock().expect("fake state lock");
+            Self::verify_service_target_locked(&state, &req.env_id, req.expected_generation)?;
+            state
+                .simulated_services
+                .get(&(req.env_id.clone(), req.internal_port))
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::ServiceNotListening,
+                        format!(
+                            "service port {} inside environment '{}' refused the connection (not listening)",
+                            req.internal_port, req.env_id
+                        ),
+                    )
+                })?
+        };
+        let (client_end, server_end) = UnixStream::pair().map_err(|e| {
+            ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!("failed to create simulated service socket pair: {e}"),
+            )
+        })?;
+        std::thread::spawn(move || handler(server_end));
+        let service_stream_id =
+            ServiceStreamId::parse(format!("svc_{}", generate_random_hex_16()))
+                .expect("generated ServiceStreamId is valid");
+        Ok(RuntimeServiceStreamHandle {
+            service_stream_id,
+            run_generation: req.expected_generation,
+            internal_port: req.internal_port,
+            transport: RuntimeServiceTransport::Unix(client_end),
+        })
     }
 }
 

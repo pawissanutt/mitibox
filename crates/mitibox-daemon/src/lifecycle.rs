@@ -24,7 +24,7 @@ use mitibox_protocol::messages::LifecycleMutationResponse;
 use mitibox_runtime::{
     container_relates_to_env, ContainerRunState, ObservedContainer, RunOwnership, RuntimeAdapter,
     RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimeServiceStreamHandle, RuntimeShellHandle, StartContainerError,
+    RuntimeOpenShell, RuntimeShellHandle, StartContainerError,
     StorageInspection, StorageOwnership, StorageToken,
 };
 use sha2::{Digest, Sha256};
@@ -34,6 +34,7 @@ use tokio::sync::{watch, Mutex};
 use crate::access::{AccessLease, AccessRegistry, InvalidationReason};
 use crate::capacity::{CapacityLedger, CapacityUsage, HostCapacityLimits};
 use crate::operations::{mark_replayed, OperationJournal};
+use crate::services::{OpenedServiceStream, ServiceStreamLimiter};
 use crate::socket::{current_euid, SocketError};
 use crate::store::{
     DaemonStateStore, PendingOpKind, PendingOperation, PersistedEnvRecord, PersistedState,
@@ -147,6 +148,7 @@ pub struct LifecycleManager {
     instance_id: RuntimeInstanceId,
     runtime: Arc<dyn RuntimeAdapter>,
     access: Arc<AccessRegistry>,
+    service_streams: Arc<ServiceStreamLimiter>,
     core: Mutex<DaemonCore>,
 }
 
@@ -156,6 +158,7 @@ impl LifecycleManager {
         state_dir: Option<&Path>,
         host_capacity: HostCapacityLimits,
         max_journal_entries: usize,
+        max_total_service_streams: usize,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Result<Self, DaemonError> {
         let (store, persisted) = match state_dir {
@@ -170,6 +173,7 @@ impl LifecycleManager {
             instance_id,
             runtime,
             access: Arc::new(AccessRegistry::new()),
+            service_streams: Arc::new(ServiceStreamLimiter::new(max_total_service_streams)),
             core: Mutex::new(DaemonCore {
                 store,
                 persisted,
@@ -204,6 +208,14 @@ impl LifecycleManager {
         generation: RunGeneration,
     ) -> Option<AccessLease> {
         self.access.subscribe(env_id, generation)
+    }
+
+    pub fn active_service_streams_for_env(&self, env_id: &EnvironmentId) -> u16 {
+        self.service_streams.active_count_for_env(env_id)
+    }
+
+    pub fn total_active_service_streams(&self) -> usize {
+        self.service_streams.total_active()
     }
 
     /// Reconcile persisted records against live runtime containers and private storage before
@@ -1084,7 +1096,8 @@ impl LifecycleManager {
             return Err(ApiError::unsupported_capability(Capability::LifecycleV1, reason));
         }
         let core = self.core.lock().await;
-        core.persisted
+        let mut detail = core
+            .persisted
             .environments
             .get(env_id)
             .map(PersistedEnvRecord::to_detail)
@@ -1093,7 +1106,9 @@ impl LifecycleManager {
                     ErrorCode::NotFound,
                     format!("environment '{env_id}' was not found"),
                 )
-            })
+            })?;
+        detail.active_service_streams = self.service_streams.active_count_for_env(env_id);
+        Ok(detail)
     }
 
     pub async fn start_environment(
@@ -1763,40 +1778,91 @@ impl LifecycleManager {
         env_id: &EnvironmentId,
         expected_generation: RunGeneration,
     ) -> Result<Vec<ServiceInfo>, ApiError> {
-        let core = self.core.lock().await;
-        let rec = core
-            .persisted
-            .environments
-            .get(env_id)
-            .ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::NotFound,
-                    format!("environment '{env_id}' was not found"),
+        let (is_running, declared) = {
+            let core = self.core.lock().await;
+            let rec = core
+                .persisted
+                .environments
+                .get(env_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("environment '{env_id}' was not found"),
+                    )
+                })?;
+            if expected_generation != rec.run_generation {
+                return Err(ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    format!(
+                        "stale run generation for '{env_id}': expected {expected_generation}, current {}",
+                        rec.run_generation
+                    ),
                 )
-            })?;
-        if expected_generation != rec.run_generation {
-            return Err(ApiError::new(
-                ErrorCode::StaleGeneration,
-                format!(
-                    "stale run generation for '{env_id}': expected {expected_generation}, current {}",
-                    rec.run_generation
-                ),
+                .with_detail("expected_generation", expected_generation.to_string())
+                .with_detail("current_generation", rec.run_generation.to_string()));
+            }
+            (
+                rec.state == EnvironmentState::Running,
+                rec.declared_services.clone(),
             )
-            .with_detail("expected_generation", expected_generation.to_string())
-            .with_detail("current_generation", rec.run_generation.to_string()));
-        }
-        let status = if rec.state == EnvironmentState::Running {
-            ServiceStatus::Declared
-        } else {
-            ServiceStatus::Unavailable
         };
-        Ok(rec
-            .declared_services
-            .iter()
-            .map(|svc| ServiceInfo {
-                name: svc.name.clone(),
-                internal_port: svc.internal_port,
-                status,
+
+        if !is_running {
+            return Ok(declared
+                .into_iter()
+                .map(|svc| ServiceInfo {
+                    name: svc.name,
+                    internal_port: svc.internal_port,
+                    status: ServiceStatus::Unavailable,
+                })
+                .collect());
+        }
+
+        let rt_info = self.runtime.info();
+        if !rt_info.capabilities.supports(Capability::ServiceStreamV1) || declared.is_empty() {
+            return Ok(declared
+                .into_iter()
+                .map(|svc| ServiceInfo {
+                    name: svc.name,
+                    internal_port: svc.internal_port,
+                    status: ServiceStatus::Declared,
+                })
+                .collect());
+        }
+
+        let eid = env_id.clone();
+        let ports: Vec<u16> = declared.iter().map(|s| s.internal_port).collect();
+        let probe_res = self
+            .call_runtime(move |rt| rt.probe_service_ports(&eid, expected_generation, &ports))
+            .await;
+
+        let probed = match probe_res {
+            Ok(map) => map,
+            Err(err) if err.code == ErrorCode::StaleGeneration => return Err(err),
+            Err(_) => {
+                return Ok(declared
+                    .into_iter()
+                    .map(|svc| ServiceInfo {
+                        name: svc.name,
+                        internal_port: svc.internal_port,
+                        status: ServiceStatus::Unavailable,
+                    })
+                    .collect());
+            }
+        };
+
+        Ok(declared
+            .into_iter()
+            .map(|svc| {
+                let status = probed
+                    .get(&svc.internal_port)
+                    .copied()
+                    .unwrap_or(ServiceStatus::Unavailable);
+                ServiceInfo {
+                    name: svc.name,
+                    internal_port: svc.internal_port,
+                    status,
+                }
             })
             .collect())
     }
@@ -1818,7 +1884,7 @@ impl LifecycleManager {
     pub async fn open_service_stream(
         &self,
         req: RuntimeOpenServiceStream,
-    ) -> Result<RuntimeServiceStreamHandle, ApiError> {
+    ) -> Result<OpenedServiceStream, ApiError> {
         let rt_info = self.runtime.info();
         if !rt_info.capabilities.supports(Capability::ServiceStreamV1) {
             let reason = rt_info
@@ -1830,9 +1896,117 @@ impl LifecycleManager {
                 reason,
             ));
         }
-        self.verify_running_generation(&req.env_id, req.expected_generation)
-            .await?;
-        self.call_runtime(move |rt| rt.open_service_stream(req)).await
+        if !req.expected_generation.is_started() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "expected_generation must be >= 1 for a running environment",
+            ));
+        }
+        if req.internal_port == 0 {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "internal_port must be in 1..=65535",
+            ));
+        }
+
+        let env_max_streams = {
+            let core = self.core.lock().await;
+            let rec = core
+                .persisted
+                .environments
+                .get(&req.env_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("environment '{}' was not found", req.env_id),
+                    )
+                })?;
+            if req.expected_generation != rec.run_generation {
+                return Err(ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    format!(
+                        "stale run generation for '{}': expected {}, current {}",
+                        req.env_id, req.expected_generation, rec.run_generation
+                    ),
+                )
+                .with_detail("expected_generation", req.expected_generation.to_string())
+                .with_detail("current_generation", rec.run_generation.to_string()));
+            }
+            if rec.state != EnvironmentState::Running {
+                return Err(ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!(
+                        "environment '{}' is not running (state: {:?})",
+                        req.env_id, rec.state
+                    ),
+                ));
+            }
+            rec.resources.max_service_streams
+        };
+
+        let lease = self
+            .access
+            .subscribe(&req.env_id, req.expected_generation)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!(
+                        "environment '{}' generation {} is no longer accepting service streams",
+                        req.env_id, req.expected_generation
+                    ),
+                )
+            })?;
+
+        let permit = self
+            .service_streams
+            .try_acquire(req.env_id.clone(), env_max_streams)?;
+
+        if let Some(reason) = lease.invalidation_reason() {
+            return Err(match reason {
+                InvalidationReason::GenerationChanged => ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    "environment generation changed before service stream opened",
+                ),
+                InvalidationReason::EnvironmentStopped => ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    "environment stopped before service stream opened",
+                ),
+                InvalidationReason::EnvironmentDeleted => ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    "environment deleted before service stream opened",
+                ),
+            });
+        }
+
+        let handle = self.call_runtime(move |rt| rt.open_service_stream(req)).await?;
+
+        // Re-check lease after dial so stop/delete/generation-change racing with connect
+        // immediately drops the newly dialed handle and permit instead of exposing it.
+        if let Some(reason) = lease.invalidation_reason() {
+            drop(handle);
+            drop(permit);
+            return Err(match reason {
+                InvalidationReason::GenerationChanged => ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    "environment generation changed while opening service stream",
+                ),
+                InvalidationReason::EnvironmentStopped => ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    "environment stopped while opening service stream",
+                ),
+                InvalidationReason::EnvironmentDeleted => ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    "environment deleted while opening service stream",
+                ),
+            });
+        }
+
+        Ok(OpenedServiceStream {
+            handle,
+            lease,
+            permit,
+            initial_window_bytes: rt_info.limits.default_stream_window_bytes,
+        })
     }
 
     async fn verify_running_generation(

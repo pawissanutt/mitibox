@@ -3,21 +3,31 @@
 //! Downstream consumers (including standalone tools or higher-level orchestrators) can pin
 //! this crate without a sibling checkout or any dependency on Podman or Kithyard.
 
+pub mod stream;
+
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
 use mitibox_protocol::messages::{LifecycleMutationResponse, ResponseOutcome};
 use mitibox_protocol::{
     ApiError, CancelOperationResponse, Capability, CapabilitySet, CreateEnvironmentRequest,
     CreateEnvironmentResponse, DaemonStatus, DeleteEnvironmentResponse, EnvironmentDetail,
-    EnvironmentId, EnvironmentSummary, Frame, FrameError, FrameLimits, FrameType, HelloRequest,
-    ImportSnapshotRequest, ImportSnapshotResponse, OpenServiceStreamRequest,
-    OpenServiceStreamResponse, OpenShellRequest, OpenShellResponse, OperationId, ProtocolVersion,
-    Request, RequestEnvelope, Response, ResponseEnvelope, RunGeneration, ServerHello, ServiceInfo,
-    SnapshotDigest, SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    EnvironmentId, EnvironmentSummary, ErrorCode, Frame, FrameError, FrameLimits, FrameType,
+    HelloRequest, ImportSnapshotRequest, ImportSnapshotResponse, OpenServiceStreamRequest,
+    OpenShellRequest, OpenShellResponse, OperationId, ProtocolVersion, Request, RequestEnvelope,
+    Response, ResponseEnvelope, RunGeneration, ServerHello, ServiceInfo, SnapshotDigest,
+    SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+pub use stream::{ServiceStream, ServiceStreamReader, ServiceStreamWriter};
+use stream::{ClientConn, ConnState, StreamInit};
+
+const CLIENT_WRITER_QUEUE_CAP: usize = 256;
 
 /// Errors returned by `MitiBoxClient`.
 #[derive(Debug, Error)]
@@ -68,9 +78,8 @@ impl Default for ClientConfig {
 
 /// Typed async client connected to a local MitiBox daemon over a private Unix socket.
 pub struct MitiBoxClient {
-    stream: UnixStream,
+    conn: Arc<ClientConn>,
     next_request_id: u64,
-    frame_limits: FrameLimits,
     server_hello: ServerHello,
 }
 
@@ -85,7 +94,7 @@ impl MitiBoxClient {
         socket_path: impl AsRef<Path>,
         config: ClientConfig,
     ) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(socket_path.as_ref())
+        let mut stream = UnixStream::connect(socket_path.as_ref())
             .await
             .map_err(ClientError::Connect)?;
 
@@ -101,44 +110,152 @@ impl MitiBoxClient {
             }
         }
 
-        let mut client = Self {
-            stream,
-            next_request_id: 1,
-            frame_limits: FrameLimits::default(),
-            server_hello: ServerHello {
-                negotiated_version: config.client_version,
-                server_version: config.client_version,
-                daemon_version: String::new(),
-                runtime: mitibox_protocol::RuntimeHealth {
-                    ready: false,
-                    summary: String::new(),
-                    is_test_runtime: false,
-                },
-                capabilities: CapabilitySet::default(),
-                limits: Default::default(),
-            },
+        // Complete Hello handshake synchronously before starting background multiplexer tasks.
+        let hello_req = RequestEnvelope {
+            request_id: 1,
+            request: Request::Hello(HelloRequest {
+                client_version: config.client_version,
+                client_name: config.client_name,
+                client_impl_version: config.client_impl_version,
+                required_capabilities: config.required_capabilities,
+            }),
+        };
+        let hello_frame = Frame::control_json(&hello_req)?;
+        write_frame(&mut stream, &hello_frame).await?;
+
+        let frame = read_frame(&mut stream, FrameLimits::default())
+            .await?
+            .ok_or(ClientError::ConnectionClosed)?;
+        if frame.frame_type != FrameType::ControlJson || frame.stream_id != CONTROL_STREAM_ID {
+            return Err(ClientError::UnexpectedResponse {
+                expected: "control_json on stream 0",
+            });
+        }
+        let env: ResponseEnvelope = serde_json::from_slice(&frame.payload)?;
+        if env.request_id != 1 && env.request_id != 0 {
+            return Err(ClientError::UnexpectedResponse {
+                expected: "matching request_id",
+            });
+        }
+        let server_hello = match env.outcome {
+            ResponseOutcome::Ok {
+                response: Response::Hello(server_hello),
+            } => server_hello,
+            ResponseOutcome::Ok { .. } => {
+                return Err(ClientError::UnexpectedResponse { expected: "hello" });
+            }
+            ResponseOutcome::Err { error } => return Err(ClientError::Api(error)),
         };
 
-        let hello_req = Request::Hello(HelloRequest {
-            client_version: config.client_version,
-            client_name: config.client_name,
-            client_impl_version: config.client_impl_version,
-            required_capabilities: config.required_capabilities,
+        let max_payload = server_hello
+            .limits
+            .max_frame_payload_bytes
+            .min(MAX_FRAME_PAYLOAD_BYTES);
+        let frame_limits = FrameLimits {
+            max_payload_bytes: max_payload,
+        };
+        let max_chunk_bytes = (max_payload.min(64 * 1024) as usize).max(1);
+
+        let (mut read_half, mut write_half) = stream.into_split();
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Frame>(CLIENT_WRITER_QUEUE_CAP);
+
+        let conn = Arc::new(ClientConn {
+            writer_tx,
+            state: StdMutex::new(ConnState::new()),
+            max_chunk_bytes,
+            reader_task: StdMutex::new(None),
+            writer_task: StdMutex::new(None),
         });
 
-        match client.rpc(hello_req).await? {
-            Response::Hello(server_hello) => {
-                client.frame_limits = FrameLimits {
-                    max_payload_bytes: server_hello
-                        .limits
-                        .max_frame_payload_bytes
-                        .min(MAX_FRAME_PAYLOAD_BYTES),
-                };
-                client.server_hello = server_hello;
-                Ok(client)
+        let conn_for_writer = conn.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = writer_rx.recv().await {
+                if let Err(err) = write_frame(&mut write_half, &frame).await {
+                    conn_for_writer.fail_all(format!("client write failed: {err}"));
+                    break;
+                }
             }
-            _ => Err(ClientError::UnexpectedResponse { expected: "hello" }),
-        }
+        });
+
+        let conn_for_reader = conn.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_frame(&mut read_half, frame_limits).await {
+                    Ok(Some(frame)) => {
+                        if frame.stream_id != CONTROL_STREAM_ID {
+                            conn_for_reader.route_stream_frame(frame);
+                            continue;
+                        }
+                        if frame.frame_type != FrameType::ControlJson {
+                            conn_for_reader.fail_all("unexpected frame type on stream 0".into());
+                            return;
+                        }
+                        let env: ResponseEnvelope = match serde_json::from_slice(&frame.payload) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                conn_for_reader.fail_all(format!("invalid control JSON: {err}"));
+                                return;
+                            }
+                        };
+                        if env.request_id == 0 {
+                            let msg = match env.outcome {
+                                ResponseOutcome::Err { error } => error.to_string(),
+                                ResponseOutcome::Ok { .. } => {
+                                    "unexpected response on request_id 0".to_string()
+                                }
+                            };
+                            conn_for_reader.fail_all(msg);
+                            return;
+                        }
+
+                        let outcome_res = match env.outcome {
+                            ResponseOutcome::Ok { response } => Ok(response),
+                            ResponseOutcome::Err { error } => Err(ClientError::Api(error)),
+                        };
+
+                        let mut guard = conn_for_reader
+                            .state
+                            .lock()
+                            .expect("client conn state lock");
+                        // Register any newly opened stream slot BEFORE notifying the caller and
+                        // BEFORE reading the next frame so stream frames never race ahead.
+                        match &outcome_res {
+                            Ok(Response::OpenServiceStream(resp)) => {
+                                let (slot, init) = StreamInit::new_pair(resp.initial_window_bytes);
+                                guard.streams.insert(resp.stream_id, slot);
+                                guard.pending_stream_inits.insert(resp.stream_id, init);
+                            }
+                            Ok(Response::ImportSnapshotUploadReady(ready)) => {
+                                let (slot, init) = StreamInit::new_pair(ready.initial_window_bytes);
+                                guard.streams.insert(ready.stream_id, slot);
+                                guard.pending_stream_inits.insert(ready.stream_id, init);
+                            }
+                            _ => {}
+                        }
+                        if let Some(tx) = guard.pending_rpcs.get(&env.request_id) {
+                            let _ = tx.send(outcome_res);
+                        }
+                    }
+                    Ok(None) => {
+                        conn_for_reader.fail_all("daemon closed connection".into());
+                        return;
+                    }
+                    Err(err) => {
+                        conn_for_reader.fail_all(format!("client frame read failed: {err}"));
+                        return;
+                    }
+                }
+            }
+        });
+
+        *conn.reader_task.lock().expect("reader task lock") = Some(reader_task);
+        *conn.writer_task.lock().expect("writer task lock") = Some(writer_task);
+
+        Ok(Self {
+            conn,
+            next_request_id: 2,
+            server_hello,
+        })
     }
 
     pub fn server_hello(&self) -> &ServerHello {
@@ -183,86 +300,100 @@ impl MitiBoxClient {
         declared_digest: SnapshotDigest,
         archive_bytes: &[u8],
     ) -> Result<ImportSnapshotResponse, ClientError> {
-        let req_id = self.send_request(Request::ImportSnapshot(ImportSnapshotRequest {
-            operation_id,
-            format,
-            declared_bytes: archive_bytes.len() as u64,
-            declared_digest,
-        }))
-        .await?;
+        let (req_id, mut rx) = self
+            .send_request(Request::ImportSnapshot(ImportSnapshotRequest {
+                operation_id,
+                format,
+                declared_bytes: archive_bytes.len() as u64,
+                declared_digest,
+            }))
+            .await?;
 
-        let ready = match self.read_control_response(req_id).await? {
-            Response::ImportSnapshot(replayed) => return Ok(replayed),
-            Response::ImportSnapshotUploadReady(ready) => ready,
-            _ => {
+        let ready = match Self::recv_rpc_msg(&self.conn, req_id, &mut rx).await {
+            Ok(Response::ImportSnapshot(replayed)) => {
+                self.remove_pending_rpc(req_id);
+                return Ok(replayed);
+            }
+            Ok(Response::ImportSnapshotUploadReady(ready)) => ready,
+            Ok(_) => {
+                self.remove_pending_rpc(req_id);
                 return Err(ClientError::UnexpectedResponse {
                     expected: "import_snapshot_upload_ready or import_snapshot",
-                })
+                });
+            }
+            Err(err) => {
+                self.remove_pending_rpc(req_id);
+                return Err(err);
             }
         };
 
+        let init = self
+            .take_stream_init(ready.stream_id)
+            .ok_or(ClientError::ConnectionClosed)?;
         let chunk_size = (ready.max_chunk_bytes as usize).max(1);
-        let mut window_remaining = ready.initial_window_bytes as usize;
         let mut offset = 0usize;
 
         while offset < archive_bytes.len() {
-            while window_remaining == 0 {
-                let frame = read_frame(&mut self.stream, self.frame_limits)
-                    .await?
-                    .ok_or(ClientError::ConnectionClosed)?;
-                if frame.stream_id == ready.stream_id
-                    && frame.frame_type == FrameType::StreamWindowUpdate
+            let avail = loop {
+                let notified = init.send_window_notify.notified();
                 {
-                    window_remaining += frame.window_credit()? as usize;
-                } else if frame.stream_id == CONTROL_STREAM_ID
-                    && frame.frame_type == FrameType::ControlJson
-                {
-                    let env: ResponseEnvelope = serde_json::from_slice(&frame.payload)?;
-                    return match env.outcome {
-                        ResponseOutcome::Err { error } => Err(ClientError::Api(error)),
-                        ResponseOutcome::Ok { .. } => Err(ClientError::UnexpectedResponse {
+                    let sh = init.shared.lock().expect("stream shared state lock");
+                    if sh.conn_closed {
+                        self.conn.unregister_stream(ready.stream_id);
+                        self.remove_pending_rpc(req_id);
+                        return Err(ClientError::ConnectionClosed);
+                    }
+                    if let Some(ref err) = sh.reset_err {
+                        self.conn.unregister_stream(ready.stream_id);
+                        self.remove_pending_rpc(req_id);
+                        return Err(ClientError::Api(err.clone()));
+                    }
+                }
+                let w = init.send_window.load(Ordering::Acquire);
+                if w > 0 {
+                    break w;
+                }
+                if let Ok(next_resp) = rx.try_recv() {
+                    self.conn.unregister_stream(ready.stream_id);
+                    self.remove_pending_rpc(req_id);
+                    return match next_resp {
+                        Err(err) => Err(err),
+                        Ok(_) => Err(ClientError::UnexpectedResponse {
                             expected: "stream_window_update",
                         }),
                     };
-                } else {
-                    return Err(ClientError::UnexpectedResponse {
-                        expected: "stream_window_update",
-                    });
                 }
-            }
+                notified.await;
+            };
 
             let to_send = (archive_bytes.len() - offset)
                 .min(chunk_size)
-                .min(window_remaining);
+                .min(avail.min(usize::MAX as u64) as usize);
+            init.send_window
+                .fetch_sub(to_send as u64, Ordering::AcqRel);
             let data_frame = Frame::stream_data(
                 ready.stream_id,
                 archive_bytes[offset..offset + to_send].to_vec(),
             )?;
-            write_frame(&mut self.stream, &data_frame).await?;
+            if self.conn.writer_tx.send(data_frame).await.is_err() {
+                self.conn.unregister_stream(ready.stream_id);
+                self.remove_pending_rpc(req_id);
+                return Err(ClientError::ConnectionClosed);
+            }
             offset += to_send;
-            window_remaining -= to_send;
         }
 
         let eof_frame = Frame::stream_half_close(ready.stream_id)?;
-        write_frame(&mut self.stream, &eof_frame).await?;
+        let _ = self.conn.writer_tx.send(eof_frame).await;
 
-        // Drain any trailing StreamWindowUpdate frames until the final ControlJson response arrives.
-        loop {
-            let frame = read_frame(&mut self.stream, self.frame_limits)
-                .await?
-                .ok_or(ClientError::ConnectionClosed)?;
-            if frame.stream_id == ready.stream_id
-                && frame.frame_type == FrameType::StreamWindowUpdate
-            {
-                continue;
-            }
-            let resp = self.decode_control_response(frame, req_id)?;
-            return match resp {
-                Response::ImportSnapshot(meta) => Ok(meta),
-                _ => Err(ClientError::UnexpectedResponse {
-                    expected: "import_snapshot",
-                }),
-            };
+        let final_res = Self::recv_rpc_msg(&self.conn, req_id, &mut rx).await;
+        self.conn.unregister_stream(ready.stream_id);
+        self.remove_pending_rpc(req_id);
+        match final_res? {
+            Response::ImportSnapshot(meta) => Ok(meta),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "import_snapshot",
+            }),
         }
     }
 
@@ -404,16 +535,71 @@ impl MitiBoxClient {
         }
     }
 
+    /// Inspect one declared internal service by numeric loopback port.
+    pub async fn inspect_service(
+        &mut self,
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        internal_port: u16,
+    ) -> Result<Option<ServiceInfo>, ClientError> {
+        let services = self.list_services(env_id, expected_generation).await?;
+        Ok(services
+            .into_iter()
+            .find(|svc| svc.internal_port == internal_port))
+    }
+
+    /// Open a bidirectional byte stream bound strictly to `(env_id, expected_generation, internal_port)`.
     pub async fn open_service_stream(
         &mut self,
         req: OpenServiceStreamRequest,
-    ) -> Result<OpenServiceStreamResponse, ClientError> {
+    ) -> Result<ServiceStream, ClientError> {
+        let env_id = req.env_id.clone();
         match self.rpc(Request::OpenServiceStream(req)).await? {
-            Response::OpenServiceStream(resp) => Ok(resp),
+            Response::OpenServiceStream(resp) => {
+                let init = self
+                    .take_stream_init(resp.stream_id)
+                    .ok_or(ClientError::ConnectionClosed)?;
+                Ok(ServiceStream::new(
+                    self.conn.clone(),
+                    resp.service_stream_id,
+                    env_id,
+                    resp.run_generation,
+                    resp.internal_port,
+                    resp.stream_id,
+                    init,
+                ))
+            }
             _ => Err(ClientError::UnexpectedResponse {
                 expected: "open_service_stream",
             }),
         }
+    }
+
+    /// Resolve a declared service by name within `(env_id, expected_generation)` and open a
+    /// private loopback byte stream to its declared numeric port.
+    pub async fn open_named_service_stream(
+        &mut self,
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        service_name: &str,
+    ) -> Result<ServiceStream, ClientError> {
+        let services = self
+            .list_services(env_id.clone(), expected_generation)
+            .await?;
+        let Some(svc) = services.into_iter().find(|s| s.name == service_name) else {
+            return Err(ClientError::Api(ApiError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "declared service '{service_name}' was not found on environment '{env_id}'"
+                ),
+            )));
+        };
+        self.open_service_stream(OpenServiceStreamRequest {
+            env_id,
+            expected_generation,
+            internal_port: svc.internal_port,
+        })
+        .await
     }
 
     pub async fn cancel_operation(
@@ -429,48 +615,67 @@ impl MitiBoxClient {
     }
 
     async fn rpc(&mut self, request: Request) -> Result<Response, ClientError> {
-        let req_id = self.send_request(request).await?;
-        self.read_control_response(req_id).await
+        let (req_id, mut rx) = self.send_request(request).await?;
+        let res = Self::recv_rpc_msg(&self.conn, req_id, &mut rx).await;
+        self.remove_pending_rpc(req_id);
+        res
     }
 
-    async fn send_request(&mut self, request: Request) -> Result<u64, ClientError> {
+    async fn send_request(
+        &mut self,
+        request: Request,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<Result<Response, ClientError>>), ClientError> {
         let req_id = self.next_request_id;
         self.next_request_id += 1;
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = self.conn.state.lock().expect("client conn state lock");
+            if guard.closed_err.is_some() {
+                return Err(ClientError::ConnectionClosed);
+            }
+            guard.pending_rpcs.insert(req_id, tx);
+        }
         let envelope = RequestEnvelope {
             request_id: req_id,
             request,
         };
-        let frame = Frame::control_json(&envelope)?;
-        write_frame(&mut self.stream, &frame).await?;
-        Ok(req_id)
+        let frame = match Frame::control_json(&envelope) {
+            Ok(f) => f,
+            Err(err) => {
+                self.remove_pending_rpc(req_id);
+                return Err(ClientError::Frame(err));
+            }
+        };
+        if self.conn.writer_tx.send(frame).await.is_err() {
+            self.remove_pending_rpc(req_id);
+            return Err(ClientError::ConnectionClosed);
+        }
+        Ok((req_id, rx))
     }
 
-    async fn read_control_response(&mut self, expected_req_id: u64) -> Result<Response, ClientError> {
-        let frame = read_frame(&mut self.stream, self.frame_limits)
-            .await?
-            .ok_or(ClientError::ConnectionClosed)?;
-        self.decode_control_response(frame, expected_req_id)
-    }
-
-    fn decode_control_response(
-        &self,
-        frame: Frame,
-        expected_req_id: u64,
+    async fn recv_rpc_msg(
+        _conn: &Arc<ClientConn>,
+        _req_id: u64,
+        rx: &mut mpsc::UnboundedReceiver<Result<Response, ClientError>>,
     ) -> Result<Response, ClientError> {
-        if frame.frame_type != FrameType::ControlJson || frame.stream_id != CONTROL_STREAM_ID {
-            return Err(ClientError::UnexpectedResponse {
-                expected: "control_json on stream 0",
-            });
-        }
-        let env: ResponseEnvelope = serde_json::from_slice(&frame.payload)?;
-        if env.request_id != expected_req_id && env.request_id != 0 {
-            return Err(ClientError::UnexpectedResponse {
-                expected: "matching request_id",
-            });
-        }
-        match env.outcome {
-            ResponseOutcome::Ok { response } => Ok(response),
-            ResponseOutcome::Err { error } => Err(ClientError::Api(error)),
-        }
+        rx.recv().await.unwrap_or(Err(ClientError::ConnectionClosed))
+    }
+
+    fn remove_pending_rpc(&self, req_id: u64) {
+        self.conn
+            .state
+            .lock()
+            .expect("client conn state lock")
+            .pending_rpcs
+            .remove(&req_id);
+    }
+
+    fn take_stream_init(&self, stream_id: u32) -> Option<StreamInit> {
+        self.conn
+            .state
+            .lock()
+            .expect("client conn state lock")
+            .pending_stream_inits
+            .remove(&stream_id)
     }
 }
