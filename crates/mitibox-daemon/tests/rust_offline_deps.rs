@@ -8,7 +8,8 @@ use mitibox_client::{ClientError, MitiBoxClient};
 use mitibox_daemon::{DaemonConfig, MitiBoxDaemon};
 use mitibox_protocol::{
     Capability, CreateEnvironmentRequest, EnvironmentProfile, ErrorCode, OperationId, ProjectId,
-    ResourceProfile, RustDepBundleId, RustEnvironmentConfig, SnapshotFormat, TrustBoundaryId,
+    ResourceProfile, RustCompilerCacheMode, RustDepBundleId, RustEnvironmentConfig, SnapshotFormat,
+    TrustBoundaryId,
 };
 use mitibox_runtime::{
     pack_directory_snapshot, prepare_rust_dependency_bundle, remove_readonly_tree, FakeRuntime,
@@ -156,6 +157,7 @@ async fn rust_offline_deps_is_opt_in_and_default_runtime_rejects_it() {
                 dep_bundle_id: None,
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await
@@ -251,6 +253,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
             image_digest: image.digest().to_string(),
             toolchain: image_tc,
             policy,
+            compiler_cache_enabled: false,
         },
     )));
     let sock = tmp.path().join("sock/mitiboxd.sock");
@@ -286,6 +289,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await
@@ -319,6 +323,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(RustDepBundleId::parse("rdep_0000000000000000").unwrap()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await
@@ -353,6 +358,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await
@@ -406,6 +412,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await

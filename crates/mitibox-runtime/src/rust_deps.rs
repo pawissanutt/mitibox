@@ -57,6 +57,12 @@ const CARGO_CHECKSUM_FILE: &str = ".cargo-checksum.json";
 
 /// Return the consistent internal container paths exposed to every Rust environment.
 pub fn rust_internal_paths() -> RustInternalPaths {
+    rust_internal_paths_with_cache(false)
+}
+
+/// Return internal container paths, optionally including the mediated compiler cache socket and
+/// wrapper paths when `compiler_cache_enabled` is true.
+pub fn rust_internal_paths_with_cache(compiler_cache_enabled: bool) -> RustInternalPaths {
     RustInternalPaths {
         workspace_dir: CONTAINER_RUST_WORKSPACE_DIR.to_string(),
         cargo_home: CONTAINER_RUST_CARGO_HOME.to_string(),
@@ -64,6 +70,10 @@ pub fn rust_internal_paths() -> RustInternalPaths {
         deps_dir: CONTAINER_RUST_DEPS_DIR.to_string(),
         cargo_config_path: CONTAINER_RUST_CARGO_CONFIG_FILE.to_string(),
         rustup_home: CONTAINER_RUSTUP_HOME.to_string(),
+        compiler_cache_socket: compiler_cache_enabled
+            .then(|| crate::rust_cache::CONTAINER_RUST_CACHE_SOCK.to_string()),
+        rustc_wrapper_path: compiler_cache_enabled
+            .then(|| crate::rust_cache::CONTAINER_RUSTC_WRAPPER_PATH.to_string()),
     }
 }
 
@@ -842,7 +852,7 @@ fn should_skip_project_entry(rel: &Path, name: &str) -> bool {
     false
 }
 
-fn copy_sanitized_project(src_root: &Path, dst_root: &Path) -> Result<(), ApiError> {
+pub(crate) fn copy_sanitized_project(src_root: &Path, dst_root: &Path) -> Result<(), ApiError> {
     copy_sanitized_dir(src_root, Path::new(""), dst_root)
 }
 
@@ -1942,6 +1952,7 @@ pub fn prepare_rust_dependency_bundle(
                     dep_bundle_id: Some(bundle_id),
                     toolchain: Some(req.expected_toolchain.toolchain.clone()),
                     target: Some(req.expected_toolchain.target.clone()),
+                    compiler_cache: mitibox_protocol::RustCompilerCacheMode::Off,
                 },
                 lock_str,
             )?;
@@ -2298,6 +2309,20 @@ pub fn initial_rust_environment_status(
     }
 }
 
+/// Build the initial `RustEnvironmentStatus` with the opt-in mediated compiler cache enabled.
+pub fn initial_rust_environment_status_with_cache(
+    reuse_report: RustDependencyReuseReport,
+) -> RustEnvironmentStatus {
+    RustEnvironmentStatus {
+        profile: EnvironmentProfile::RustShell,
+        dependency_reuse: reuse_report,
+        compiler_cache: RustCompilerReuseReport::enabled_empty(
+            crate::rust_cache_wire::RUST_CACHE_BACKEND_NAME,
+        ),
+        internal_paths: rust_internal_paths_with_cache(true),
+    }
+}
+
 /// Parse NDJSON lines from `cargo build --offline --locked --message-format=json` into a
 /// `RustCompilerReuseReport` kept strictly separate from `RustDependencyReuseReport`.
 pub fn parse_cargo_json_build_report(ndjson: &str) -> RustCompilerReuseReport {
@@ -2322,9 +2347,14 @@ pub fn parse_cargo_json_build_report(ndjson: &str) -> RustCompilerReuseReport {
     }
     RustCompilerReuseReport {
         enabled: false,
+        backend: None,
         hits: 0,
         misses: compiled_fresh,
         bypasses: 0,
+        rejected_restores: 0,
+        restore_bytes: 0,
+        restore_duration_us: 0,
+        bypass_reasons: BTreeMap::new(),
         compiled_fresh,
         target_fresh,
     }
@@ -2714,6 +2744,7 @@ source = "git+file:///tmp/repo#deadbeef"
             dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
             toolchain: Some(tc.toolchain.clone()),
             target: Some(tc.target.clone()),
+            compiler_cache: mitibox_protocol::RustCompilerCacheMode::Off,
         };
 
         let verified = verify_rust_dep_bundle(

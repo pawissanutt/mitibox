@@ -10,6 +10,8 @@ pub mod ownership;
 pub mod podman;
 pub mod pty;
 pub mod quotafs;
+pub mod rust_cache;
+pub mod rust_cache_wire;
 pub mod rust_deps;
 pub mod snapshot;
 
@@ -35,11 +37,21 @@ pub use podman::{
     VerifiedRustProfile, WritableBudgetSplit,
 };
 pub use pty::{build_podman_exec_pty_args, PodmanPty, RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
+pub use rust_cache::{
+    constant_time_eq, hmac_sha256, probe_rust_image_compiler_wrapper,
+    seed_rust_compiler_cache_in_podman, CacheNamespaceScope, CacheNamespaceStats,
+    CacheRejectReason, CachedActionHit, CompilerCacheBackend, FetchResult,
+    MediatedRustcCacheBackend, MediatorRole, RustCacheMediator, SeedRustCacheReport,
+    SeedRustCacheRequest, StoreActionInput, TrustedProducerContext, CONTAINER_RUSTC_WRAPPER_PATH,
+    CONTAINER_RUST_CACHE_DIR, CONTAINER_RUST_CACHE_SOCK,
+};
+pub use rust_cache_wire::{RUST_CACHE_BACKEND_NAME, RUST_CACHE_SCHEMA_VERSION};
 pub use rust_deps::{
     diff_lockfile_against_manifest, generate_offline_cargo_config, initial_rust_environment_status,
-    inspect_rust_dep_bundle, list_rust_dep_bundles, parse_cargo_json_build_report,
-    parse_cargo_lock, prepare_rust_dependency_bundle, probe_rust_image_toolchain,
-    remove_readonly_tree, rust_internal_paths, verify_rust_dep_bundle, LockfileDiff,
+    initial_rust_environment_status_with_cache, inspect_rust_dep_bundle, list_rust_dep_bundles,
+    parse_cargo_json_build_report, parse_cargo_lock, prepare_rust_dependency_bundle,
+    probe_rust_image_toolchain, remove_readonly_tree, rust_internal_paths,
+    rust_internal_paths_with_cache, verify_rust_dep_bundle, LockfileDiff,
     LockedPackage, PrepareRustDepsRequest, PreparedRustBundle, RustDepBundleManifest,
     RustDependencyPolicy, RustToolchainRecord, SanitizedBundleManifest, VerifiedCrateSource,
     VerifiedImageToolchain, VerifiedRustBundleMount, VerifiedSourceKind,

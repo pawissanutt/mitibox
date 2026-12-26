@@ -11,13 +11,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mitibox_client::MitiBoxClient;
 use mitibox_protocol::{
     CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentProfile, EnvironmentState,
-    OperationId, ProjectId, ResourceProfile, RunGeneration, RustDepBundleId, RustEnvironmentConfig,
-    SnapshotFormat, SnapshotId, TrustBoundaryId,
+    OperationId, ProjectId, ResourceProfile, RunGeneration, RustCompilerCacheMode, RustDepBundleId,
+    RustEnvironmentConfig, SnapshotFormat, SnapshotId, TrustBoundaryId,
 };
 use mitibox_runtime::{
     list_rust_dep_bundles, pack_directory_snapshot, prepare_rust_dependency_bundle,
-    probe_rust_image_toolchain, verify_rust_dep_bundle, PinnedImageRef, PrepareRustDepsRequest,
-    RustDependencyPolicy,
+    probe_rust_image_toolchain, seed_rust_compiler_cache_in_podman, verify_rust_dep_bundle,
+    CacheNamespaceScope, CompilerCacheBackend, MediatedRustcCacheBackend, PinnedImageRef,
+    PrepareRustDepsRequest, RustDependencyPolicy, SeedRustCacheRequest,
 };
 
 use crate::error::format_client_error;
@@ -166,6 +167,66 @@ enum RustAction {
         #[arg(long, env = "MITIBOX_STATE_DIR")]
         state_dir: Option<PathBuf>,
     },
+    /// Seed a project's opt-in compiler cache namespace via a clean, capped offline Podman build.
+    SeedCache {
+        /// Path to the locked Rust project directory.
+        #[arg(long)]
+        source: PathBuf,
+        /// Authorized project identifier scoping this cache namespace.
+        #[arg(long)]
+        project: String,
+        /// Host-enforced trust boundary identifier.
+        #[arg(long, default_value = "local-trusted")]
+        trust_boundary: String,
+        /// Prepared immutable Rust dependency bundle ID (`rdep_...`).
+        #[arg(long)]
+        rust_bundle: String,
+        /// Digest-pinned Rust profile image reference (<repo>@sha256:<64 lowercase hex>).
+        #[arg(long)]
+        image: String,
+        /// Private 0700 MitiBox state directory.
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Path to podman binary used for the isolated producer build.
+        #[arg(long, default_value = "podman")]
+        podman_bin: PathBuf,
+        /// CPU budget in millicores for the producer container.
+        #[arg(long, default_value_t = 2000)]
+        cpu_millicores: u32,
+        /// Memory ceiling in MiB for the producer container.
+        #[arg(long, default_value_t = 1024)]
+        memory_mib: u32,
+        /// PID ceiling for the producer container.
+        #[arg(long, default_value_t = 128)]
+        pids_max: u32,
+        /// Human-readable label recorded in trusted producer provenance.
+        #[arg(long, default_value = "cli-seed")]
+        producer_label: String,
+        /// Cargo subcommand args executed inside the seed container (default: `build --offline --locked`).
+        #[arg(last = true)]
+        cargo_args: Vec<String>,
+    },
+    /// Inspect logical and allocated storage usage for one project's compiler cache namespace.
+    CacheStats {
+        /// Authorized project identifier scoping this cache namespace.
+        #[arg(long)]
+        project: String,
+        /// Host-enforced trust boundary identifier.
+        #[arg(long, default_value = "local-trusted")]
+        trust_boundary: String,
+        /// Digest-pinned Rust profile image reference (<repo>@sha256:<64 lowercase hex>).
+        #[arg(long)]
+        image: String,
+        /// Optional pinned target toolchain override (defaults to the image's active toolchain).
+        #[arg(long)]
+        toolchain: Option<String>,
+        /// Private 0700 MitiBox state directory.
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Path to podman binary used for offline image toolchain inspection.
+        #[arg(long, default_value = "podman")]
+        podman_bin: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -270,6 +331,9 @@ struct EnvCreateArgs {
     /// Optional pinned Rust target triple override checked against bundle and image.
     #[arg(long)]
     rust_target: Option<String>,
+    /// Enable the opt-in host-mediated read-only Rust compiler result cache (`rust-shell` only).
+    #[arg(long, default_value_t = false)]
+    rust_compiler_cache: bool,
     /// Declare an internal loopback service port as `<name>:<port>` (repeatable).
     #[arg(long = "service")]
     services: Vec<String>,
@@ -632,14 +696,29 @@ async fn run(cli: Cli) -> Result<i32, String> {
                             dr.immutable_store_bytes,
                             dr.immutable_mount_verified
                         );
+                        let bypass_suffix = if cc.bypass_reasons.is_empty() {
+                            String::new()
+                        } else {
+                            let pairs: Vec<String> = cc
+                                .bypass_reasons
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect();
+                            format!(" bypass_reasons={{{}}}", pairs.join(","))
+                        };
                         println!(
-                            "compiler:   enabled={} hits={} misses={} bypasses={} compiled_fresh={} target_fresh={}",
+                            "compiler:   enabled={} backend={} hits={} misses={} bypasses={} rejected={} restore_bytes={} restore_us={} compiled_fresh={} target_fresh={}{}",
                             cc.enabled,
+                            cc.backend.as_deref().unwrap_or("none"),
                             cc.hits,
                             cc.misses,
                             cc.bypasses,
+                            cc.rejected_restores,
+                            cc.restore_bytes,
+                            cc.restore_duration_us,
                             cc.compiled_fresh,
-                            cc.target_fresh
+                            cc.target_fresh,
+                            bypass_suffix
                         );
                         println!(
                             "paths:      workspace={} cargo_home={} target={} deps={} config={} rustup={}",
@@ -666,6 +745,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     rust_bundle,
                     rust_toolchain,
                     rust_target,
+                    rust_compiler_cache,
                     services,
                     cpu_millicores,
                     memory_mib,
@@ -731,7 +811,15 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     resources.max_service_streams = v;
                 }
                 let (env_profile, rust_cfg) = match profile {
-                    ProfileArg::NodeShell => (EnvironmentProfile::NodeShell, None),
+                    ProfileArg::NodeShell => {
+                        if rust_compiler_cache {
+                            return Err(
+                                "--rust-compiler-cache is only valid with --profile rust-shell"
+                                    .to_string(),
+                            );
+                        }
+                        (EnvironmentProfile::NodeShell, None)
+                    }
                     ProfileArg::RustShell => {
                         let raw_project = project.ok_or_else(|| {
                             "--project <id> is required when --profile rust-shell".to_string()
@@ -745,6 +833,11 @@ async fn run(cli: Cli) -> Result<i32, String> {
                             }
                             None => None,
                         };
+                        let compiler_cache = if rust_compiler_cache {
+                            RustCompilerCacheMode::ReadOnly
+                        } else {
+                            RustCompilerCacheMode::Off
+                        };
                         (
                             EnvironmentProfile::RustShell,
                             Some(RustEnvironmentConfig {
@@ -753,6 +846,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                                 dep_bundle_id,
                                 toolchain: rust_toolchain,
                                 target: rust_target,
+                                compiler_cache,
                             }),
                         )
                     }
@@ -1008,6 +1102,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                     dep_bundle_id: Some(bundle_id),
                     toolchain: None,
                     target: None,
+                    compiler_cache: RustCompilerCacheMode::Off,
                 },
                 &lockfile,
             )
@@ -1061,6 +1156,125 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                         b.total_bytes
                     );
                 }
+            }
+            Ok(())
+        }
+        RustAction::SeedCache {
+            source,
+            project,
+            trust_boundary,
+            rust_bundle,
+            image,
+            state_dir,
+            podman_bin,
+            cpu_millicores,
+            memory_mib,
+            pids_max,
+            producer_label,
+            cargo_args,
+        } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let project_id = ProjectId::parse(project).map_err(|e| e.to_string())?;
+            let boundary = TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+            let dep_bundle_id = RustDepBundleId::parse(rust_bundle).map_err(|e| e.to_string())?;
+            let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+            let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
+            let image_tc =
+                probe_rust_image_toolchain(&podman_bin, &image_id).map_err(|e| e.to_string())?;
+            let policy =
+                RustDependencyPolicy::with_allowed_projects(boundary.clone(), [project_id.clone()]);
+            let report = seed_rust_compiler_cache_in_podman(&SeedRustCacheRequest {
+                state_dir,
+                source_dir: source,
+                project_id,
+                trust_boundary: boundary,
+                dep_bundle_id,
+                image: pinned_image,
+                resolved_image_id: image_id,
+                toolchain: image_tc,
+                policy,
+                podman_bin,
+                cargo_args,
+                cpu_millicores,
+                memory_mib,
+                pids_max,
+                producer_label,
+            })
+            .map_err(|e| e.to_string())?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("namespace_id:    {}", report.namespace_id);
+                println!("backend:         {}", report.stats.backend);
+                println!("duration_ms:     {}", report.duration_ms);
+                println!("manifests:       {}", report.stats.manifest_count);
+                println!("actions:         {}", report.stats.action_count);
+                println!("blobs:           {}", report.stats.blob_count);
+                println!("logical_bytes:   {}", report.stats.logical_bytes);
+                println!("allocated_bytes: {}", report.stats.allocated_bytes);
+                println!(
+                    "compiler:        hits={} misses={} bypasses={} rejected={} restore_bytes={} restore_us={}",
+                    report.compiler_report.hits,
+                    report.compiler_report.misses,
+                    report.compiler_report.bypasses,
+                    report.compiler_report.rejected_restores,
+                    report.compiler_report.restore_bytes,
+                    report.compiler_report.restore_duration_us,
+                );
+            }
+            Ok(())
+        }
+        RustAction::CacheStats {
+            project,
+            trust_boundary,
+            image,
+            toolchain,
+            state_dir,
+            podman_bin,
+        } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let project_id = ProjectId::parse(project).map_err(|e| e.to_string())?;
+            let boundary = TrustBoundaryId::parse(trust_boundary).map_err(|e| e.to_string())?;
+            let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+            let tc = match toolchain {
+                Some(t) => t,
+                None => {
+                    let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
+                    probe_rust_image_toolchain(&podman_bin, &image_id)
+                        .map_err(|e| e.to_string())?
+                        .toolchain
+                }
+            };
+            let backend = MediatedRustcCacheBackend::open_for_state_dir(&state_dir)
+                .map_err(|e| e.to_string())?;
+            let scope = CacheNamespaceScope::new(boundary, project_id, pinned_image.digest(), tc);
+            let stats = backend.namespace_stats(&scope).map_err(|e| e.to_string())?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("namespace_id:    {}", stats.namespace_id);
+                println!("backend:         {}", stats.backend);
+                println!("schema_version:  {}", stats.schema_version);
+                println!("project:         {}", stats.project_id);
+                println!("trust_boundary:  {}", stats.trust_boundary);
+                println!("toolchain:       {}", stats.toolchain);
+                println!("manifests:       {}", stats.manifest_count);
+                println!("actions:         {}", stats.action_count);
+                println!("blobs:           {}", stats.blob_count);
+                println!("logical_bytes:   {}", stats.logical_bytes);
+                println!("allocated_bytes: {}", stats.allocated_bytes);
             }
             Ok(())
         }

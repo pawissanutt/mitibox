@@ -7,8 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
-    ResourceProfile, RunGeneration, RuntimeHealth, RustEnvironmentStatus, ServiceInfo,
-    ServiceStatus, ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId,
+    ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport, RustEnvironmentStatus,
+    ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId,
     SnapshotMetadata, UnsupportedCapability,
 };
 use sha2::{Digest, Sha256};
@@ -24,8 +24,8 @@ use crate::ownership::{
 };
 use crate::pty::{RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
 use crate::rust_deps::{
-    initial_rust_environment_status, verify_rust_dep_bundle, RustDependencyPolicy,
-    VerifiedImageToolchain,
+    initial_rust_environment_status, initial_rust_environment_status_with_cache,
+    verify_rust_dep_bundle, RustDependencyPolicy, VerifiedImageToolchain,
 };
 use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind};
 
@@ -60,6 +60,7 @@ pub struct FakeRustConfig {
     pub image_digest: String,
     pub toolchain: VerifiedImageToolchain,
     pub policy: RustDependencyPolicy,
+    pub compiler_cache_enabled: bool,
 }
 
 /// Configuration for the in-memory `FakeRuntime`.
@@ -114,8 +115,18 @@ impl FakeRuntimeConfig {
         let mut cfg = Self::default();
         cfg.supported_capabilities
             .insert(Capability::RustOfflineDepsV1);
+        if rust.compiler_cache_enabled {
+            cfg.supported_capabilities
+                .insert(Capability::RustCompilerCacheV1);
+        }
         cfg.rust = Some(rust);
         cfg
+    }
+
+    /// Configuration enabling both `RustOfflineDepsV1` and `RustCompilerCacheV1` on `FakeRuntime`.
+    pub fn with_rust_compiler_cache(mut rust: FakeRustConfig) -> Self {
+        rust.compiler_cache_enabled = true;
+        Self::with_rust_offline_deps(rust)
     }
 }
 
@@ -187,6 +198,7 @@ struct FakeState {
     adopted: BTreeSet<EnvironmentId>,
     simulated_servers: BTreeMap<(EnvironmentId, RunGeneration), BTreeSet<String>>,
     active_ptys: Vec<(EnvironmentId, Arc<FakePty>)>,
+    compiler_cache_reports: BTreeMap<EnvironmentId, RustCompilerReuseReport>,
     create_fault: Option<String>,
     start_fault: Option<FakeStartFault>,
     stop_fault: Option<FakeStopFault>,
@@ -256,6 +268,9 @@ impl FakeRuntime {
                     }
                     Capability::RustOfflineDepsV1 => {
                         "offline Rust profile is not enabled in fake runtime config"
+                    }
+                    Capability::RustCompilerCacheV1 => {
+                        "opt-in mediated Rust compiler cache is not enabled in fake runtime config"
                     }
                     Capability::LifecycleV1 => "lifecycle disabled in fake runtime config",
                     Capability::SnapshotImportV1 => {
@@ -1125,6 +1140,9 @@ impl RuntimeAdapter for FakeRuntime {
                     )
                 })?;
                 rust_cfg.validate()?;
+                if rust_cfg.compiler_cache.is_enabled() {
+                    self.require_capability(Capability::RustCompilerCacheV1)?;
+                }
                 let lockfile = state
                     .snapshot_lockfiles
                     .get(&req.snapshot_id)
@@ -1144,7 +1162,13 @@ impl RuntimeAdapter for FakeRuntime {
                     rust_cfg,
                     lockfile,
                 )?;
-                Some(initial_rust_environment_status(verified.reuse_report))
+                if rust_cfg.compiler_cache.is_enabled() {
+                    Some(initial_rust_environment_status_with_cache(
+                        verified.reuse_report,
+                    ))
+                } else {
+                    Some(initial_rust_environment_status(verified.reuse_report))
+                }
             }
         };
 
@@ -1914,6 +1938,33 @@ impl RuntimeAdapter for FakeRuntime {
             internal_port: req.internal_port,
             transport: RuntimeServiceTransport::Unix(client_end),
         })
+    }
+
+    fn rust_compiler_cache_report(
+        &self,
+        env_id: &EnvironmentId,
+    ) -> Option<RustCompilerReuseReport> {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .compiler_cache_reports
+            .get(env_id)
+            .cloned()
+    }
+}
+
+impl FakeRuntime {
+    /// Inject a simulated compiler-cache reuse report for daemon/CLI reporting tests.
+    pub fn set_rust_compiler_cache_report_for_tests(
+        &self,
+        env_id: &EnvironmentId,
+        report: RustCompilerReuseReport,
+    ) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .compiler_cache_reports
+            .insert(env_id.clone(), report);
     }
 }
 

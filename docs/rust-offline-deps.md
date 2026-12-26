@@ -180,7 +180,8 @@ MitiBox reports dependency reuse strictly separately from compiler cache hits in
   via `parse_cargo_json_build_report`).
 
 Dependency reuse eliminates network fetches and archive unpacking in fresh environments without
-claiming compiler cache hits (compiler caching is opt-in and tracked separately in T-2756).
+claiming compiler cache hits (opt-in host-mediated compiler result reuse is documented in
+[`docs/rust-compiler-cache.md`](rust-compiler-cache.md)).
 
 ---
 

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RunGeneration,
-    RuntimeHealth, RustEnvironmentConfig, RustEnvironmentStatus, ServiceInfo, ServiceStatus,
-    ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest, SnapshotFormat, SnapshotId,
-    SnapshotMetadata,
+    RuntimeHealth, RustCompilerReuseReport, RustEnvironmentConfig, RustEnvironmentStatus,
+    ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest,
+    SnapshotFormat, SnapshotId, SnapshotMetadata,
 };
 
 use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
@@ -256,4 +256,13 @@ pub trait RuntimeAdapter: Send + Sync {
         &self,
         req: RuntimeOpenServiceStream,
     ) -> Result<RuntimeServiceStreamHandle, ApiError>;
+
+    /// Return the latest compiler-cache metrics for an environment when compiler caching is
+    /// enabled on this runtime adapter.
+    fn rust_compiler_cache_report(
+        &self,
+        _env_id: &EnvironmentId,
+    ) -> Option<RustCompilerReuseReport> {
+        None
+    }
 }

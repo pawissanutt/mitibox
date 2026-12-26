@@ -1017,6 +1017,22 @@ impl LifecycleManager {
                     .with_operation_id(req.operation_id),
             );
         }
+        if req.profile == EnvironmentProfile::RustShell
+            && req
+                .rust
+                .as_ref()
+                .is_some_and(|r| r.compiler_cache.is_enabled())
+            && !rt_info.capabilities.supports(Capability::RustCompilerCacheV1)
+        {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::RustCompilerCacheV1)
+                .unwrap_or("opt-in mediated Rust compiler cache is not enabled");
+            return Err(
+                ApiError::unsupported_capability(Capability::RustCompilerCacheV1, reason)
+                    .with_operation_id(req.operation_id),
+            );
+        }
         req.validate(rt_info.limits.max_declared_services_per_env)?;
 
         let op_id = req.operation_id.clone();
@@ -1192,6 +1208,11 @@ impl LifecycleManager {
             })?;
         detail.active_service_streams = self.service_streams.active_count_for_env(env_id);
         detail.active_shells = self.shells.active_shell_count(env_id);
+        if let Some(ref mut rust) = detail.rust {
+            if let Some(live_report) = self.runtime.rust_compiler_cache_report(env_id) {
+                rust.compiler_cache = live_report;
+            }
+        }
         Ok(detail)
     }
 
@@ -1585,6 +1606,11 @@ impl LifecycleManager {
                 rec.pending_operation = None;
                 rec.capacity_reserved = false;
                 rec.uncertain_kind = None;
+                if let Some(ref mut rust) = rec.rust_status {
+                    if let Some(final_report) = self.runtime.rust_compiler_cache_report(&env_id) {
+                        rust.compiler_cache = final_report;
+                    }
+                }
                 let detail = rec.to_detail();
                 let resp = Response::StopEnvironment(LifecycleMutationResponse {
                     environment: detail,

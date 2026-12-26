@@ -3,11 +3,21 @@
 # Built strictly offline from a digest-pinned Rust base image via `./build-local-profile.sh`
 # (`--pull=never --network=none --no-cache --format=oci --timestamp=0`).
 # Excludes host credentials, mutable Cargo config, Git hooks, and host home directories.
+# Installs `/usr/local/bin/mitibox-rustc-wrap` compiled inside this image (matching glibc),
+# leaving `RUSTC_WRAPPER` unset by default so plain Cargo remains unchanged unless opted in.
 
 ARG BASE_IMAGE=docker.io/library/rust@sha256:0571742fdbe2bffe2064dbbcad9475471b77777589ea7d45f06a54670c96faa0
 FROM ${BASE_IMAGE}
 
-RUN rm -rf \
+COPY wrapper-src /tmp/mitibox-wrapper-src
+
+RUN rustc --edition 2021 -O -C debuginfo=0 \
+        /tmp/mitibox-wrapper-src/bin/mitibox-rustc-wrap.rs \
+        -o /usr/local/bin/mitibox-rustc-wrap \
+    && chown 0:0 /usr/local/bin/mitibox-rustc-wrap \
+    && chmod 0555 /usr/local/bin/mitibox-rustc-wrap \
+    && rm -rf /tmp/mitibox-wrapper-src \
+    && rm -rf \
         /usr/local/cargo/credentials \
         /usr/local/cargo/credentials.toml \
         /usr/local/cargo/config \
@@ -18,12 +28,12 @@ RUN rm -rf \
     && chmod 0755 /usr/local/cargo /usr/local/rustup \
     && (id -u mitibox >/dev/null 2>&1 || (groupadd -g 1000 mitibox && useradd --no-log-init -u 1000 -g 1000 -d /home/mitibox -s /bin/sh -M mitibox)) \
     && rm -f /var/log/lastlog /var/log/faillog \
-    && mkdir -p /workspace /home/mitibox /data /mitibox/rust/deps /.cargo \
+    && mkdir -p /workspace /home/mitibox /data /mitibox/rust/deps /mitibox/rust/cache /.cargo \
     && chown 1000:1000 /workspace /home/mitibox /data \
     && chmod 0755 /workspace \
     && chmod 0700 /home/mitibox /data \
-    && chown 0:0 /mitibox /mitibox/rust /mitibox/rust/deps /.cargo \
-    && chmod 0555 /mitibox /mitibox/rust /mitibox/rust/deps /.cargo
+    && chown 0:0 /mitibox /mitibox/rust /mitibox/rust/deps /mitibox/rust/cache /.cargo \
+    && chmod 0555 /mitibox /mitibox/rust /mitibox/rust/deps /mitibox/rust/cache /.cargo
 
 ENV HOME=/home/mitibox \
     USER=mitibox \

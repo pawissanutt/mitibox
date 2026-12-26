@@ -8,8 +8,8 @@ use mitibox_client::{ClientError, MitiBoxClient};
 use mitibox_daemon::{DaemonConfig, MitiBoxDaemon};
 use mitibox_protocol::{
     Capability, CreateEnvironmentRequest, EnvironmentProfile, EnvironmentState, ErrorCode,
-    OperationId, ProjectId, ResourceProfile, RunGeneration, RustDepBundleId, RustEnvironmentConfig,
-    SnapshotFormat, TrustBoundaryId,
+    OperationId, ProjectId, ResourceProfile, RunGeneration, RustCompilerCacheMode, RustDepBundleId,
+    RustEnvironmentConfig, SnapshotFormat, TrustBoundaryId,
 };
 use mitibox_runtime::{
     pack_directory_snapshot, parse_cargo_json_build_report, prepare_rust_dependency_bundle,
@@ -298,6 +298,7 @@ fn make_podman_config(
     cfg.rust_profile = Some(RustProfileConfig {
         image: rust_image,
         policy,
+        compiler_cache_enabled: false,
     });
     cfg
 }
@@ -426,6 +427,7 @@ async fn two_fresh_rust_envs_build_locked_registry_and_git_deps_offline_without_
         dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
         toolchain: None,
         target: None,
+        compiler_cache: RustCompilerCacheMode::Off,
     };
 
     let env_a = client
@@ -694,6 +696,7 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
         dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
         toolchain: None,
         target: None,
+        compiler_cache: RustCompilerCacheMode::Off,
     };
 
     // 1. Missing offline inputs fail without enabling networking.
@@ -711,6 +714,7 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
                 dep_bundle_id: Some(RustDepBundleId::parse("rdep_1111111111111111").unwrap()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await
@@ -741,6 +745,7 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await
@@ -971,6 +976,7 @@ async fn rust_env_retains_cpu_memory_pids_and_writable_disk_limits_without_alter
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                compiler_cache: RustCompilerCacheMode::Off,
             }),
         })
         .await

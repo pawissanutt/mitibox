@@ -474,7 +474,33 @@ mod tests {
             ),
             toolchain: Some("1.100.1-x86_64-unknown-linux-gnu".to_string()),
             target: Some("x86_64-unknown-linux-gnu".to_string()),
+            compiler_cache: crate::types::RustCompilerCacheMode::Off,
         };
+
+        // Omitted compiler_cache defaults to Off, and Off is omitted on serialization.
+        let cfg_no_cache_json = r#"{
+            "project_id": "demo-app",
+            "trust_boundary": "local-trusted"
+        }"#;
+        let parsed_no_cache: RustEnvironmentConfig =
+            serde_json::from_str(cfg_no_cache_json).unwrap();
+        assert_eq!(
+            parsed_no_cache.compiler_cache,
+            crate::types::RustCompilerCacheMode::Off
+        );
+        let serialized_off = serde_json::to_value(&parsed_no_cache).unwrap();
+        assert!(serialized_off.get("compiler_cache").is_none());
+
+        // ReadOnly round-trips explicitly.
+        let mut ro_cfg = parsed_no_cache;
+        ro_cfg.compiler_cache = crate::types::RustCompilerCacheMode::ReadOnly;
+        let ro_json = serde_json::to_value(&ro_cfg).unwrap();
+        assert_eq!(ro_json["compiler_cache"], "read_only");
+        let ro_back: RustEnvironmentConfig = serde_json::from_value(ro_json).unwrap();
+        assert_eq!(
+            ro_back.compiler_cache,
+            crate::types::RustCompilerCacheMode::ReadOnly
+        );
 
         // NodeShell rejects `rust`.
         let mut node_with_rust = sample_create_req(vec![]);

@@ -25,9 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
-    NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustEnvironmentConfig,
-    RustEnvironmentStatus, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal,
-    SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
+    NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport,
+    RustEnvironmentConfig, RustEnvironmentStatus, ServiceInfo, ServiceStatus, ServiceStreamId,
+    ShellId, ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,11 +48,16 @@ use crate::ownership::{
 };
 use crate::pty::{PodmanPty, RuntimePty, RuntimeSpawnPty};
 use crate::quotafs::{read_proc_starttime, QuotaFsMeta, ENTRY_OVERHEAD_BYTES};
+use crate::rust_cache::{
+    probe_rust_image_compiler_wrapper, CacheNamespaceScope, MediatedRustcCacheBackend,
+    MediatorRole, RustCacheMediator, CONTAINER_RUSTC_WRAPPER_PATH, CONTAINER_RUST_CACHE_DIR,
+    CONTAINER_RUST_CACHE_SOCK,
+};
 use crate::rust_deps::{
-    initial_rust_environment_status, probe_rust_image_toolchain, verify_rust_dep_bundle,
-    RustDependencyPolicy, VerifiedImageToolchain, CONTAINER_RUSTUP_HOME,
-    CONTAINER_RUST_CARGO_CONFIG_DIR, CONTAINER_RUST_CARGO_HOME, CONTAINER_RUST_DEPS_DIR,
-    CONTAINER_RUST_TARGET_DIR,
+    initial_rust_environment_status, initial_rust_environment_status_with_cache,
+    probe_rust_image_toolchain, verify_rust_dep_bundle, RustDependencyPolicy,
+    VerifiedImageToolchain, CONTAINER_RUSTUP_HOME, CONTAINER_RUST_CARGO_CONFIG_DIR,
+    CONTAINER_RUST_CARGO_HOME, CONTAINER_RUST_DEPS_DIR, CONTAINER_RUST_TARGET_DIR,
 };
 use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot};
 
@@ -61,6 +66,7 @@ const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVICE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER_MARKER_FILE: &str = ".mitibox-owner.json";
 const PROFILE_MARKER_FILE: &str = ".mitibox-profile.json";
+const CACHE_MEDIATOR_DIR: &str = "cache-mediator";
 const QUOTAFS_META_FILE: &str = "quotafs.meta.json";
 const CPU_PERIOD_MICROS: u64 = 100_000;
 const CONTAINER_HOME_DIR: &str = "/home/mitibox";
@@ -193,6 +199,8 @@ impl WritableBudgetSplit {
 pub struct RustProfileConfig {
     pub image: PinnedImageRef,
     pub policy: RustDependencyPolicy,
+    /// Opt-in host-mediated read-only compiler result cache (`Capability::RustCompilerCacheV1`).
+    pub compiler_cache_enabled: bool,
 }
 
 /// Verified opt-in Rust profile metadata captured during `PodmanRuntime::preflight`.
@@ -202,6 +210,8 @@ pub struct VerifiedRustProfile {
     pub resolved_image_id: String,
     pub toolchain: VerifiedImageToolchain,
     pub policy: RustDependencyPolicy,
+    pub compiler_cache_enabled: bool,
+    pub cache_backend: Option<Arc<MediatedRustcCacheBackend>>,
 }
 
 /// Read-only mounts attached to a Rust-profile container.
@@ -210,6 +220,8 @@ pub struct RustContainerMounts {
     pub readonly_deps_dir: PathBuf,
     pub dot_cargo_dir: PathBuf,
     pub toolchain: String,
+    /// When `Some`, bind-mounted `ro=true` at `/mitibox/rust/cache` with `RUSTC_WRAPPER` enabled.
+    pub compiler_cache_sock_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +692,13 @@ pub fn build_podman_create_args_with_rust(
             "type=bind,src={},dst={CONTAINER_RUST_CARGO_CONFIG_DIR},ro=true",
             rust.dot_cargo_dir.display()
         ));
+        if let Some(ref cache_sock_dir) = rust.compiler_cache_sock_dir {
+            args.push("--mount".to_string());
+            args.push(format!(
+                "type=bind,src={},dst={CONTAINER_RUST_CACHE_DIR},ro=true",
+                cache_sock_dir.display()
+            ));
+        }
     }
 
     args.extend([
@@ -732,6 +751,16 @@ pub fn build_podman_create_args_with_rust(
             "-e".to_string(),
             format!("MITIBOX_RUST_DEPS_DIR={CONTAINER_RUST_DEPS_DIR}"),
         ]);
+        if rust.compiler_cache_sock_dir.is_some() {
+            args.extend([
+                "-e".to_string(),
+                format!("RUSTC_WRAPPER={CONTAINER_RUSTC_WRAPPER_PATH}"),
+                "-e".to_string(),
+                format!("MITIBOX_RUST_CACHE_SOCK={CONTAINER_RUST_CACHE_SOCK}"),
+                "-e".to_string(),
+                "CARGO_INCREMENTAL=0".to_string(),
+            ]);
+        }
     } else {
         args.extend([
             "-e".to_string(),
@@ -1141,6 +1170,7 @@ struct ActiveContainer {
     _container_name: String,
     generation: RunGeneration,
     netns_target: ContainerNetnsTarget,
+    cache_mediator: Option<RustCacheMediator>,
 }
 
 struct StandaloneEnvRecord {
@@ -1193,6 +1223,7 @@ struct PodmanState {
     snapshots: BTreeMap<SnapshotId, SnapshotMetadata>,
     snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
     active_containers: BTreeMap<EnvironmentId, ActiveContainer>,
+    retained_cache_reports: BTreeMap<EnvironmentId, RustCompilerReuseReport>,
     standalone_envs: BTreeMap<EnvironmentId, StandaloneEnvRecord>,
     start_fault: Option<StartFaultStage>,
 }
@@ -1271,6 +1302,7 @@ impl PodmanRuntime {
                 snapshots,
                 snapshots_by_digest,
                 active_containers: BTreeMap::new(),
+                retained_cache_reports: BTreeMap::new(),
                 standalone_envs: BTreeMap::new(),
                 start_fault: None,
             }),
@@ -1324,11 +1356,21 @@ impl PodmanRuntime {
             ensure_private_dir(&config.state_dir.join("rust-deps").join("bundles"))?;
             let rust_image_id = resolve_local_pinned_image(&config.podman_bin, &rust_cfg.image)?;
             let toolchain = probe_rust_image_toolchain(&config.podman_bin, &rust_image_id)?;
+            let cache_backend = if rust_cfg.compiler_cache_enabled {
+                probe_rust_image_compiler_wrapper(&config.podman_bin, &rust_image_id)?;
+                Some(Arc::new(MediatedRustcCacheBackend::open_for_state_dir(
+                    &config.state_dir,
+                )?))
+            } else {
+                None
+            };
             Some(VerifiedRustProfile {
                 image: rust_cfg.image.clone(),
                 resolved_image_id: rust_image_id,
                 toolchain,
                 policy: rust_cfg.policy.clone(),
+                compiler_cache_enabled: rust_cfg.compiler_cache_enabled,
+                cache_backend,
             })
         } else {
             None
@@ -1391,8 +1433,11 @@ impl PodmanRuntime {
         set.insert(Capability::ServiceStreamV1);
         set.insert(Capability::ShellAttachV1);
         set.insert(Capability::StreamCancellationV1);
-        if self.preflight.rust_profile.is_some() {
+        if let Some(ref rp) = self.preflight.rust_profile {
             set.insert(Capability::RustOfflineDepsV1);
+            if rp.compiler_cache_enabled {
+                set.insert(Capability::RustCompilerCacheV1);
+            }
         }
         set
     }
@@ -1411,6 +1456,9 @@ impl PodmanRuntime {
                     }
                     Capability::RustOfflineDepsV1 => {
                         "offline Rust profile is opt-in; configure --rust-image <repo>@sha256:<digest>"
+                    }
+                    Capability::RustCompilerCacheV1 => {
+                        "opt-in mediated Rust compiler cache is disabled; configure --rust-image and --rust-compiler-cache"
                     }
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
@@ -1767,6 +1815,59 @@ impl PodmanRuntime {
             .ok_or_else(|| runtime_err("container inspect returned empty list"))
     }
 
+    fn maybe_start_consumer_mediator_for_adoption(
+        &self,
+        env_id: &EnvironmentId,
+    ) -> Result<Option<RustCacheMediator>, ApiError> {
+        let env_dir = self.env_dir_path(env_id);
+        let profile_marker_path = env_dir.join(PROFILE_MARKER_FILE);
+        let Ok(meta) = fs::symlink_metadata(&profile_marker_path) else {
+            return Ok(None);
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "environment profile marker is invalid during adoption",
+            )
+            .with_detail("ownership_status", "ambiguous"));
+        }
+        let bytes = read_file_nofollow(&profile_marker_path)
+            .map_err(|e| runtime_err(format!("failed to read profile marker: {e}")))?;
+        let marker: EnvProfileMarker = serde_json::from_slice(&bytes)
+            .map_err(|e| runtime_err(format!("malformed profile marker: {e}")))?;
+        if marker.profile != EnvironmentProfile::RustShell {
+            return Ok(None);
+        }
+        let Some(ref rust_cfg) = marker.rust else {
+            return Ok(None);
+        };
+        if !rust_cfg.compiler_cache.is_enabled() {
+            return Ok(None);
+        }
+        let Some(ref rp) = self.preflight.rust_profile else {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCompilerCacheV1,
+                "running container uses mediated compiler cache, but --rust-image is not configured",
+            ));
+        };
+        let Some(ref backend) = rp.cache_backend else {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCompilerCacheV1,
+                "running container uses mediated compiler cache, but --rust-compiler-cache is disabled",
+            ));
+        };
+        let sock_dir = env_dir.join(CACHE_MEDIATOR_DIR);
+        ensure_private_dir(&sock_dir)?;
+        let scope = CacheNamespaceScope::new(
+            rust_cfg.trust_boundary.clone(),
+            rust_cfg.project_id.clone(),
+            rp.image.digest(),
+            rp.toolchain.toolchain.clone(),
+        );
+        let med = RustCacheMediator::start(backend.clone(), scope, MediatorRole::Consumer, &sock_dir)?;
+        Ok(Some(med))
+    }
+
     #[doc(hidden)]
     pub fn set_start_fault_for_tests(&self, stage: Option<StartFaultStage>) {
         self.state.lock().expect("podman state lock").start_fault = stage;
@@ -1917,6 +2018,9 @@ impl RuntimeAdapter for PodmanRuntime {
                     ));
                 };
                 rust_cfg.validate()?;
+                if rust_cfg.compiler_cache.is_enabled() {
+                    self.require_capability(Capability::RustCompilerCacheV1)?;
+                }
             }
         }
 
@@ -2014,7 +2118,12 @@ impl RuntimeAdapter for PodmanRuntime {
                     rust_cfg,
                     lock_str,
                 )?;
-                let status = initial_rust_environment_status(verified.reuse_report);
+                let status = if rust_cfg.compiler_cache.is_enabled() {
+                    create_dir_mode(&staging_dir.join(CACHE_MEDIATOR_DIR), 0o700)?;
+                    initial_rust_environment_status_with_cache(verified.reuse_report)
+                } else {
+                    initial_rust_environment_status(verified.reuse_report)
+                };
                 create_dir_mode(&backing.join("home").join(".cargo"), 0o700)?;
                 create_dir_mode(&backing.join("data").join("cargo-target"), 0o700)?;
                 let profile_marker = EnvProfileMarker {
@@ -2208,6 +2317,22 @@ impl RuntimeAdapter for PodmanRuntime {
                 "refusing to remove storage while quota mount cleanup failed: {e}"
             )));
         }
+        let removed = self
+            .state
+            .lock()
+            .expect("podman state lock")
+            .active_containers
+            .remove(&ownership.env_id);
+        if let Some(mut active) = removed {
+            if let Some(mut med) = active.cache_mediator.take() {
+                med.shutdown();
+            }
+        }
+        self.state
+            .lock()
+            .expect("podman state lock")
+            .retained_cache_reports
+            .remove(&ownership.env_id);
         fs::remove_dir_all(&env_dir)
             .map_err(|e| runtime_err(format!("failed to remove environment private storage: {e}")))
     }
@@ -2236,6 +2361,7 @@ impl RuntimeAdapter for PodmanRuntime {
 
         // Read optional private profile marker (outside `backing/`, unreadable by container).
         let profile_marker_path = env_dir.join(PROFILE_MARKER_FILE);
+        let mut cache_mediator: Option<RustCacheMediator> = None;
         let (target_image_id, rust_mounts) = match fs::symlink_metadata(&profile_marker_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
@@ -2320,12 +2446,50 @@ impl RuntimeAdapter for PodmanRuntime {
                         Ok(v) => v,
                         Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
                     };
+                    let cache_sock_dir = if rust_cfg.compiler_cache.is_enabled() {
+                        let backend = match rust_profile.cache_backend.as_ref() {
+                            Some(b) if rust_profile.compiler_cache_enabled => b.clone(),
+                            _ => {
+                                return Err(StartContainerError::FailedCleanedUp(
+                                    ApiError::unsupported_capability(
+                                        Capability::RustCompilerCacheV1,
+                                        "opt-in mediated Rust compiler cache is disabled on this runtime",
+                                    ),
+                                ));
+                            }
+                        };
+                        let sock_dir = env_dir.join(CACHE_MEDIATOR_DIR);
+                        if let Err(e) = ensure_private_dir(&sock_dir) {
+                            return Err(StartContainerError::FailedCleanedUp(e));
+                        }
+                        let scope = CacheNamespaceScope::new(
+                            rust_cfg.trust_boundary.clone(),
+                            rust_cfg.project_id.clone(),
+                            rust_profile.image.digest(),
+                            verified.manifest.toolchain.toolchain.clone(),
+                        );
+                        match RustCacheMediator::start(
+                            backend,
+                            scope,
+                            MediatorRole::Consumer,
+                            &sock_dir,
+                        ) {
+                            Ok(med) => {
+                                cache_mediator = Some(med);
+                                Some(sock_dir)
+                            }
+                            Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
+                        }
+                    } else {
+                        None
+                    };
                     (
                         rust_profile.resolved_image_id.as_str(),
                         Some(RustContainerMounts {
                             readonly_deps_dir: verified.readonly_dir,
                             dot_cargo_dir: verified.dot_cargo_dir,
                             toolchain: verified.manifest.toolchain.toolchain,
+                            compiler_cache_sock_dir: cache_sock_dir,
                         }),
                     )
                 } else {
@@ -2464,15 +2628,20 @@ impl RuntimeAdapter for PodmanRuntime {
             }
         };
 
-        self.state.lock().expect("podman state lock").active_containers.insert(
-            ownership.env_id.clone(),
-            ActiveContainer {
-                container_id: observed.container_id.clone(),
-                _container_name: observed.container_name,
-                generation: ownership.generation,
-                netns_target,
-            },
-        );
+        {
+            let mut state = self.state.lock().expect("podman state lock");
+            state.retained_cache_reports.remove(&ownership.env_id);
+            state.active_containers.insert(
+                ownership.env_id.clone(),
+                ActiveContainer {
+                    container_id: observed.container_id.clone(),
+                    _container_name: observed.container_name,
+                    generation: ownership.generation,
+                    netns_target,
+                    cache_mediator,
+                },
+            );
+        }
         Ok(observed.container_id)
     }
 
@@ -2507,6 +2676,7 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
         let netns_target = self.resolve_container_netns_target(&observed.container_id)?;
+        let cache_mediator = self.maybe_start_consumer_mediator_for_adoption(&ownership.env_id)?;
         self.state.lock().expect("podman state lock").active_containers.insert(
             ownership.env_id.clone(),
             ActiveContainer {
@@ -2514,6 +2684,7 @@ impl RuntimeAdapter for PodmanRuntime {
                 _container_name: observed.container_name,
                 generation: ownership.generation,
                 netns_target,
+                cache_mediator,
             },
         );
         Ok(())
@@ -2601,11 +2772,23 @@ impl RuntimeAdapter for PodmanRuntime {
         let env_dir = self.env_dir_path(&ownership.env_id);
         shutdown_quotafs_for_env(&self.config.podman_bin, &env_dir)
             .map_err(|e| runtime_err(format!("quota mount cleanup failed after stop: {e}")))?;
-        self.state
+        let removed = self
+            .state
             .lock()
             .expect("podman state lock")
             .active_containers
             .remove(&ownership.env_id);
+        if let Some(mut active) = removed {
+            if let Some(mut med) = active.cache_mediator.take() {
+                let final_report = med.report();
+                med.shutdown();
+                self.state
+                    .lock()
+                    .expect("podman state lock")
+                    .retained_cache_reports
+                    .insert(ownership.env_id.clone(), final_report);
+            }
+        }
         Ok(())
     }
 
@@ -2650,11 +2833,23 @@ impl RuntimeAdapter for PodmanRuntime {
             return Err(runtime_err("exited container remained present after removal"));
         }
         self.cleanup_environment_mount(&ownership.env_id)?;
-        self.state
+        let removed = self
+            .state
             .lock()
             .expect("podman state lock")
             .active_containers
             .remove(&ownership.env_id);
+        if let Some(mut active) = removed {
+            if let Some(mut med) = active.cache_mediator.take() {
+                let final_report = med.report();
+                med.shutdown();
+                self.state
+                    .lock()
+                    .expect("podman state lock")
+                    .retained_cache_reports
+                    .insert(ownership.env_id.clone(), final_report);
+            }
+        }
         Ok(())
     }
 
@@ -3147,6 +3342,19 @@ impl RuntimeAdapter for PodmanRuntime {
             transport: RuntimeServiceTransport::Tcp(tcp),
         })
     }
+
+    fn rust_compiler_cache_report(
+        &self,
+        env_id: &EnvironmentId,
+    ) -> Option<RustCompilerReuseReport> {
+        let state = self.state.lock().expect("podman state lock");
+        if let Some(active) = state.active_containers.get(env_id) {
+            if let Some(ref med) = active.cache_mediator {
+                return Some(med.report());
+            }
+        }
+        state.retained_cache_reports.get(env_id).cloned()
+    }
 }
 
 #[cfg(test)]
@@ -3345,6 +3553,7 @@ mod tests {
             readonly_deps_dir: PathBuf::from("/state/rust-deps/bundles/rdep_0123/readonly"),
             dot_cargo_dir: PathBuf::from("/state/rust-deps/bundles/rdep_0123/readonly/dot-cargo"),
             toolchain: "1.100.1-x86_64-unknown-linux-gnu".to_string(),
+            compiler_cache_sock_dir: None,
         };
         let args = build_podman_create_args_with_rust(
             &ownership,
@@ -3375,12 +3584,48 @@ mod tests {
                 "missing '{required}' in {args:?}"
             );
         }
-        for forbidden in ["NPM_CONFIG_OFFLINE=true", "NODE_ENV=development", "--privileged"] {
+        for forbidden in [
+            "NPM_CONFIG_OFFLINE=true",
+            "NODE_ENV=development",
+            "--privileged",
+            "RUSTC_WRAPPER=/usr/local/bin/mitibox-rustc-wrap",
+            "MITIBOX_RUST_CACHE_SOCK=/mitibox/rust/cache/cache.sock",
+        ] {
             assert!(
                 !args.iter().any(|a| a == forbidden),
                 "unexpected '{forbidden}' in rust args {args:?}"
             );
         }
+
+        // Opt-in compiler cache adds ONLY the read-only per-env socket mount and wrapper env.
+        let mut cached_mounts = rust_mounts;
+        cached_mounts.compiler_cache_sock_dir =
+            Some(PathBuf::from("/state/envs/env_0123456789abcdef/cache-mediator"));
+        let cached_args = build_podman_create_args_with_rust(
+            &ownership,
+            &resources,
+            split,
+            mnt,
+            "rustimg123",
+            Some(&cached_mounts),
+        );
+        for required in [
+            "type=bind,src=/state/envs/env_0123456789abcdef/cache-mediator,dst=/mitibox/rust/cache,ro=true",
+            "RUSTC_WRAPPER=/usr/local/bin/mitibox-rustc-wrap",
+            "MITIBOX_RUST_CACHE_SOCK=/mitibox/rust/cache/cache.sock",
+            "CARGO_INCREMENTAL=0",
+        ] {
+            assert!(
+                cached_args.iter().any(|a| a == required),
+                "missing '{required}' in cached args {cached_args:?}"
+            );
+        }
+        assert!(
+            !cached_args
+                .iter()
+                .any(|a| a.contains("rust-cache") || a.contains("rw=true,dst=/mitibox/rust/cache")),
+            "host cache store must never be mounted into container: {cached_args:?}"
+        );
     }
 
     #[test]

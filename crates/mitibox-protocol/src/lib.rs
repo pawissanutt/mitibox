@@ -30,8 +30,9 @@ pub use messages::{
 pub use types::{
     Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService, EnvironmentDetail,
     EnvironmentProfile, EnvironmentState, EnvironmentSummary, NetworkMode, ResourceProfile,
-    RuntimeHealth, RustCompilerReuseReport, RustDependencyReuseReport, RustEnvironmentConfig,
-    RustEnvironmentStatus, RustInternalPaths, ServiceInfo, ServiceStatus, ShellCloseReason,
+    RuntimeHealth, RustCompilerCacheMode, RustCompilerReuseReport, RustDependencyReuseReport,
+    RustEnvironmentConfig, RustEnvironmentStatus, RustInternalPaths, ServiceInfo, ServiceStatus,
+    ShellCloseReason,
     ShellMode, ShellSignal, SnapshotFormat, SnapshotLimits, SnapshotMetadata,
     UnsupportedCapability,
 };

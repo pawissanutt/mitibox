@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long = "rust-allow-project")]
     rust_allow_projects: Vec<String>,
 
+    /// Opt-in host-mediated read-only Rust compiler result cache (requires --rust-image).
+    #[arg(long, env = "MITIBOX_RUST_COMPILER_CACHE", default_value_t = false)]
+    rust_compiler_cache: bool,
+
     /// Maximum concurrently reserved environments on this host.
     #[arg(long)]
     max_running_envs: Option<u32>,
@@ -162,7 +166,13 @@ async fn main() -> ExitCode {
             cfg.rust_profile = Some(RustProfileConfig {
                 image: rust_image,
                 policy,
+                compiler_cache_enabled: cli.rust_compiler_cache,
             });
+        } else if cli.rust_compiler_cache {
+            eprintln!(
+                "error: --rust-compiler-cache requires --rust-image <repo>@sha256:<64-hex>"
+            );
+            return ExitCode::from(2);
         }
         match PodmanRuntime::new(cfg) {
             Ok(rt) => (Arc::new(rt), "rootless-podman", Some(state_dir)),

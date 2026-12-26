@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ pub enum Capability {
     StreamCancellationV1,
     /// Opt-in offline Rust profile with pinned toolchain and immutable vendored Cargo dependencies.
     RustOfflineDepsV1,
+    /// Opt-in host-mediated read-only Rust compiler result cache for fresh private targets.
+    RustCompilerCacheV1,
 }
 
 impl Capability {
@@ -40,6 +42,7 @@ impl Capability {
         Capability::ServiceStreamV1,
         Capability::StreamCancellationV1,
         Capability::RustOfflineDepsV1,
+        Capability::RustCompilerCacheV1,
     ];
 }
 
@@ -52,6 +55,7 @@ impl fmt::Display for Capability {
             Self::ServiceStreamV1 => "service_stream_v1",
             Self::StreamCancellationV1 => "stream_cancellation_v1",
             Self::RustOfflineDepsV1 => "rust_offline_deps_v1",
+            Self::RustCompilerCacheV1 => "rust_compiler_cache_v1",
         };
         f.write_str(s)
     }
@@ -93,6 +97,30 @@ fn validate_rust_ident_field(field: &'static str, value: &str) -> Result<(), Val
     Ok(())
 }
 
+/// Opt-in compiler result cache mode for a `rust_shell` environment.
+///
+/// Defaults to `Off` so existing environments keep plain Cargo parity. `ReadOnly` connects the
+/// environment's private wrapper to a host-mediated read-only cache socket scoped to its
+/// host-verified project, trust boundary, image, and toolchain; task containers can never publish
+/// reusable entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustCompilerCacheMode {
+    #[default]
+    Off,
+    ReadOnly,
+}
+
+impl RustCompilerCacheMode {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
 /// Request configuration for an opt-in offline Rust environment.
 ///
 /// Project and trust-boundary scoping are verified strictly outside the guest against host policy.
@@ -107,6 +135,8 @@ pub struct RustEnvironmentConfig {
     pub toolchain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "RustCompilerCacheMode::is_off")]
+    pub compiler_cache: RustCompilerCacheMode,
 }
 
 impl RustEnvironmentConfig {
@@ -131,6 +161,10 @@ pub struct RustInternalPaths {
     pub deps_dir: String,
     pub cargo_config_path: String,
     pub rustup_home: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_cache_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustc_wrapper_path: Option<String>,
 }
 
 /// Dependency-reuse metrics reported strictly separately from compiler cache hits.
@@ -158,9 +192,19 @@ pub struct RustDependencyReuseReport {
 #[serde(deny_unknown_fields)]
 pub struct RustCompilerReuseReport {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     pub hits: u32,
     pub misses: u32,
     pub bypasses: u32,
+    #[serde(default)]
+    pub rejected_restores: u32,
+    #[serde(default)]
+    pub restore_bytes: u64,
+    #[serde(default)]
+    pub restore_duration_us: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bypass_reasons: BTreeMap<String, u32>,
     pub compiled_fresh: u32,
     pub target_fresh: u32,
 }
@@ -170,9 +214,31 @@ impl RustCompilerReuseReport {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
+            backend: None,
             hits: 0,
             misses: 0,
             bypasses: 0,
+            rejected_restores: 0,
+            restore_bytes: 0,
+            restore_duration_us: 0,
+            bypass_reasons: BTreeMap::new(),
+            compiled_fresh: 0,
+            target_fresh: 0,
+        }
+    }
+
+    /// Enabled empty compiler-cache report for a newly provisioned environment.
+    pub fn enabled_empty(backend: impl Into<String>) -> Self {
+        Self {
+            enabled: true,
+            backend: Some(backend.into()),
+            hits: 0,
+            misses: 0,
+            bypasses: 0,
+            rejected_restores: 0,
+            restore_bytes: 0,
+            restore_duration_us: 0,
+            bypass_reasons: BTreeMap::new(),
             compiled_fresh: 0,
             target_fresh: 0,
         }

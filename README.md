@@ -9,6 +9,7 @@ MitiBox is a standalone local Linux development environment service, Rust client
 - [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
+- [`docs/rust-compiler-cache.md`](docs/rust-compiler-cache.md): Opt-in host-mediated read-only Rust compiler result cache (`mediated_rustc_v1`), `mbx` evaluation, trust/HMAC boundary, and test results.
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
 - [`profiles/rust-shell/`](profiles/rust-shell/): Opt-in reproducible offline Rust OCI profile (`Containerfile` and digest-pinned `build-local-profile.sh`).
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
@@ -199,6 +200,8 @@ cargo test -p mitibox-daemon --test lifecycle_recovery          # Durable transi
 cargo test -p mitibox-daemon --test service_streams             # Private service streams, HTTP/WS, half-close, bounds
 cargo test -p mitibox-daemon --test shell_pty                   # Resumable PTYs, single-writer, replay, backpressure
 cargo test -p mitibox-daemon --test rust_offline_deps           # Opt-in offline Rust policy, lockfile, and reuse reports
+cargo test -p mitibox-daemon --test rust_compiler_cache         # Opt-in mediated compiler cache capability and reporting
+cargo test -p mitibox-runtime --test rust_compiler_cache_host   # Real-Cargo host compiler cache reuse, isolation & rejection
 cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, errors
 cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check
 ```
@@ -219,4 +222,7 @@ cargo test -p mitibox-runtime --test podman_integration -- --ignored --test-thre
 # Opt-in offline Rust rootless Podman suite (two fresh envs, git+registry offline build, mutation/lockfile/policy/budgets):
 ./profiles/rust-shell/build-local-profile.sh
 cargo test -p mitibox-runtime --test rust_podman_integration -- --ignored --test-threads=1 --nocapture
+
+# Opt-in mediated Rust compiler cache rootless Podman E2E suite:
+cargo test -p mitibox-runtime --test rust_compiler_cache_podman -- --ignored --test-threads=1 --nocapture
 ```

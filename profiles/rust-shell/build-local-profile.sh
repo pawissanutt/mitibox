@@ -6,6 +6,7 @@ set -euo pipefail
 # and builds with `--pull=never --network=none --no-cache --format=oci --timestamp=0`.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEFAULT_BASE_IMAGE="docker.io/library/rust@sha256:0571742fdbe2bffe2064dbbcad9475471b77777589ea7d45f06a54670c96faa0"
 TAG="${1:-${MITIBOX_RUST_PROFILE_TAG:-localhost/mitibox-rust-shell:v1}}"
 BASE_IMAGE="${2:-${MITIBOX_RUST_BASE_IMAGE:-$DEFAULT_BASE_IMAGE}}"
@@ -25,6 +26,24 @@ if ! podman image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
     exit 1
 fi
 
+WRAP_WIRE_SRC="$REPO_ROOT/crates/mitibox-runtime/src/rust_cache_wire.rs"
+WRAP_BIN_SRC="$REPO_ROOT/crates/mitibox-runtime/src/bin/mitibox-rustc-wrap.rs"
+if [[ ! -f "$WRAP_WIRE_SRC" || ! -f "$WRAP_BIN_SRC" ]]; then
+    echo "error: compiler cache wrapper sources not found under crates/mitibox-runtime/src" >&2
+    exit 1
+fi
+
+BUILD_CTX="$(mktemp -d -t mitibox-rust-profile-ctx-XXXXXX)"
+cleanup() {
+    rm -rf "$BUILD_CTX"
+}
+trap cleanup EXIT
+
+mkdir -p "$BUILD_CTX/wrapper-src/bin"
+cp "$SCRIPT_DIR/Containerfile" "$BUILD_CTX/Containerfile"
+cp "$WRAP_WIRE_SRC" "$BUILD_CTX/wrapper-src/rust_cache_wire.rs"
+cp "$WRAP_BIN_SRC" "$BUILD_CTX/wrapper-src/bin/mitibox-rustc-wrap.rs"
+
 podman build \
     --pull=never \
     --network=none \
@@ -33,8 +52,8 @@ podman build \
     --timestamp=0 \
     --build-arg "BASE_IMAGE=$BASE_IMAGE" \
     --tag "$TAG" \
-    -f "$SCRIPT_DIR/Containerfile" \
-    "$SCRIPT_DIR"
+    -f "$BUILD_CTX/Containerfile" \
+    "$BUILD_CTX"
 
 PROBE_OUTPUT="$(podman run --rm \
     --pull=never \
@@ -62,8 +81,21 @@ PROBE_OUTPUT="$(podman run --rm \
             echo "/mitibox/rust/deps must be read-only" >&2
             exit 1
         fi
+        if touch /mitibox/rust/cache/.rw-check 2>/dev/null; then
+            echo "/mitibox/rust/cache must be read-only" >&2
+            exit 1
+        fi
         if touch /.cargo/.rw-check 2>/dev/null; then
             echo "/.cargo must be read-only" >&2
+            exit 1
+        fi
+        wrap_out="$(/usr/local/bin/mitibox-rustc-wrap --mitibox-self-check)"
+        if [ "$wrap_out" != "mitibox-rustc-wrap v1" ]; then
+            echo "unexpected wrapper self-check output: $wrap_out" >&2
+            exit 1
+        fi
+        if [ -n "${RUSTC_WRAPPER:-}" ]; then
+            echo "RUSTC_WRAPPER must be unset by default in image" >&2
             exit 1
         fi
         rustc_vv="$(rustc -Vv)"

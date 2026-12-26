@@ -10,6 +10,10 @@ description = "Runtime adapter boundary, bounded snapshot archive validation, an
 name = "mitibox-quotafs"
 path = "src/bin/mitibox-quotafs.rs"
 
+[[bin]]
+name = "mitibox-rustc-wrap"
+path = "src/bin/mitibox-rustc-wrap.rs"
+
 [dependencies]
 hex.workspace = true
 libc.workspace = true
