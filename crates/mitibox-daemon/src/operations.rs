@@ -131,6 +131,10 @@ pub fn mark_replayed(response: Response) -> Response {
             r.replayed = true;
             Response::DeleteEnvironment(r)
         }
+        Response::RustCacheCleanup(mut r) => {
+            r.replayed = true;
+            Response::RustCacheCleanup(r)
+        }
         other => other,
     }
 }

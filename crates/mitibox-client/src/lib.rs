@@ -18,8 +18,9 @@ use mitibox_protocol::{
     EnvironmentId, EnvironmentSummary, ErrorCode, Frame, FrameError, FrameLimits, FrameType,
     HelloRequest, ImportSnapshotRequest, ImportSnapshotResponse, OpenServiceStreamRequest,
     OpenShellRequest, OpenShellResponse, OperationId, ProtocolVersion, Request, RequestEnvelope,
-    Response, ResponseEnvelope, RunGeneration, ServerHello, ServiceInfo, ShellId, ShellSignal, SnapshotDigest,
-    SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    Response, ResponseEnvelope, RunGeneration, RustCacheCleanupRequest, RustCacheCleanupResponse,
+    RustCacheStatusReport, RustCacheStatusRequest, ServerHello, ServiceInfo, ShellId, ShellSignal,
+    SnapshotDigest, SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
@@ -280,6 +281,34 @@ impl MitiBoxClient {
         match self.rpc(Request::Status).await? {
             Response::Status(status) => Ok(status),
             _ => Err(ClientError::UnexpectedResponse { expected: "status" }),
+        }
+    }
+
+    /// Inspect bounded Rust cache status, actual allocated vs logical bytes, limits, reuse,
+    /// fallback reasons, and active pins across all three stores.
+    pub async fn rust_cache_status(
+        &mut self,
+        req: RustCacheStatusRequest,
+    ) -> Result<RustCacheStatusReport, ClientError> {
+        match self.rpc(Request::RustCacheStatus(req)).await? {
+            Response::RustCacheStatus(report) => Ok(*report),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "rust_cache_status",
+            }),
+        }
+    }
+
+    /// Reclaim inactive, corrupt, version-mismatched, or targeted Rust cache entries safely
+    /// without breaking active builds or deleting retained environment data.
+    pub async fn rust_cache_cleanup(
+        &mut self,
+        req: RustCacheCleanupRequest,
+    ) -> Result<RustCacheCleanupResponse, ClientError> {
+        match self.rpc(Request::RustCacheCleanup(req)).await? {
+            Response::RustCacheCleanup(resp) => Ok(resp),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "rust_cache_cleanup",
+            }),
         }
     }
 

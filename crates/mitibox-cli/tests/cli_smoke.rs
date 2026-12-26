@@ -896,3 +896,126 @@ async fn cli_exercises_shell_and_service_commands_against_fake_runtime() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let bin = env!("CARGO_BIN_EXE_mitibox");
+    let help = Command::new(bin).args(["cache", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("status") && help_text.contains("cleanup"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+
+    // Seed one disposable corrupt dep bundle and one incomplete staging dir.
+    let bundles_dir = state_dir.join("rust-deps/bundles");
+    std::fs::create_dir_all(&bundles_dir).unwrap();
+    std::fs::set_permissions(
+        state_dir.join("rust-deps"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bundles_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let corrupt = bundles_dir.join("rdep_1234567890abcdef");
+    std::fs::create_dir_all(&corrupt).unwrap();
+    std::fs::write(corrupt.join("bundle.manifest.json"), b"broken").unwrap();
+    let incomplete = bundles_dir.join(".staging-999999-cli");
+    std::fs::create_dir_all(&incomplete).unwrap();
+    std::fs::write(incomplete.join("part.bin"), vec![0x11u8; 4096]).unwrap();
+
+    // 1. Offline CLI recovery status (no daemon needed).
+    let off_st = Command::new(bin)
+        .args([
+            "--json",
+            "cache",
+            "status",
+            "--offline",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        off_st.status.success(),
+        "offline cache status failed: {}",
+        String::from_utf8_lossy(&off_st.stderr)
+    );
+    let off_json: Value = serde_json::from_slice(&off_st.stdout).unwrap();
+    assert_eq!(off_json["governance_schema_version"], 1);
+    assert!(off_json["total_allocated_bytes"].as_u64().unwrap() >= 4096);
+
+    // 2. Live daemon CLI status & cleanup over Unix socket.
+    let boundary = mitibox_protocol::TrustBoundaryId::parse("local-trusted").unwrap();
+    let proj = mitibox_protocol::ProjectId::parse("cli-rust").unwrap();
+    let rt = Arc::new(FakeRuntime::new(
+        mitibox_runtime::FakeRuntimeConfig::with_rust_offline_deps(mitibox_runtime::FakeRustConfig {
+            state_dir: state_dir.clone(),
+            image_digest: format!("sha256:{}", "a".repeat(64)),
+            toolchain: mitibox_runtime::VerifiedImageToolchain {
+                toolchain: "1.100.1-x86_64-unknown-linux-gnu".to_string(),
+                rustc_release: "1.100.1".to_string(),
+                rustc_commit_hash: "deadbeef".to_string(),
+                cargo_version: "cargo 1.100.1".to_string(),
+                installed_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            },
+            policy: mitibox_runtime::RustDependencyPolicy::with_allowed_projects(boundary, [proj]),
+            compiler_cache_enabled: false,
+            cow_capabilities: mitibox_runtime::FakeRustConfig::default_cow_capabilities(),
+        }),
+    ));
+    let sock = tmp.path().join("sock/mitiboxd.sock");
+    let sock_str = sock.to_str().unwrap().to_string();
+    let daemon = MitiBoxDaemon::start(DaemonConfig::new(&sock), rt)
+        .await
+        .unwrap();
+
+    // Startup reconciliation already cleaned `.staging-999999-cli`, leaving corrupt bundle.
+    assert!(!incomplete.exists());
+    assert!(corrupt.exists());
+
+    let live_st = Command::new(bin)
+        .args(["--socket", &sock_str, "cache", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        live_st.status.success(),
+        "live cache status failed: {}",
+        String::from_utf8_lossy(&live_st.stderr)
+    );
+    let live_text = String::from_utf8_lossy(&live_st.stdout);
+    assert!(live_text.contains("governance_version: 1"));
+    assert!(live_text.contains("rdep_1234567890abcdef"));
+    assert!(!live_text.contains(state_dir.to_str().unwrap()));
+
+    let live_gc = Command::new(bin)
+        .args([
+            "--socket",
+            &sock_str,
+            "--json",
+            "cache",
+            "cleanup",
+            "--mode",
+            "corrupt-and-incomplete",
+            "--op-id",
+            "op_cli_cache_gc_1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        live_gc.status.success(),
+        "live cache cleanup failed: {}",
+        String::from_utf8_lossy(&live_gc.stderr)
+    );
+    let gc_json: Value = serde_json::from_slice(&live_gc.stdout).unwrap();
+    assert_eq!(gc_json["reclaimed_entries"].as_array().unwrap().len(), 1);
+    assert!(!corrupt.exists());
+
+    daemon.shutdown().await;
+}

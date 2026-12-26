@@ -84,6 +84,7 @@ Capabilities are enumerated in `Capability`:
 - `rust_offline_deps_v1` — opt-in offline Rust profile with pinned toolchain and immutable vendored Cargo dependencies
 - `rust_compiler_cache_v1` — opt-in host-mediated read-only Rust compiler result cache for fresh private targets
 - `rust_warm_seed_v1` — opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write (additive optional `warm_seed` fields on `RustEnvironmentConfig` and `RustEnvironmentStatus`; omitted when unset)
+- `rust_cache_management_v1` — opt-in unified Rust cache governance exposing allocated vs logical storage status, limits, reuse/fallback metrics, active pins, and safe bounded cleanup across `dependencies`, `compiler_cache`, and `warm_seeds`
 
 `ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
 - If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.
@@ -148,7 +149,7 @@ Every error response carries `{ code, message, retryable, operation_id?, details
   - Destructive operations (`start`, `delete`, and unverified `stop` on ambiguous ownership) are blocked with `ErrorCode::Conflict` and structured `details` (`env_state`, `ownership_status: "ambiguous"`, `recovery`). Unrelated and foreign containers are never killed or removed, and internal host paths, raw container IDs, and ownership tokens are never leaked over the wire.
   - When external ambiguity is resolved cleanly (zero conflicting containers and verified-owned storage), restarting `mitiboxd` automatically reconciles the environment back to `stopped` and releases held capacity. (`missing_running_container` remains `uncertain` until confirmed via `stop`.)
 - **Duplicate `OperationId` handling**:
-  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`) carry an `OperationId`.
+  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`, `RustCacheCleanup`) carry an `OperationId`.
   - The daemon computes a canonical SHA-256 fingerprint of the request and checks its bounded durable operation journal and in-flight map:
     - Same `OperationId` + identical fingerprint (completed) -> returns the cached response with `replayed: true` without executing the runtime mutation again (including across daemon restarts).
     - Same `OperationId` + identical fingerprint (currently in flight) -> awaits the single active execution and returns its response with `replayed: true`.
@@ -174,6 +175,15 @@ Every error response carries `{ code, message, retryable, operation_id?, details
 ### 5.4 Cancellation
 - In-flight binary streams (including `ImportSnapshot` uploads, shells, and service streams) are cancelled immediately by sending `StreamReset` on that `stream_id`. For `ImportSnapshot`, a cancelled upload discards all buffered bytes without storing a snapshot and returns `ErrorCode::Cancelled`.
 - Control-plane cancellation is requested via `CancelOperation { operation_id }`.
+
+### 5.5 Rust Cache Governance (`rust_cache_management_v1`)
+- **`RustCacheStatus` (`RustCacheStatusRequest` -> `RustCacheStatusReport`)**:
+  - Optional filters: `store` (`dependencies` | `compiler_cache` | `warm_seeds`), `project_id`.
+  - Returns `governance_schema_version`, `backing_filesystem`, `shared_block_accounting_model`, configured `limits` (`RustCacheBudgetConfig`), aggregate and per-store `logical_bytes` vs `allocated_bytes`, `reserved_bytes`, `reclaimable_allocated_bytes`, `pinned_allocated_bytes`, per-store `schema_version`, `trust_rule`, `invalidation_rules`, opaque entry summaries (health, pin state, pin reasons, never leaking host paths), per-project usage, `reuse_summary` (dep bundle reuse, compiler hits/misses/bypasses, warm seed clones/fallbacks, `budget_refusals`, `budget_bypasses`, `fallback_reasons`, `bypass_reasons`), `supported_cleanup_modes`, and `active_reservations`.
+- **`RustCacheCleanup` (`RustCacheCleanupRequest` -> `RustCacheCleanupResponse`)**:
+  - Requires an `OperationId` (idempotent replay with `replayed: true` and `duplicate_operation_conflict` on parameter mismatch).
+  - Supports `mode` (`inactive_over_budget`, `corrupt_and_incomplete`, `version_mismatch`, `targeted`, `all_inactive`), optional `store`, `project_id`, opaque `entry_id` (`rdep_...`, `rseed_...`, `<ns_id>`, or `<ns_id>:<action_key>`), optional `target_free_bytes`, and `dry_run`.
+  - Never removes actively pinned entries, private source, or retained environment data. When budget pressure remains or a targeted entry is pinned, returns `within_budget: false` (when over budget), `skipped_pinned_entries`, and an explicit `refusal_reason`. See [`docs/rust-cache-storage.md`](rust-cache-storage.md) for the full governance, shared-block accounting, and recovery specification.
 
 ---
 

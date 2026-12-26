@@ -27,10 +27,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mitibox_protocol::{
-    ApiError, CowMechanism, ErrorCode, ProjectId, ResourceProfile, RustCompilerCacheMode,
-    RustCompilerReuseReport, RustDepBundleId, RustEnvironmentConfig, RustWarmBuildSettings,
-    RustWarmSeedId, RustWarmSeedMode, RustWarmSeedOutcome, RustWarmSeedReport, SnapshotDigest,
-    SnapshotLimits, TrustBoundaryId,
+    ApiError, CowMechanism, ErrorCode, ProjectId, ResourceProfile, RustCacheStoreKind,
+    RustCompilerCacheMode, RustCompilerReuseReport, RustDepBundleId, RustEnvironmentConfig,
+    RustWarmBuildSettings, RustWarmSeedId, RustWarmSeedMode, RustWarmSeedOutcome,
+    RustWarmSeedReport, SnapshotDigest, SnapshotLimits, TrustBoundaryId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,6 +43,7 @@ use crate::podman::{
     WritableBudgetSplit,
 };
 use crate::quotafs::{mount_kernel_overlay, unmount_overlay_path};
+use crate::rust_cache_store::{LeaseHolderKind, RustCacheStoreManager};
 use crate::rust_deps::{
     copy_sanitized_project, current_euid, parse_cargo_json_build_report,
     probe_rust_image_toolchain, read_file_nofollow, remove_readonly_tree, sha256_hex,
@@ -616,6 +617,25 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     }
 
     let seeds_dir = ensure_private_seeds_dir(&req.state_dir)?;
+    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(&req.state_dir)?;
+    if store_mgr
+        .budgets()
+        .is_store_disabled(RustCacheStoreKind::WarmSeeds)
+    {
+        store_mgr.record_budget_refusal("cache_store_disabled");
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Rust warm seed store is explicitly disabled by host configuration",
+        )
+        .with_detail("reason", "cache_store_disabled")
+        .with_detail("store", "warm_seeds"));
+    }
+    let _dep_reader_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::Dependencies,
+        req.dep_bundle_id.as_str(),
+        LeaseHolderKind::ActiveReader,
+        format!("warm_seed_build:{}", req.project_id),
+    )?;
     let quotafs_bin = locate_quotafs_bin(req.quotafs_bin.as_deref())?;
     let resolved_image_id = resolve_local_pinned_image(&req.podman_bin, &req.image)?;
     let image_tc = probe_rust_image_toolchain(&req.podman_bin, &resolved_image_id)?;
@@ -631,8 +651,22 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
-    let build_root = seeds_dir.join(format!(".build-{pid}-{nanos}"));
-    let stage_root = seeds_dir.join(format!(".stage-{pid}-{nanos}"));
+    let build_name = format!(".build-{pid}-{nanos}");
+    let stage_name = format!(".stage-{pid}-{nanos}");
+    let build_root = seeds_dir.join(&build_name);
+    let stage_root = seeds_dir.join(&stage_name);
+    let _build_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::WarmSeeds,
+        &build_name,
+        LeaseHolderKind::ActiveWriter,
+        req.project_id.as_str(),
+    )?;
+    let _stage_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::WarmSeeds,
+        &stage_name,
+        LeaseHolderKind::ActiveWriter,
+        req.project_id.as_str(),
+    )?;
 
     struct CleanupGuard {
         podman_bin: PathBuf,
@@ -1011,11 +1045,32 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         ApiError::new(ErrorCode::Internal, format!("chmod stage root failed: {e}"))
     })?;
 
+    // Reserve bounded global/store/project cache budget before publishing.
+    let reservation = if final_seed_dir.exists() {
+        None
+    } else {
+        match store_mgr.reserve_budget_excluding(
+            RustCacheStoreKind::WarmSeeds,
+            Some(&req.project_id),
+            alloc.allocated_bytes,
+            "warm_seed_build",
+            &[],
+            Some(&stage_name),
+        ) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                store_mgr.record_budget_refusal("cache_budget_exceeded");
+                return Err(err);
+            }
+        }
+    };
+
     // Atomic publish via rename + parent fsync.
     if let Err(e) = fs::rename(&stage_root, &final_seed_dir) {
         if final_seed_dir.exists() {
             let (_, existing_manifest) =
                 verify_rust_warm_seed_integrity(&req.state_dir, &seed_id)?;
+            store_mgr.touch_entry(RustCacheStoreKind::WarmSeeds, seed_id.as_str());
             return Ok(BuiltRustWarmSeed {
                 manifest: existing_manifest,
                 seed_dir: final_seed_dir,
@@ -1030,6 +1085,10 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     }
     if let Ok(dir) = fs::File::open(&seeds_dir) {
         let _ = dir.sync_all();
+    }
+    store_mgr.touch_entry(RustCacheStoreKind::WarmSeeds, seed_id.as_str());
+    if let Some(res) = reservation {
+        res.commit();
     }
 
     Ok(BuiltRustWarmSeed {
@@ -1409,6 +1468,27 @@ pub fn verify_rust_warm_seed_for_clone(
         )
     })?;
     ws_cfg.validate()?;
+
+    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(state_dir).ok();
+    if let Some(ref mgr) = store_mgr {
+        if mgr.budgets().is_store_disabled(RustCacheStoreKind::WarmSeeds) {
+            mgr.record_budget_bypass("cache_store_disabled");
+            return Ok(WarmSeedValidationOutcome::Incompatible {
+                reason: "cache_store_disabled".to_string(),
+                detail: "Rust warm seed store is explicitly disabled by host configuration"
+                    .to_string(),
+            });
+        }
+    }
+    let _reader_lease = store_mgr.as_ref().and_then(|mgr| {
+        mgr.acquire_lease(
+            RustCacheStoreKind::WarmSeeds,
+            ws_cfg.seed_id.as_str(),
+            LeaseHolderKind::ActiveReader,
+            rust_cfg.project_id.as_str(),
+        )
+        .ok()
+    });
 
     let seed_dir = warm_seed_dir_path(state_dir, &ws_cfg.seed_id);
     if fs::symlink_metadata(&seed_dir).is_err() {

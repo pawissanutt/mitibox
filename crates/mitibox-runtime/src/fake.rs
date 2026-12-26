@@ -7,10 +7,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
-    ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport, RustEnvironmentStatus,
-    RustWarmSeedMode,
-    ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId,
-    SnapshotMetadata, UnsupportedCapability,
+    ResourceProfile, RunGeneration, RuntimeHealth, RustCacheBudgetConfig, RustCacheCleanupRequest,
+    RustCacheCleanupResponse, RustCacheReuseSummary, RustCacheStatusReport, RustCacheStatusRequest,
+    RustCompilerReuseReport, RustEnvironmentStatus, RustWarmSeedMode, ServiceInfo, ServiceStatus,
+    ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata,
+    UnsupportedCapability,
 };
 use sha2::{Digest, Sha256};
 
@@ -25,6 +26,9 @@ use crate::ownership::{
     StorageInspection, StorageOwnership, StorageToken,
 };
 use crate::pty::{RuntimePty, RuntimePtyExit, RuntimeSpawnPty};
+use crate::rust_cache_store::{
+    CacheReconciliationReport, EnvironmentCachePin, RustCacheStoreManager,
+};
 use crate::rust_deps::{
     initial_rust_environment_status, initial_rust_environment_status_with_cache,
     verify_rust_dep_bundle, RustDependencyPolicy, VerifiedImageToolchain,
@@ -93,6 +97,7 @@ pub struct FakeRuntimeConfig {
     /// unsupported with a clear reason.
     pub supported_capabilities: BTreeSet<Capability>,
     pub rust: Option<FakeRustConfig>,
+    pub cache_budgets: RustCacheBudgetConfig,
 }
 
 impl Default for FakeRuntimeConfig {
@@ -107,6 +112,7 @@ impl Default for FakeRuntimeConfig {
             limits: DaemonLimits::default(),
             supported_capabilities: supported,
             rust: None,
+            cache_budgets: RustCacheBudgetConfig::default(),
         }
     }
 }
@@ -134,6 +140,8 @@ impl FakeRuntimeConfig {
         let mut cfg = Self::default();
         cfg.supported_capabilities
             .insert(Capability::RustOfflineDepsV1);
+        cfg.supported_capabilities
+            .insert(Capability::RustCacheManagementV1);
         if rust.compiler_cache_enabled {
             cfg.supported_capabilities
                 .insert(Capability::RustCompilerCacheV1);
@@ -154,6 +162,8 @@ impl FakeRuntimeConfig {
         let mut cfg = Self::default();
         cfg.supported_capabilities
             .insert(Capability::RustOfflineDepsV1);
+        cfg.supported_capabilities
+            .insert(Capability::RustCacheManagementV1);
         if rust.compiler_cache_enabled {
             cfg.supported_capabilities
                 .insert(Capability::RustCompilerCacheV1);
@@ -164,6 +174,12 @@ impl FakeRuntimeConfig {
         }
         cfg.rust = Some(rust);
         cfg
+    }
+
+    /// Attach explicit Rust cache storage budgets to this fake runtime configuration.
+    pub fn with_rust_cache_budgets(mut self, budgets: RustCacheBudgetConfig) -> Self {
+        self.cache_budgets = budgets;
+        self
     }
 }
 
@@ -312,6 +328,9 @@ impl FakeRuntime {
                     }
                     Capability::RustWarmSeedV1 => {
                         "warm Cargo seeds are not enabled in fake runtime config"
+                    }
+                    Capability::RustCacheManagementV1 => {
+                        "bounded Rust cache storage management is not enabled in fake runtime config"
                     }
                     Capability::LifecycleV1 => "lifecycle disabled in fake runtime config",
                     Capability::SnapshotImportV1 => {
@@ -2045,6 +2064,60 @@ impl RuntimeAdapter for FakeRuntime {
             .compiler_cache_reports
             .get(env_id)
             .cloned()
+    }
+
+    fn rust_cache_status(
+        &self,
+        req: &RustCacheStatusRequest,
+        env_pins: &[EnvironmentCachePin],
+        reuse_overlay: Option<RustCacheReuseSummary>,
+    ) -> Result<RustCacheStatusReport, ApiError> {
+        self.require_ready()?;
+        self.require_capability(Capability::RustCacheManagementV1)?;
+        let rust_cfg = self.config.rust.as_ref().ok_or_else(|| {
+            ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                "fake runtime has no Rust state_dir configured",
+            )
+        })?;
+        let mgr =
+            RustCacheStoreManager::open(&rust_cfg.state_dir, self.config.cache_budgets.clone())?;
+        mgr.status(req, env_pins, reuse_overlay)
+    }
+
+    fn rust_cache_cleanup(
+        &self,
+        req: &RustCacheCleanupRequest,
+        env_pins: &[EnvironmentCachePin],
+    ) -> Result<RustCacheCleanupResponse, ApiError> {
+        self.require_ready()?;
+        self.require_capability(Capability::RustCacheManagementV1)?;
+        let rust_cfg = self.config.rust.as_ref().ok_or_else(|| {
+            ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                "fake runtime has no Rust state_dir configured",
+            )
+        })?;
+        let mgr =
+            RustCacheStoreManager::open(&rust_cfg.state_dir, self.config.cache_budgets.clone())?;
+        mgr.cleanup(req, env_pins)
+    }
+
+    fn reconcile_rust_cache_stores(
+        &self,
+        env_pins: &[EnvironmentCachePin],
+    ) -> Result<CacheReconciliationReport, ApiError> {
+        if !self.config.ready || !self.capability_set().supports(Capability::RustCacheManagementV1)
+        {
+            return Ok(CacheReconciliationReport::default());
+        }
+        let Some(ref rust_cfg) = self.config.rust else {
+            return Ok(CacheReconciliationReport::default());
+        };
+        let mgr =
+            RustCacheStoreManager::open(&rust_cfg.state_dir, self.config.cache_budgets.clone())?;
+        mgr.save_budgets(&self.config.cache_budgets)?;
+        mgr.reconcile_on_startup(env_pins)
     }
 }
 

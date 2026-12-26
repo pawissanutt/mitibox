@@ -13,17 +13,18 @@ use mitibox_client::MitiBoxClient;
 use mitibox_protocol::{
     CowMechanism, CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentProfile,
     EnvironmentState, OperationId, ProjectId, ResourceProfile, RunGeneration,
-    RustCompilerCacheMode, RustDepBundleId, RustEnvironmentConfig, RustWarmBuildSettings,
-    RustWarmSeedConfig, RustWarmSeedId, RustWarmSeedMode, SnapshotDigest, SnapshotFormat,
-    SnapshotId, SnapshotLimits, TrustBoundaryId,
+    RustCacheCleanupMode, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheStatusReport,
+    RustCacheStatusRequest, RustCacheStoreKind, RustCompilerCacheMode, RustDepBundleId,
+    RustEnvironmentConfig, RustWarmBuildSettings, RustWarmSeedConfig, RustWarmSeedId,
+    RustWarmSeedMode, SnapshotDigest, SnapshotFormat, SnapshotId, SnapshotLimits, TrustBoundaryId,
 };
 use mitibox_runtime::{
     build_rust_warm_seed, inspect_rust_warm_seed, list_rust_dep_bundles, list_rust_warm_seeds,
     pack_directory_snapshot, prepare_rust_dependency_bundle, probe_rust_image_toolchain,
     seed_rust_compiler_cache_in_podman, verify_rust_dep_bundle, verify_rust_warm_seed_integrity,
     BuildRustWarmSeedRequest, CacheNamespaceScope, CompilerCacheBackend,
-    MediatedRustcCacheBackend, PinnedImageRef, PrepareRustDepsRequest, RustDependencyPolicy,
-    SeedRustCacheRequest,
+    MediatedRustcCacheBackend, PinnedImageRef, PrepareRustDepsRequest, RustCacheStoreManager,
+    RustDependencyPolicy, SeedRustCacheRequest,
 };
 
 use crate::error::format_client_error;
@@ -47,6 +48,8 @@ use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
         mitibox service list <env_id>\n  \
         mitibox service http <env_id> --name web --path /\n  \
         mitibox service ws <env_id> --name web --path /ws --send hello\n  \
+        mitibox cache status\n  \
+        mitibox cache cleanup --mode inactive-over-budget --dry-run\n  \
         mitibox env stop <env_id> && mitibox env delete <env_id> --confirm <env_id>"
 )]
 struct Cli {
@@ -98,6 +101,98 @@ enum Command {
     Rust {
         #[command(subcommand)]
         action: RustAction,
+    },
+    /// Inspect bounded Rust cache storage, limits, reuse, active pins, and run safe cleanup.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CacheStoreArg {
+    Dependencies,
+    CompilerCache,
+    WarmSeeds,
+}
+
+impl From<CacheStoreArg> for RustCacheStoreKind {
+    fn from(v: CacheStoreArg) -> Self {
+        match v {
+            CacheStoreArg::Dependencies => Self::Dependencies,
+            CacheStoreArg::CompilerCache => Self::CompilerCache,
+            CacheStoreArg::WarmSeeds => Self::WarmSeeds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CacheCleanupModeArg {
+    InactiveOverBudget,
+    CorruptAndIncomplete,
+    VersionMismatch,
+    Targeted,
+    AllInactive,
+}
+
+impl From<CacheCleanupModeArg> for RustCacheCleanupMode {
+    fn from(v: CacheCleanupModeArg) -> Self {
+        match v {
+            CacheCleanupModeArg::InactiveOverBudget => Self::InactiveOverBudget,
+            CacheCleanupModeArg::CorruptAndIncomplete => Self::CorruptAndIncomplete,
+            CacheCleanupModeArg::VersionMismatch => Self::VersionMismatch,
+            CacheCleanupModeArg::Targeted => Self::Targeted,
+            CacheCleanupModeArg::AllInactive => Self::AllInactive,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    /// Inspect status, allocated vs logical bytes, limits, reuse, fallback reasons, and pins.
+    Status {
+        /// Optional store filter (`dependencies`, `compiler-cache`, `warm-seeds`).
+        #[arg(long, value_enum)]
+        store: Option<CacheStoreArg>,
+        /// Optional project identifier filter.
+        #[arg(long)]
+        project: Option<String>,
+        /// Inspect directly against `--state-dir` when `mitiboxd` is stopped (recovery mode).
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        /// Private 0700 MitiBox state directory (used with `--offline`).
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Safely reclaim inactive, corrupt, incomplete, version-mismatched, or targeted cache entries.
+    Cleanup {
+        /// Cleanup policy mode.
+        #[arg(long, value_enum, default_value_t = CacheCleanupModeArg::InactiveOverBudget)]
+        mode: CacheCleanupModeArg,
+        /// Optional store filter (`dependencies`, `compiler-cache`, `warm-seeds`).
+        #[arg(long, value_enum)]
+        store: Option<CacheStoreArg>,
+        /// Optional project identifier filter.
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional exact opaque entry ID (`rdep_...`, `rseed_...`, `<ns_id>`, or `<ns_id>:<action>`).
+        #[arg(long)]
+        entry: Option<String>,
+        /// Optional target allocated bytes to reclaim.
+        #[arg(long)]
+        target_free_bytes: Option<u64>,
+        /// Compute the exact reclamation and pin-skip plan without deleting anything.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Explicit idempotency operation ID for daemon cleanup calls.
+        #[arg(long)]
+        op_id: Option<String>,
+        /// Run safe recovery cleanup directly against `--state-dir` when `mitiboxd` is stopped.
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        /// Private 0700 MitiBox state directory (used with `--offline`).
+        #[arg(long, env = "MITIBOX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -642,6 +737,17 @@ fn resolve_local_image_id(podman_bin: &std::path::Path, image: &PinnedImageRef) 
 async fn run(cli: Cli) -> Result<i32, String> {
     if let Command::Rust { action } = cli.command {
         return run_rust_local_command(action, cli.json).map(|()| 0);
+    }
+    if let Command::Cache { ref action } = cli.command {
+        let is_offline = match action {
+            CacheAction::Status { offline, .. } => *offline,
+            CacheAction::Cleanup { offline, .. } => *offline,
+        };
+        if is_offline {
+            if let Command::Cache { action } = cli.command {
+                return run_cache_offline_command(action, cli.json).map(|()| 0);
+            }
+        }
     }
     let socket_path = resolve_socket(cli.socket)?;
     let mut client = MitiBoxClient::connect(&socket_path)
@@ -1231,7 +1337,271 @@ async fn run(cli: Cli) -> Result<i32, String> {
             Ok(0)
         }
         Command::Rust { .. } => unreachable!("handled before daemon connect"),
+        Command::Cache { action } => match action {
+            CacheAction::Status {
+                store,
+                project,
+                offline: _,
+                state_dir: _,
+            } => {
+                let project_id = match project {
+                    Some(p) => Some(ProjectId::parse(p).map_err(|e| e.to_string())?),
+                    None => None,
+                };
+                let report = client
+                    .rust_cache_status(RustCacheStatusRequest {
+                        store: store.map(Into::into),
+                        project_id,
+                    })
+                    .await
+                    .map_err(|e| format_client_error(&e, &socket_path))?;
+                print_cache_status(&report, cli.json)?;
+                Ok(0)
+            }
+            CacheAction::Cleanup {
+                mode,
+                store,
+                project,
+                entry,
+                target_free_bytes,
+                dry_run,
+                op_id,
+                offline: _,
+                state_dir: _,
+            } => {
+                let project_id = match project {
+                    Some(p) => Some(ProjectId::parse(p).map_err(|e| e.to_string())?),
+                    None => None,
+                };
+                let operation_id = make_op_id("cache_cleanup", op_id)?;
+                let req = RustCacheCleanupRequest {
+                    operation_id,
+                    mode: mode.into(),
+                    store: store.map(Into::into),
+                    project_id,
+                    entry_id: entry,
+                    target_free_bytes,
+                    dry_run,
+                };
+                req.validate().map_err(|e| e.to_string())?;
+                let resp = client
+                    .rust_cache_cleanup(req)
+                    .await
+                    .map_err(|e| format_client_error(&e, &socket_path))?;
+                print_cache_cleanup(&resp, cli.json)?;
+                Ok(0)
+            }
+        },
     }
+}
+
+fn run_cache_offline_command(action: CacheAction, json_output: bool) -> Result<(), String> {
+    match action {
+        CacheAction::Status {
+            store,
+            project,
+            offline: _,
+            state_dir,
+        } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let project_id = match project {
+                Some(p) => Some(ProjectId::parse(p).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let mgr = RustCacheStoreManager::open_with_persisted_budgets(&state_dir)
+                .map_err(|e| e.to_string())?;
+            let report = mgr
+                .status(
+                    &RustCacheStatusRequest {
+                        store: store.map(Into::into),
+                        project_id,
+                    },
+                    &[],
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            print_cache_status(&report, json_output)
+        }
+        CacheAction::Cleanup {
+            mode,
+            store,
+            project,
+            entry,
+            target_free_bytes,
+            dry_run,
+            op_id,
+            offline: _,
+            state_dir,
+        } => {
+            let state_dir = match state_dir {
+                Some(p) => p,
+                None => default_state_dir()?,
+            };
+            let project_id = match project {
+                Some(p) => Some(ProjectId::parse(p).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let operation_id = make_op_id("cache_cleanup_offline", op_id)?;
+            let req = RustCacheCleanupRequest {
+                operation_id,
+                mode: mode.into(),
+                store: store.map(Into::into),
+                project_id,
+                entry_id: entry,
+                target_free_bytes,
+                dry_run,
+            };
+            req.validate().map_err(|e| e.to_string())?;
+            let mgr = RustCacheStoreManager::open_with_persisted_budgets(&state_dir)
+                .map_err(|e| e.to_string())?;
+            let resp = mgr.cleanup(&req, &[]).map_err(|e| e.to_string())?;
+            print_cache_cleanup(&resp, json_output)
+        }
+    }
+}
+
+fn print_cache_status(report: &RustCacheStatusReport, json_output: bool) -> Result<(), String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!("governance_version: {}", report.governance_schema_version);
+    println!("filesystem:         {}", report.backing_filesystem);
+    println!("accounting:         {}", report.shared_block_accounting_model);
+    println!(
+        "totals:             allocated={} B  logical={} B  reserved={} B  reclaimable={} B  pinned={} B",
+        report.total_allocated_bytes,
+        report.total_logical_bytes,
+        report.total_reserved_bytes,
+        report.reclaimable_allocated_bytes,
+        report.pinned_allocated_bytes
+    );
+    println!(
+        "limits:             global={:?} B  default_per_project={:?} B",
+        report.limits.global_max_bytes, report.limits.default_per_project_max_bytes
+    );
+    let modes: Vec<String> = report
+        .supported_cleanup_modes
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    println!("cleanup_modes:      {}", modes.join(", "));
+    let r = &report.reuse_summary;
+    println!(
+        "reuse:              dep_envs={}  compiler_envs={} (hits={} misses={} bypasses={} rejected={} restore={}B)  warm_cloned={} warm_fallback={}  budget_refusals={} budget_bypasses={}",
+        r.dep_bundles_reused_envs,
+        r.compiler_cache_enabled_envs,
+        r.compiler_cache_hits,
+        r.compiler_cache_misses,
+        r.compiler_cache_bypasses,
+        r.compiler_cache_rejected_restores,
+        r.compiler_cache_restore_bytes,
+        r.warm_seed_cloned_envs,
+        r.warm_seed_fallback_envs,
+        r.budget_refusals,
+        r.budget_bypasses
+    );
+    if !r.bypass_reasons.is_empty() {
+        println!("bypass_reasons:     {:?}", r.bypass_reasons);
+    }
+    if !r.fallback_reasons.is_empty() {
+        println!("fallback_reasons:   {:?}", r.fallback_reasons);
+    }
+    for st in &report.stores {
+        println!(
+            "store {}: v{} enabled={} allocated={}B logical={}B reserved={}B reclaimable={}B pinned={}B entries={} (pinned={} corrupt={} version_mismatch={} incomplete={})",
+            st.store,
+            st.schema_version,
+            st.enabled,
+            st.allocated_bytes,
+            st.logical_bytes,
+            st.reserved_bytes,
+            st.reclaimable_allocated_bytes,
+            st.pinned_allocated_bytes,
+            st.entry_count,
+            st.pinned_entry_count,
+            st.corrupt_entry_count,
+            st.version_mismatch_count,
+            st.incomplete_write_count
+        );
+        for e in &st.entries {
+            println!(
+                "  - {}  project={}  health={}  alloc={}B  logical={}B  pinned={}  pins=[{}]",
+                e.entry_id,
+                e.project_id
+                    .as_ref()
+                    .map(ProjectId::as_str)
+                    .unwrap_or("-"),
+                e.health,
+                e.allocated_bytes,
+                e.logical_bytes,
+                e.pinned,
+                e.pin_reasons.join(", ")
+            );
+        }
+    }
+    if !report.projects.is_empty() {
+        println!("projects:");
+        for p in &report.projects {
+            println!(
+                "  - {}  budget={:?}B  allocated={}B  logical={}B  reserved={}B  reclaimable={}B  pinned={}B  entries={}",
+                p.project_id,
+                p.budget_bytes,
+                p.allocated_bytes,
+                p.logical_bytes,
+                p.reserved_bytes,
+                p.reclaimable_allocated_bytes,
+                p.pinned_allocated_bytes,
+                p.entry_count
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_cache_cleanup(resp: &RustCacheCleanupResponse, json_output: bool) -> Result<(), String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "cleanup:            mode={} dry_run={} replayed={} within_budget={}",
+        resp.mode, resp.dry_run, resp.replayed, resp.within_budget
+    );
+    println!(
+        "reclaimed:          entries={} allocated={}B logical={}B incomplete_writes={} orphan_blobs={}",
+        resp.reclaimed_entries.len(),
+        resp.reclaimed_allocated_bytes,
+        resp.reclaimed_logical_bytes,
+        resp.reclaimed_incomplete_writes,
+        resp.reclaimed_orphan_blobs
+    );
+    println!("remaining_alloc:    {} B", resp.remaining_allocated_bytes);
+    if !resp.skipped_pinned_entries.is_empty() {
+        println!("skipped_pinned:     {}", resp.skipped_pinned_entries.len());
+        for s in &resp.skipped_pinned_entries {
+            println!(
+                "  - {} {} ({}B): {}",
+                s.store,
+                s.entry_id,
+                s.allocated_bytes,
+                s.pin_reasons.join(", ")
+            );
+        }
+    }
+    if let Some(ref reason) = resp.refusal_reason {
+        println!("refusal_reason:     {reason}");
+    }
+    Ok(())
 }
 
 fn parse_build_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, String> {

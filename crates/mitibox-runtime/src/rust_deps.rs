@@ -24,15 +24,17 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mitibox_protocol::{
-    ApiError, EnvironmentProfile, ErrorCode, ProjectId, RustCompilerReuseReport, RustDepBundleId,
-    RustDependencyReuseReport, RustEnvironmentConfig, RustEnvironmentStatus, RustInternalPaths,
-    SnapshotDigest, TrustBoundaryId,
+    ApiError, EnvironmentProfile, ErrorCode, ProjectId, RustCacheStoreKind,
+    RustCompilerReuseReport, RustDepBundleId, RustDependencyReuseReport, RustEnvironmentConfig,
+    RustEnvironmentStatus, RustInternalPaths, SnapshotDigest, TrustBoundaryId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::cow::measure_disk_allocation;
 use crate::podman::PinnedImageRef;
+use crate::rust_cache_store::{LeaseHolderKind, RustCacheStoreManager};
 
 pub const RUST_DEP_BUNDLE_SCHEMA_VERSION: u32 = 1;
 
@@ -1617,6 +1619,19 @@ pub fn prepare_rust_dependency_bundle(
     req: &PrepareRustDepsRequest,
 ) -> Result<PreparedRustBundle, ApiError> {
     let bundles_dir = ensure_private_dir_chain(&req.state_dir)?;
+    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(&req.state_dir)?;
+    if store_mgr
+        .budgets()
+        .is_store_disabled(RustCacheStoreKind::Dependencies)
+    {
+        store_mgr.record_budget_refusal("cache_store_disabled");
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Rust dependency bundle store is explicitly disabled by host configuration",
+        )
+        .with_detail("reason", "cache_store_disabled")
+        .with_detail("store", "dependencies"));
+    }
 
     let cargo_toml_path = req.source_dir.join("Cargo.toml");
     let cargo_lock_path = req.source_dir.join("Cargo.lock");
@@ -1836,7 +1851,14 @@ pub fn prepare_rust_dependency_bundle(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let staging_dir = bundles_dir.join(format!(".staging-{}-{nanos}", std::process::id()));
+    let staging_name = format!(".staging-{}-{nanos}", std::process::id());
+    let staging_dir = bundles_dir.join(&staging_name);
+    let _staging_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::Dependencies,
+        &staging_name,
+        LeaseHolderKind::ActiveWriter,
+        req.project_id.as_str(),
+    )?;
     let res = (|| -> Result<PreparedRustBundle, ApiError> {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -1957,12 +1979,29 @@ pub fn prepare_rust_dependency_bundle(
                 },
                 lock_str,
             )?;
+            store_mgr.touch_entry(RustCacheStoreKind::Dependencies, manifest.bundle_id.as_str());
             return Ok(PreparedRustBundle {
                 manifest,
                 bundle_dir: final_dir,
                 reused_existing: true,
             });
         }
+
+        let staging_alloc = measure_disk_allocation(&staging_dir)?.allocated_bytes;
+        let reservation = match store_mgr.reserve_budget_excluding(
+            RustCacheStoreKind::Dependencies,
+            Some(&req.project_id),
+            staging_alloc,
+            "dep_bundle_prepare",
+            &[],
+            Some(&staging_name),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                store_mgr.record_budget_refusal("cache_budget_exceeded");
+                return Err(err);
+            }
+        };
 
         fs::rename(&staging_dir, &final_dir).map_err(|e| {
             ApiError::new(
@@ -1973,6 +2012,8 @@ pub fn prepare_rust_dependency_bundle(
         if let Ok(dir) = fs::File::open(&bundles_dir) {
             let _ = dir.sync_all();
         }
+        store_mgr.touch_entry(RustCacheStoreKind::Dependencies, manifest.bundle_id.as_str());
+        reservation.commit();
         Ok(PreparedRustBundle {
             manifest,
             bundle_dir: final_dir,
@@ -2116,6 +2157,29 @@ pub fn verify_rust_dep_bundle(
     };
 
     let bundles_dir = ensure_private_dir_chain(state_dir)?;
+    let store_mgr = RustCacheStoreManager::open_with_persisted_budgets(state_dir).ok();
+    if let Some(ref mgr) = store_mgr {
+        if mgr
+            .budgets()
+            .is_store_disabled(RustCacheStoreKind::Dependencies)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "Rust dependency bundle store is explicitly disabled by host configuration",
+            )
+            .with_detail("reason", "cache_store_disabled")
+            .with_detail("store", "dependencies"));
+        }
+    }
+    let _reader_lease = store_mgr.as_ref().and_then(|mgr| {
+        mgr.acquire_lease(
+            RustCacheStoreKind::Dependencies,
+            bundle_id.as_str(),
+            LeaseHolderKind::ActiveReader,
+            rust_cfg.project_id.as_str(),
+        )
+        .ok()
+    });
     let bundle_dir = bundles_dir.join(bundle_id.as_str());
     if fs::symlink_metadata(&bundle_dir).is_err() {
         return Err(missing_offline_inputs_err(
@@ -2289,6 +2353,9 @@ pub fn verify_rust_dep_bundle(
         immutable_mount_verified: true,
     };
 
+    if let Some(ref mgr) = store_mgr {
+        mgr.touch_entry(RustCacheStoreKind::Dependencies, bundle_id.as_str());
+    }
     Ok(VerifiedRustBundleMount {
         readonly_dir,
         dot_cargo_dir,

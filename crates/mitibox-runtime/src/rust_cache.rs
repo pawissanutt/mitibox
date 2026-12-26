@@ -36,13 +36,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mitibox_protocol::{
-    ApiError, ErrorCode, ProjectId, RustCompilerReuseReport, RustDepBundleId,
+    ApiError, ErrorCode, ProjectId, RustCacheStoreKind, RustCompilerReuseReport, RustDepBundleId,
     RustEnvironmentConfig, TrustBoundaryId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::podman::PinnedImageRef;
+use crate::rust_cache_store::{CacheLeaseGuard, LeaseHolderKind, RustCacheStoreManager};
 use crate::rust_cache_wire::{
     is_lower_hex_64, is_safe_single_filename, read_wire_frame, sha256_hex, write_wire_frame,
     ActionResp, FetchActionReq, LookupManifestReq, ManifestResp, ReportEventReq, StoreActionReq,
@@ -246,6 +247,10 @@ pub trait CompilerCacheBackend: Send + Sync {
         input: StoreActionInput,
     ) -> Result<(), ApiError>;
     fn namespace_stats(&self, scope: &CacheNamespaceScope) -> Result<CacheNamespaceStats, ApiError>;
+    /// Optional unified storage governance manager backing budget reservations and active leases.
+    fn governance(&self) -> Option<Arc<RustCacheStoreManager>> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,6 +374,83 @@ struct ActionPayload {
 struct SignedActionEnvelope {
     payload: ActionPayload,
     hmac_sha256: String,
+}
+
+pub(crate) struct InspectedActionRecord {
+    pub schema_version: u32,
+    pub namespace_id: String,
+    pub trust_boundary: String,
+    pub project_id: String,
+    pub toolchain: String,
+    pub action_key: String,
+    pub artifacts: Vec<(String, u64)>,
+    pub hmac_valid: bool,
+}
+
+pub(crate) struct InspectedManifestRecord {
+    pub schema_version: u32,
+    pub namespace_id: String,
+    pub trust_boundary: String,
+    pub project_id: String,
+    pub toolchain: String,
+    pub hmac_valid: bool,
+}
+
+pub(crate) fn inspect_signed_action_bytes(
+    auth_key: Option<&[u8; AUTH_KEY_LEN]>,
+    bytes: &[u8],
+) -> Option<InspectedActionRecord> {
+    let env: SignedActionEnvelope = serde_json::from_slice(bytes).ok()?;
+    let hmac_valid = auth_key.is_some_and(|key| {
+        let Ok(body) = serde_json::to_vec(&env.payload) else {
+            return false;
+        };
+        let mut msg = Vec::with_capacity(HMAC_DOMAIN_ACTION.len() + body.len());
+        msg.extend_from_slice(HMAC_DOMAIN_ACTION);
+        msg.extend_from_slice(&body);
+        let expected = hex::encode(hmac_sha256(key, &msg));
+        constant_time_eq(expected.as_bytes(), env.hmac_sha256.as_bytes())
+    });
+    Some(InspectedActionRecord {
+        schema_version: env.payload.schema_version,
+        namespace_id: env.payload.namespace_id,
+        trust_boundary: env.payload.trust_boundary,
+        project_id: env.payload.project_id,
+        toolchain: env.payload.toolchain,
+        action_key: env.payload.action_key,
+        artifacts: env
+            .payload
+            .artifacts
+            .into_iter()
+            .map(|a| (a.sha256, a.size))
+            .collect(),
+        hmac_valid,
+    })
+}
+
+pub(crate) fn inspect_signed_manifest_bytes(
+    auth_key: Option<&[u8; AUTH_KEY_LEN]>,
+    bytes: &[u8],
+) -> Option<InspectedManifestRecord> {
+    let env: SignedManifestEnvelope = serde_json::from_slice(bytes).ok()?;
+    let hmac_valid = auth_key.is_some_and(|key| {
+        let Ok(body) = serde_json::to_vec(&env.payload) else {
+            return false;
+        };
+        let mut msg = Vec::with_capacity(HMAC_DOMAIN_MANIFEST.len() + body.len());
+        msg.extend_from_slice(HMAC_DOMAIN_MANIFEST);
+        msg.extend_from_slice(&body);
+        let expected = hex::encode(hmac_sha256(key, &msg));
+        constant_time_eq(expected.as_bytes(), env.hmac_sha256.as_bytes())
+    });
+    Some(InspectedManifestRecord {
+        schema_version: env.payload.schema_version,
+        namespace_id: env.payload.namespace_id,
+        trust_boundary: env.payload.trust_boundary,
+        project_id: env.payload.project_id,
+        toolchain: env.payload.toolchain,
+        hmac_valid,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +652,7 @@ fn load_or_create_auth_key(cache_root: &Path) -> Result<[u8; AUTH_KEY_LEN], ApiE
 pub struct MediatedRustcCacheBackend {
     root: PathBuf,
     auth_key: [u8; AUTH_KEY_LEN],
+    governance: Option<Arc<RustCacheStoreManager>>,
 }
 
 impl MediatedRustcCacheBackend {
@@ -580,11 +663,22 @@ impl MediatedRustcCacheBackend {
         Ok(Self {
             root: cache_root.to_path_buf(),
             auth_key,
+            governance: None,
         })
     }
 
     pub fn open_for_state_dir(state_dir: &Path) -> Result<Self, ApiError> {
-        Self::open(&state_dir.join(RUST_CACHE_SUBDIR))
+        let gov = Arc::new(RustCacheStoreManager::open_with_persisted_budgets(state_dir)?);
+        Self::open_with_governance(state_dir, gov)
+    }
+
+    pub fn open_with_governance(
+        state_dir: &Path,
+        governance: Arc<RustCacheStoreManager>,
+    ) -> Result<Self, ApiError> {
+        let mut backend = Self::open(&state_dir.join(RUST_CACHE_SUBDIR))?;
+        backend.governance = Some(governance);
+        Ok(backend)
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -713,6 +807,24 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
         if !is_lower_hex_64(primary_key) {
             return FetchResult::Rejected(CacheRejectReason::CorruptEntry);
         }
+        let ns_id = scope.namespace_id();
+        if let Some(ref gov) = self.governance {
+            if gov
+                .budgets()
+                .is_store_disabled(RustCacheStoreKind::CompilerCache)
+            {
+                return FetchResult::Miss;
+            }
+        }
+        let _reader_lease = self.governance.as_ref().and_then(|gov| {
+            gov.acquire_lease(
+                RustCacheStoreKind::CompilerCache,
+                &ns_id,
+                LeaseHolderKind::ActiveReader,
+                scope.project_id.as_str(),
+            )
+            .ok()
+        });
         let path = self
             .namespace_dir(scope)
             .join("manifests")
@@ -781,6 +893,9 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
                 env_deps,
             });
         }
+        if let Some(ref gov) = self.governance {
+            gov.touch_entry(RustCacheStoreKind::CompilerCache, &ns_id);
+        }
         FetchResult::Hit(candidates)
     }
 
@@ -793,6 +908,24 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
         if !is_lower_hex_64(primary_key) || !is_lower_hex_64(action_key) {
             return FetchResult::Rejected(CacheRejectReason::CorruptEntry);
         }
+        let ns_id = scope.namespace_id();
+        if let Some(ref gov) = self.governance {
+            if gov
+                .budgets()
+                .is_store_disabled(RustCacheStoreKind::CompilerCache)
+            {
+                return FetchResult::Miss;
+            }
+        }
+        let _reader_lease = self.governance.as_ref().and_then(|gov| {
+            gov.acquire_lease(
+                RustCacheStoreKind::CompilerCache,
+                &ns_id,
+                LeaseHolderKind::ActiveReader,
+                scope.project_id.as_str(),
+            )
+            .ok()
+        });
         let ns_dir = self.namespace_dir(scope);
         let action_path = ns_dir.join("actions").join(format!("{action_key}.json"));
         match fs::symlink_metadata(&action_path) {
@@ -865,6 +998,13 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
             });
         }
 
+        if let Some(ref gov) = self.governance {
+            gov.touch_entry(RustCacheStoreKind::CompilerCache, &ns_id);
+            gov.touch_entry(
+                RustCacheStoreKind::CompilerCache,
+                &format!("{ns_id}:{action_key}"),
+            );
+        }
         FetchResult::Hit(CachedActionHit {
             artifacts,
             dep_info_filename: env.payload.dep_info_filename,
@@ -907,6 +1047,54 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
             }
         }
 
+        let ns_id = scope.namespace_id();
+        let ns_dir = self.namespace_dir(scope);
+        let reservation = if let Some(ref gov) = self.governance {
+            // Estimate allocated block footprint for new blobs + action/manifest metadata.
+            let mut estimated_bytes = 8192u64;
+            let mut seen_new_blobs = std::collections::BTreeSet::new();
+            for art in &input.artifacts {
+                if seen_new_blobs.insert(art.sha256.as_str())
+                    && !ns_dir.join("blobs").join(&art.sha256).exists()
+                {
+                    let len = art.bytes.len() as u64;
+                    let blocks = len.div_ceil(4096).max(1) * 4096;
+                    estimated_bytes = estimated_bytes.saturating_add(blocks);
+                }
+            }
+            match gov.reserve_budget(
+                RustCacheStoreKind::CompilerCache,
+                Some(&scope.project_id),
+                estimated_bytes,
+                "compiler_cache_store",
+                &[],
+            ) {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    let reason = err
+                        .details
+                        .get("reason")
+                        .map(String::as_str)
+                        .unwrap_or("cache_budget_exceeded");
+                    if reason != "cache_store_disabled" {
+                        gov.record_budget_bypass(reason);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let _writer_lease = self.governance.as_ref().and_then(|gov| {
+            gov.acquire_lease(
+                RustCacheStoreKind::CompilerCache,
+                &ns_id,
+                LeaseHolderKind::ActiveWriter,
+                scope.project_id.as_str(),
+            )
+            .ok()
+        });
         let ns_dir = self.ensure_namespace_dirs(scope)?;
         let _lock = Self::acquire_ns_lock(&ns_dir)?;
 
@@ -1023,6 +1211,12 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
             ApiError::new(ErrorCode::Internal, format!("manifest json encode: {e}"))
         })?;
         write_atomic_readonly(&manifest_path, &manifest_bytes)?;
+        if let Some(ref gov) = self.governance {
+            gov.touch_entry(RustCacheStoreKind::CompilerCache, &ns_id);
+        }
+        if let Some(res) = reservation {
+            res.commit();
+        }
         Ok(())
     }
 
@@ -1045,6 +1239,10 @@ impl CompilerCacheBackend for MediatedRustcCacheBackend {
             logical_bytes: m_log.saturating_add(a_log).saturating_add(b_log),
             allocated_bytes: m_alloc.saturating_add(a_alloc).saturating_add(b_alloc),
         })
+    }
+
+    fn governance(&self) -> Option<Arc<RustCacheStoreManager>> {
+        self.governance.clone()
     }
 }
 
@@ -1080,6 +1278,7 @@ pub struct RustCacheMediator {
     sock_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
     metrics: Arc<Mutex<MediatorMetrics>>,
+    _consumer_lease: Option<CacheLeaseGuard>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1122,6 +1321,18 @@ impl RustCacheMediator {
                 format!("failed to set mediator socket non-blocking: {e}"),
             )
         })?;
+
+        let consumer_lease = match (&role, backend.governance()) {
+            (MediatorRole::Consumer, Some(gov)) => gov
+                .acquire_lease(
+                    RustCacheStoreKind::CompilerCache,
+                    &scope.namespace_id(),
+                    LeaseHolderKind::ActiveReader,
+                    format!("mediator:{}", scope.project_id),
+                )
+                .ok(),
+            _ => None,
+        };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(Mutex::new(MediatorMetrics::new(backend.backend_name())));
@@ -1166,6 +1377,7 @@ impl RustCacheMediator {
             sock_path,
             stop_flag,
             metrics,
+            _consumer_lease: consumer_lease,
             thread: Some(thread),
         })
     }
@@ -1345,8 +1557,18 @@ fn handle_mediator_conn(
                 Ok(()) => {
                     let _ = write_wire_frame(&mut stream, MSG_ACK_RESP, &[], MAX_META_FRAME_BYTES);
                 }
-                Err(_) => {
-                    let _ = send_error(&mut stream, "store_failed");
+                Err(err) => {
+                    let reason = err
+                        .details
+                        .get("reason")
+                        .map(String::as_str)
+                        .unwrap_or("store_failed");
+                    if matches!(reason, "cache_budget_exceeded" | "cache_store_disabled") {
+                        let mut m = metrics.lock().expect("mediator metrics lock");
+                        m.report.bypasses = m.report.bypasses.saturating_add(1);
+                        *m.report.bypass_reasons.entry(reason.to_string()).or_insert(0) += 1;
+                    }
+                    let _ = send_error(&mut stream, reason);
                 }
             }
         }

@@ -707,7 +707,8 @@ async fn handle_connection(
             Request::CreateEnvironment(_)
             | Request::StartEnvironment { .. }
             | Request::StopEnvironment { .. }
-            | Request::DeleteEnvironment { .. } => {
+            | Request::DeleteEnvironment { .. }
+            | Request::RustCacheCleanup(_) => {
                 // Spawn mutating lifecycle operations detached so client disconnects leave work
                 // running AND concurrent service streams on the same socket stay responsive.
                 let state_cl = state.clone();
@@ -1477,6 +1478,15 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
                 cancelled: false,
             }))
         }
+        Request::RustCacheStatus(req) => lifecycle
+            .rust_cache_status(req)
+            .await
+            .map(|r| Response::RustCacheStatus(Box::new(r))),
+        Request::RustCacheCleanup(req) => tokio::spawn(async move {
+            lifecycle.rust_cache_cleanup(req, fingerprint).await
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
     }
 }
 

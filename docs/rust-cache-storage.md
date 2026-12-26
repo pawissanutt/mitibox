@@ -1,0 +1,171 @@
+# Bounded Rust Cache Storage, Governance & Recovery (`rust_cache_management_v1`)
+
+MitiBox bounds and governs all three opt-in Rust cache stores under a single storage manager
+(`RustCacheStoreManager`) so shared dependency bundles, compiler results, and warm Cargo seeds
+remain bounded without weakening environment isolation, breaking active builds, or deleting
+private source or retained environment data.
+
+Default `node_shell` behavior and non-Rust daemon configurations are unchanged: cache management
+(`rust_cache_management_v1`) is opt-in and only advertised when a Rust profile is configured.
+
+---
+
+## 1. Unified Store Layout, Versioning, Trust & Invalidation Rules
+
+All three stores live under private `0700` directories inside `<state_dir>`, structurally separate
+from private source trees, `<state_dir>/envs/`, `<state_dir>/snapshots/`, and `<state_dir>/daemon/`:
+
+| Store (`RustCacheStoreKind`) | On-disk root (`<state_dir>/...`) | Schema version | Trust rule |
+| :--- | :--- | :---: | :--- |
+| `dependencies` | `rust-deps/bundles/<rdep_...>` | `1` | Host-trusted preparation only (`0500`/`0400` immutable vendored sources); mounted `ro=true` inside guests; verified by `project_id`, `trust_boundary`, `image_digest`, `toolchain`, `Cargo.lock`, and `tree_sha256`. |
+| `compiler_cache` | `rust-cache/namespaces/<ns_id>` | `1` | Host-trusted producer writes only (`MediatorRole::TrustedProducer`); guests receive consumer-only `ro=true` socket access; every manifest and action authenticated by host-only `0400` HMAC-SHA256 key and artifact SHA-256. |
+| `warm_seeds` | `rust-warm-seeds/seeds/<rseed_...>` | `1` | Host-trusted clean build publication only (`trusted_origin && clean_environment && build_succeeded`); outer `0500`/`0400` immutable payload cloned privately via CoW (never writable hard links); full `tree_sha256` verified before clone/start. |
+
+Governance metadata lives in `<state_dir>/rust-cache-meta/` (`0700`, never exposed over the wire):
+- `governance.lock` (`0600`): exclusive `flock` serializing budget reservations, cleanup, reconciliation, and telemetry updates.
+- `store-versions.json` (`0600`): persisted `governance_schema_version` (`1`) and expected per-store schema versions.
+- `budgets.json` (`0600`): persisted active `RustCacheBudgetConfig` shared with host-side CLI prepare/build commands.
+- `telemetry.json` (`0600`): durable counters for `budget_refusals`, `budget_bypasses`, and `fallback_reasons`.
+- `leases/` (`0700`): kernel `flock(LOCK_SH)` per-entry lease locks and `flock(LOCK_EX)` holder metadata records.
+- `reservations/` (`0700`): crash-safe `flock(LOCK_EX)` write-budget reservation files.
+- `lru/` (`0700`): out-of-band last-used timestamps (so read-only `0500`/`0400` store entries never require `chmod` or write access to update LRU ordering).
+
+### Common Invalidation Rules
+Every store classifies entries into `Valid`, `VersionMismatch`, `Corrupt`, or `Incomplete`:
+- **Dependencies**: invalidated by schema version mismatch, `project_id`/`trust_boundary` mismatch, `image_digest`/`toolchain`/`rustc_commit_hash`/`cargo_version`/`target` change, `Cargo.lock` SHA-256 change, or missing/corrupt manifest, writable mode, unexpected symlink/hardlink, or `tree_sha256` mismatch.
+- **Compiler cache**: invalidated by schema version mismatch, namespace mismatch `(trust_boundary, project_id, image_digest, toolchain)`, primary/action key input change, invalid HMAC-SHA256 tag, corrupt JSON, missing/corrupt blob, or unsafe artifact filename.
+- **Warm seeds**: invalidated by schema version mismatch, `project_id`/`trust_boundary` or trust-flag failure, base snapshot/revision, `dep_bundle_id`, `Cargo.lock`, image/toolchain, or `build_settings` mismatch, removed `Cargo.toml` or modified `.cargo/config*`/`rust-toolchain*`, or tampered payload/wrong mode/secret/special file/`tree_sha256` mismatch.
+
+---
+
+## 2. Shared-Block Accounting Model (No Double Counting, No Hidden Pressure)
+
+Per-environment `writable_disk_mib` caps only private environment writes; shared cache storage is
+accounted and bounded separately across all three cache stores. Both **logical bytes** (unique
+regular-file `st_size`) and **actual allocated bytes** (unique regular-file `st_blocks * 512`,
+deduplicated by `(st_dev, st_ino)`) are reported in `mitibox cache status`, and all budgets are
+enforced against **allocated bytes** so filesystem block rounding and sparse/orphan artifacts cannot
+hide real disk pressure.
+
+### How Shared Blocks Are Charged by Backing Filesystem
+
+| Backing filesystem | Shared-block accounting & storage pressure behavior |
+| :--- | :--- |
+| **`ext4`** (overlayfs `userxattr` + overlay-aware `mitibox-quotafs`) | **Dependency bundles**: immutable vendored files are counted once in `dependencies` (mounted `ro=true` across any number of environments with zero duplication). **Compiler cache**: content-addressed blobs under `namespaces/<ns_id>/blobs/` are scanned once per namespace (never multiplied per action referencing the same blob) and **include orphan blobs** so unreferenced artifacts cannot hide disk usage. **Warm seeds**: read-only `lowerdir` blocks are charged **once** to the `warm_seeds` cache budget regardless of how many clones mount that seed; per-clone copy-up deltas and whiteouts live in each environment's private `upperdir` and are charged separately to that environment's `writable_disk_mib` by `mitibox-quotafs`. |
+| **`btrfs` / `xfs` / `bcachefs`** (`FICLONE` reflink capable) | Logical and allocated bytes inside each cache store are deduplicated by `(st_dev, st_ino)`, and compiler cache blobs are counted once per namespace including orphan blobs. When a warm seed is cloned via `ioctl(FICLONE)`, the clone receives private inodes that share physical extents with the seed until copy-on-write mutation. Because unlinking a seed on a reflink filesystem does **not** free shared extents until every clone referencing them is deleted, every running or retained environment pins its warm seed until `DeleteEnvironment` — preventing both hidden space retention and premature deletion. |
+| **Other POSIX filesystems** | Deduplicates `(st_dev, st_ino)` for `st_size` and `st_blocks * 512`, counts compiler cache blobs once per namespace including orphan blobs, charges shared stores to the cache budgets, and charges private environment writes to `writable_disk_mib`. |
+
+---
+
+## 3. Budgets, Reservations, Safe Eviction & Refusal / Bypass Semantics
+
+### Configured Limits
+`RustCacheBudgetConfig` enforces three nested ceilings against allocated bytes + active reservations:
+1. **Per-project budget**: `default_per_project_max_bytes` (default **4 GiB**) and optional per-project overrides (`per_project_max_bytes`), spanning all three stores for that project.
+2. **Per-store budget**: optional `per_store_max_bytes` for `dependencies`, `compiler_cache`, or `warm_seeds`.
+3. **Global budget**: `global_max_bytes` (default **10 GiB**) spanning all three stores combined.
+
+### Crash-Safe Reservations
+Before publishing a dependency bundle, compiler cache action, or warm seed, the writer acquires a
+budget reservation under `governance.lock`:
+1. Reaps unlocked `.res` files left behind by crashed writers (`flock(LOCK_EX | LOCK_NB)` succeeds).
+2. Computes `allocated_bytes + active_reserved_bytes + estimated_bytes` against project, store, and global ceilings.
+3. If over budget, runs safe eviction of **unpinned** inactive entries in deterministic priority order:
+   1. `Incomplete` writes (`.staging-*`, `.build-*`, `.stage-*`, `.tmp-*`) and orphan compiler blobs
+   2. `Corrupt` entries (including planted symlinks, which are unlinked via `O_NOFOLLOW` without traversal)
+   3. `VersionMismatch` entries
+   4. `Valid` inactive entries oldest-first (LRU from `<state_dir>/rust-cache-meta/lru/`), with fine-grained action-level eviction inside compiler cache namespaces whose sibling actions are pinned
+4. Creates an `flock(LOCK_EX)` reservation file (`<state_dir>/rust-cache-meta/reservations/<res_id>.res`) so concurrent writers cannot overcommit remaining headroom. If a writer crashes (`SIGKILL`), the kernel releases its `flock` immediately and the next reservation, cleanup, or startup reconciliation reaps it.
+
+### When Nothing Is Reclaimable
+- **Dependency bundle preparation & warm seed publication**: returns structured `ErrorCode::ResourceLimitExceeded` (`reason: "cache_budget_exceeded"`) naming the exceeded `budget_scope` (`project` / `store` / `global`), `requested_bytes`, `current_allocated_bytes`, `active_reserved_bytes`, `budget_limit_bytes`, `pinned_count`, `pinned_bytes`, `reclaimable_bytes`, and remediation `action`. Records a `budget_refusal` in telemetry.
+- **Compiler cache writes**: refuses the cache store with `cache_budget_exceeded` and **bypasses caching cleanly** so the private Rust build continues uninterrupted within remaining limits. Records a `budget_bypass` in telemetry.
+- **Cleanup (`mitibox cache cleanup`)**: evicts every eligible unpinned entry, preserves all pinned entries untouched, reports `within_budget: false` with `skipped_pinned_entries` and a concrete `refusal_reason`, and (for non-`--dry-run` invocations) records `cleanup_nothing_reclaimable` once in telemetry.
+
+---
+
+## 4. Active Pin Protection & Restart Reconciliation
+
+MitiBox protects active workflows across both single-step operations and multi-step compile-to-execution gaps:
+- **Kernel `flock(LOCK_SH)` leases**: held by `active_reader` (bundle/seed verification, compiler cache lookup/fetch), `active_writer` (staging/build/store), `active_clone` (warm seed CoW setup), `prebuilt_output` (compiler cache consumer / compile-to-execution workflow), and `running_environment` (live container mounts/sessions). Eviction checks `flock(LOCK_EX | LOCK_NB)` immediately before removing any entry and skips locked entries safely.
+- **Durable environment pins**: `LifecycleManager` (and offline CLI inspection of `<state_dir>/daemon/state.json` and `<state_dir>/envs/*/profile.marker.json`) pins:
+  - Running, starting, stopping, creating, and `uncertain` environments on their dependency bundle, warm seed, and compiler cache namespace.
+  - Retained (`stopped`) environments on their dependency bundle and warm seed so `mitibox env resume` never fails with a missing lowerdir or bundle. Once `mitibox env delete <env_id> --confirm <env_id>` completes, the durable pin is removed and the entries become reclaimable.
+- **Startup crash reconciliation**: On every `mitiboxd` startup (before accepting client requests), `reconcile_on_startup` adopts live/retained environment pins, reaps unlocked stale reservations, unlocked stale lease metadata, abandoned unpinned incomplete staging/build/tmp directories, and unpinned orphan compiler blobs, and surfaces actionable reconciliation warnings for any remaining corrupt or version-mismatched entries.
+- **Private data invariant**: Cache eviction and reconciliation operate exclusively inside the three store subdirectories using single-component child validation and `symlink_metadata` / `O_NOFOLLOW`. Private host source trees, `<state_dir>/envs/`, `<state_dir>/snapshots/`, and `<state_dir>/daemon/` are never modified or deleted.
+
+---
+
+## 5. Opt-In, Disabling & Recovery
+
+### Opt-In & Budget Configuration (`mitiboxd`)
+Rust cache storage management is enabled automatically when `mitiboxd` is started with a Rust profile (`--rust-image ...`). Configure budgets and disabled stores via CLI flags or environment variables:
+
+```bash
+mitiboxd \
+  --image "$NODE_PINNED" \
+  --rust-image "$RUST_PINNED" \
+  --rust-compiler-cache \
+  --state-dir "$HOME/.local/share/mitibox" \
+  --rust-cache-max-mib 10240 \
+  --rust-cache-project-max-mib 4096 \
+  --rust-deps-max-mib 4096 \
+  --rust-compiler-cache-max-mib 4096 \
+  --rust-warm-seeds-max-mib 4096
+```
+
+Environment variable equivalents: `MITIBOX_RUST_CACHE_MAX_MIB`, `MITIBOX_RUST_CACHE_PROJECT_MAX_MIB` (byte-exact CLI overrides: `--rust-cache-max-bytes`, `--rust-cache-project-max-bytes`).
+
+### Disabling Individual Stores
+Pass `--rust-disable-store <store>` (repeatable for `dependencies`, `compiler-cache`, `warm-seeds`) to `mitiboxd`:
+- Disabling `dependencies`: refuses new `mitibox rust deps prepare` writes with `cache_store_disabled` and marks the store disabled in `mitibox cache status`.
+- Disabling `compiler-cache`: causes compiler cache lookups/stores to bypass cleanly with `cache_store_disabled` while private Cargo builds continue normally.
+- Disabling `warm-seeds`: refuses new `mitibox rust seed build` publications with `cache_store_disabled`; `env create` with `--rust-warm-seed-mode fallback-to-private` falls back cleanly to a fresh empty private target (recording `fallback_reason = "cache_store_disabled"`), while `require` mode refuses explicitly.
+
+### CLI Inspection, Cleanup & Offline Recovery
+
+```bash
+# Inspect status, allocated vs logical bytes, limits, reuse, fallback reasons, and active pins
+mitibox cache status
+mitibox cache status --store warm-seeds --project demo-app --json
+
+# Dry-run cleanup (computes exact reclamation & pin-skip plan with zero disk or telemetry changes)
+mitibox cache cleanup --mode inactive-over-budget --dry-run
+
+# Reclaim inactive entries over configured budgets (safe; never deletes pinned entries)
+mitibox cache cleanup --mode inactive-over-budget
+
+# Recovery cleanups
+mitibox cache cleanup --mode corrupt-and-incomplete
+mitibox cache cleanup --mode version-mismatch
+mitibox cache cleanup --mode targeted --store warm-seeds --entry rseed_...
+mitibox cache cleanup --mode targeted --store compiler-cache --entry <ns_id>:<action_key>
+mitibox cache cleanup --mode all-inactive --project demo-app
+
+# Offline recovery when mitiboxd is stopped (still respects durable pins from daemon/state.json & envs/)
+mitibox cache status --offline --state-dir "$HOME/.local/share/mitibox"
+mitibox cache cleanup --offline --state-dir "$HOME/.local/share/mitibox" --mode corrupt-and-incomplete
+```
+
+### Recovery Playbook
+1. **Cache over budget with refusal**: Run `mitibox cache status` to see which entries are pinned and why (`running_environment`, `retained_environment`, `active_reader`, `prebuilt_output`, etc.). Stop/delete unneeded environments (`mitibox env stop` + `mitibox env delete --confirm`), then re-run `mitibox cache cleanup --mode inactive-over-budget` or raise `--rust-cache-max-mib` / `--rust-cache-project-max-mib`.
+2. **Corrupt or incomplete writes after host crash**: Restarting `mitiboxd` automatically reaps stale reservations, stale lease metadata, abandoned staging/tmp directories, and unpinned orphan blobs. Run `mitibox cache cleanup --mode corrupt-and-incomplete` (online or `--offline`) to remove any corrupt entries reported in startup warnings.
+3. **Store schema version upgrade**: Existing entries with older schema versions are flagged as `version_mismatch` and ignored by new builds; reclaim them safely with `mitibox cache cleanup --mode version-mismatch`.
+
+---
+
+## 6. Focused Verification Commands (Disposable Stores Only)
+
+```bash
+# Storage governance: tiny global/project budgets, reservations, shared-blob accounting,
+# concurrent restore + cleanup, deadlock-free pin refusal & release, symlink/private-data
+# safety, crash recovery, version changes, and targeted eviction
+cargo test -p mitibox-runtime --test rust_cache_storage -- --nocapture
+
+# Daemon local API governance: opt-in capability, reuse/fallback reporting, dry-run,
+# idempotent cleanup replay/conflict, restart reconciliation, active pins, disabled store
+cargo test -p mitibox-daemon --test rust_cache_governance -- --nocapture
+
+# CLI online & offline status/cleanup smoke tests
+cargo test -p mitibox-cli --test cli_smoke cli_exercises_rust_cache_status_and_cleanup_online_and_offline
+```

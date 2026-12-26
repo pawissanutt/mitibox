@@ -35,6 +35,8 @@ pub enum Capability {
     RustCompilerCacheV1,
     /// Opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write.
     RustWarmSeedV1,
+    /// Bounded Rust cache storage governance, status accounting, active pin protection, and safe cleanup.
+    RustCacheManagementV1,
 }
 
 impl Capability {
@@ -47,6 +49,7 @@ impl Capability {
         Capability::RustOfflineDepsV1,
         Capability::RustCompilerCacheV1,
         Capability::RustWarmSeedV1,
+        Capability::RustCacheManagementV1,
     ];
 }
 
@@ -61,6 +64,7 @@ impl fmt::Display for Capability {
             Self::RustOfflineDepsV1 => "rust_offline_deps_v1",
             Self::RustCompilerCacheV1 => "rust_compiler_cache_v1",
             Self::RustWarmSeedV1 => "rust_warm_seed_v1",
+            Self::RustCacheManagementV1 => "rust_cache_management_v1",
         };
         f.write_str(s)
     }
@@ -627,6 +631,291 @@ pub struct RustEnvironmentStatus {
     pub internal_paths: RustInternalPaths,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_seed: Option<RustWarmSeedReport>,
+}
+
+/// The three bounded Rust shared cache stores governed by common versioning, trust, and eviction rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustCacheStoreKind {
+    Dependencies,
+    CompilerCache,
+    WarmSeeds,
+}
+
+impl RustCacheStoreKind {
+    pub const ALL: &'static [RustCacheStoreKind] = &[
+        RustCacheStoreKind::Dependencies,
+        RustCacheStoreKind::CompilerCache,
+        RustCacheStoreKind::WarmSeeds,
+    ];
+}
+
+impl fmt::Display for RustCacheStoreKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dependencies => f.write_str("dependencies"),
+            Self::CompilerCache => f.write_str("compiler_cache"),
+            Self::WarmSeeds => f.write_str("warm_seeds"),
+        }
+    }
+}
+
+/// Common integrity and version health classification across all three Rust cache stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustCacheEntryHealth {
+    Valid,
+    VersionMismatch,
+    Corrupt,
+    Incomplete,
+}
+
+impl fmt::Display for RustCacheEntryHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Valid => f.write_str("valid"),
+            Self::VersionMismatch => f.write_str("version_mismatch"),
+            Self::Corrupt => f.write_str("corrupt"),
+            Self::Incomplete => f.write_str("incomplete"),
+        }
+    }
+}
+
+/// Supported safe cleanup modes exposed over the local API and CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustCacheCleanupMode {
+    /// Reclaim unpinned inactive entries (incomplete/corrupt/version-mismatch first, then LRU)
+    /// until within configured global, per-store, and per-project budgets (or `target_free_bytes`).
+    InactiveOverBudget,
+    /// Reclaim only unpinned incomplete writes, corrupt entries, orphan blobs, and version mismatches.
+    CorruptAndIncomplete,
+    /// Reclaim only unpinned entries whose schema version does not match the current store version.
+    VersionMismatch,
+    /// Reclaim unpinned entries matching the requested store/project/entry_id filter.
+    Targeted,
+    /// Reclaim all unpinned inactive entries in scope, preserving active pins and retained env data.
+    AllInactive,
+}
+
+impl RustCacheCleanupMode {
+    pub const ALL: &'static [RustCacheCleanupMode] = &[
+        RustCacheCleanupMode::InactiveOverBudget,
+        RustCacheCleanupMode::CorruptAndIncomplete,
+        RustCacheCleanupMode::VersionMismatch,
+        RustCacheCleanupMode::Targeted,
+        RustCacheCleanupMode::AllInactive,
+    ];
+}
+
+impl fmt::Display for RustCacheCleanupMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InactiveOverBudget => f.write_str("inactive_over_budget"),
+            Self::CorruptAndIncomplete => f.write_str("corrupt_and_incomplete"),
+            Self::VersionMismatch => f.write_str("version_mismatch"),
+            Self::Targeted => f.write_str("targeted"),
+            Self::AllInactive => f.write_str("all_inactive"),
+        }
+    }
+}
+
+/// Bounded global, per-store, and per-project Rust cache storage budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheBudgetConfig {
+    /// Maximum total allocated bytes across all three Rust cache stores combined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_max_bytes: Option<u64>,
+    /// Optional per-store allocated byte caps.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_store_max_bytes: BTreeMap<RustCacheStoreKind, u64>,
+    /// Default maximum allocated bytes per project across all three stores combined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_per_project_max_bytes: Option<u64>,
+    /// Optional explicit per-project allocated byte caps overriding `default_per_project_max_bytes`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_project_max_bytes: BTreeMap<ProjectId, u64>,
+    /// Stores explicitly disabled by host configuration (bypasses/refuses new cache reuse).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_stores: BTreeSet<RustCacheStoreKind>,
+}
+
+impl Default for RustCacheBudgetConfig {
+    fn default() -> Self {
+        Self {
+            global_max_bytes: Some(10 * 1024 * 1024 * 1024), // 10 GiB
+            per_store_max_bytes: BTreeMap::new(),
+            default_per_project_max_bytes: Some(4 * 1024 * 1024 * 1024), // 4 GiB
+            per_project_max_bytes: BTreeMap::new(),
+            disabled_stores: BTreeSet::new(),
+        }
+    }
+}
+
+impl RustCacheBudgetConfig {
+    /// Effective allocated-byte cap for `project_id`, if any.
+    pub fn project_budget_bytes(&self, project_id: &ProjectId) -> Option<u64> {
+        self.per_project_max_bytes
+            .get(project_id)
+            .copied()
+            .or(self.default_per_project_max_bytes)
+    }
+
+    /// Effective allocated-byte cap for `store`, if any.
+    pub fn store_budget_bytes(&self, store: RustCacheStoreKind) -> Option<u64> {
+        self.per_store_max_bytes.get(&store).copied()
+    }
+
+    pub fn is_store_disabled(&self, store: RustCacheStoreKind) -> bool {
+        self.disabled_stores.contains(&store)
+    }
+}
+
+/// Opaque summary of a single cache entry across any of the three stores (never leaks host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheEntrySummary {
+    pub store: RustCacheStoreKind,
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_boundary: Option<TrustBoundaryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    pub health: RustCacheEntryHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_detail: Option<String>,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub last_used_unix_secs: u64,
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_reasons: Vec<String>,
+    pub reclaimable: bool,
+}
+
+/// Per-store governance, versioning, trust, invalidation, and storage status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheStoreStatus {
+    pub store: RustCacheStoreKind,
+    pub schema_version: u32,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    pub trust_rule: String,
+    pub invalidation_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub reserved_bytes: u64,
+    pub reclaimable_allocated_bytes: u64,
+    pub pinned_allocated_bytes: u64,
+    pub entry_count: u32,
+    pub pinned_entry_count: u32,
+    pub corrupt_entry_count: u32,
+    pub version_mismatch_count: u32,
+    pub incomplete_write_count: u32,
+    #[serde(default)]
+    pub entries: Vec<RustCacheEntrySummary>,
+}
+
+/// Per-project aggregated storage accounting across all three Rust cache stores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheProjectUsage {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub reserved_bytes: u64,
+    pub reclaimable_allocated_bytes: u64,
+    pub pinned_allocated_bytes: u64,
+    pub entry_count: u32,
+}
+
+/// Summary of an active in-flight write budget reservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheReservationSummary {
+    pub reservation_id: String,
+    pub store: RustCacheStoreKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub reserved_bytes: u64,
+    pub holder_kind: String,
+}
+
+/// Aggregated reuse, bypass, fallback, and budget refusal metrics exposed in cache status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheReuseSummary {
+    pub dep_bundles_reused_envs: u32,
+    pub compiler_cache_enabled_envs: u32,
+    pub compiler_cache_hits: u64,
+    pub compiler_cache_misses: u64,
+    pub compiler_cache_bypasses: u64,
+    pub compiler_cache_rejected_restores: u64,
+    pub compiler_cache_restore_bytes: u64,
+    pub warm_seed_cloned_envs: u32,
+    pub warm_seed_fallback_envs: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bypass_reasons: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fallback_reasons: BTreeMap<String, u32>,
+    pub budget_refusals: u64,
+    pub budget_bypasses: u64,
+}
+
+/// Complete bounded Rust cache status report returned by `Request::RustCacheStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheStatusReport {
+    pub governance_schema_version: u32,
+    pub backing_filesystem: String,
+    pub shared_block_accounting_model: String,
+    pub limits: RustCacheBudgetConfig,
+    pub total_logical_bytes: u64,
+    pub total_allocated_bytes: u64,
+    pub total_reserved_bytes: u64,
+    pub reclaimable_allocated_bytes: u64,
+    pub pinned_allocated_bytes: u64,
+    pub stores: Vec<RustCacheStoreStatus>,
+    pub projects: Vec<RustCacheProjectUsage>,
+    pub reuse_summary: RustCacheReuseSummary,
+    pub supported_cleanup_modes: Vec<RustCacheCleanupMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_reservations: Vec<RustCacheReservationSummary>,
+}
+
+/// Record of one cache entry reclaimed (or planned for reclamation in dry-run) during cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheReclaimedEntry {
+    pub store: RustCacheStoreKind,
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub health: RustCacheEntryHealth,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub reason: String,
+}
+
+/// Record of one pinned cache entry safely skipped during cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheSkippedEntry {
+    pub store: RustCacheStoreKind,
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub allocated_bytes: u64,
+    pub pin_reasons: Vec<String>,
 }
 
 /// Explanation for a capability that is explicitly unavailable on the current daemon/runtime.

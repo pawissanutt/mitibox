@@ -2,13 +2,30 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use mitibox_daemon::{default_socket_path, DaemonConfig, HostCapacityLimits, MitiBoxDaemon};
-use mitibox_protocol::{ProjectId, TrustBoundaryId};
+use mitibox_protocol::{ProjectId, RustCacheBudgetConfig, RustCacheStoreKind, TrustBoundaryId};
 use mitibox_runtime::{
     FakeRuntime, PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, RuntimeAdapter,
     RustDependencyPolicy, RustProfileConfig,
 };
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RustStoreArg {
+    Dependencies,
+    CompilerCache,
+    WarmSeeds,
+}
+
+impl From<RustStoreArg> for RustCacheStoreKind {
+    fn from(v: RustStoreArg) -> Self {
+        match v {
+            RustStoreArg::Dependencies => Self::Dependencies,
+            RustStoreArg::CompilerCache => Self::CompilerCache,
+            RustStoreArg::WarmSeeds => Self::WarmSeeds,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,6 +70,38 @@ struct Cli {
     /// Opt-in host-mediated read-only Rust compiler result cache (requires --rust-image).
     #[arg(long, env = "MITIBOX_RUST_COMPILER_CACHE", default_value_t = false)]
     rust_compiler_cache: bool,
+
+    /// Maximum total allocated MiB across all three Rust cache stores combined.
+    #[arg(long, env = "MITIBOX_RUST_CACHE_MAX_MIB")]
+    rust_cache_max_mib: Option<u64>,
+
+    /// Maximum total allocated bytes across all three Rust cache stores (overrides --rust-cache-max-mib).
+    #[arg(long)]
+    rust_cache_max_bytes: Option<u64>,
+
+    /// Default per-project Rust cache ceiling in MiB across all three stores.
+    #[arg(long, env = "MITIBOX_RUST_CACHE_PROJECT_MAX_MIB")]
+    rust_cache_project_max_mib: Option<u64>,
+
+    /// Default per-project Rust cache ceiling in bytes (overrides --rust-cache-project-max-mib).
+    #[arg(long)]
+    rust_cache_project_max_bytes: Option<u64>,
+
+    /// Optional per-store cap in MiB for the Rust dependency bundle store.
+    #[arg(long)]
+    rust_deps_max_mib: Option<u64>,
+
+    /// Optional per-store cap in MiB for the Rust compiler cache store.
+    #[arg(long)]
+    rust_compiler_cache_max_mib: Option<u64>,
+
+    /// Optional per-store cap in MiB for the Rust warm seed store.
+    #[arg(long)]
+    rust_warm_seeds_max_mib: Option<u64>,
+
+    /// Explicitly disable one or more Rust cache stores (`dependencies`, `compiler-cache`, `warm-seeds`).
+    #[arg(long = "rust-disable-store", value_enum)]
+    rust_disable_stores: Vec<RustStoreArg>,
 
     /// Maximum concurrently reserved environments on this host.
     #[arg(long)]
@@ -137,6 +186,39 @@ async fn main() -> ExitCode {
         };
         let mut cfg = PodmanRuntimeConfig::new(&state_dir, pinned_image);
         cfg.quotafs_bin = cli.quotafs_bin;
+        let mut cache_budgets = RustCacheBudgetConfig::default();
+        if let Some(mib) = cli.rust_cache_max_mib {
+            cache_budgets.global_max_bytes = Some(mib.saturating_mul(1024 * 1024));
+        }
+        if let Some(bytes) = cli.rust_cache_max_bytes {
+            cache_budgets.global_max_bytes = Some(bytes);
+        }
+        if let Some(mib) = cli.rust_cache_project_max_mib {
+            cache_budgets.default_per_project_max_bytes = Some(mib.saturating_mul(1024 * 1024));
+        }
+        if let Some(bytes) = cli.rust_cache_project_max_bytes {
+            cache_budgets.default_per_project_max_bytes = Some(bytes);
+        }
+        if let Some(mib) = cli.rust_deps_max_mib {
+            cache_budgets
+                .per_store_max_bytes
+                .insert(RustCacheStoreKind::Dependencies, mib.saturating_mul(1024 * 1024));
+        }
+        if let Some(mib) = cli.rust_compiler_cache_max_mib {
+            cache_budgets.per_store_max_bytes.insert(
+                RustCacheStoreKind::CompilerCache,
+                mib.saturating_mul(1024 * 1024),
+            );
+        }
+        if let Some(mib) = cli.rust_warm_seeds_max_mib {
+            cache_budgets
+                .per_store_max_bytes
+                .insert(RustCacheStoreKind::WarmSeeds, mib.saturating_mul(1024 * 1024));
+        }
+        for s in cli.rust_disable_stores {
+            cache_budgets.disabled_stores.insert(s.into());
+        }
+        cfg.cache_budgets = cache_budgets;
         if let Some(raw_rust_image) = cli.rust_image {
             let rust_image = match PinnedImageRef::parse(raw_rust_image) {
                 Ok(img) => img,

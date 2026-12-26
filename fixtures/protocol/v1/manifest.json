@@ -17,7 +17,8 @@
     "stream_cancellation_v1",
     "rust_offline_deps_v1",
     "rust_compiler_cache_v1",
-    "rust_warm_seed_v1"
+    "rust_warm_seed_v1",
+    "rust_cache_management_v1"
   ],
   "fixtures": [
     "client_compatibility.json",

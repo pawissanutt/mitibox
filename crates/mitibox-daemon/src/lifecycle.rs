@@ -18,14 +18,16 @@ use mitibox_protocol::{
     ApiError, Capability, CreateEnvironmentRequest, CreateEnvironmentResponse, DaemonStatus,
     DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentProfile,
     EnvironmentState, EnvironmentSummary, ErrorCode, ImportSnapshotResponse, OperationId, Response,
-    RunGeneration, ServiceInfo, ServiceStatus, ShellCloseReason, PROTOCOL_VERSION,
+    RunGeneration, RustCacheCleanupRequest, RustCacheReuseSummary, RustCacheStatusReport,
+    RustCacheStatusRequest, RustWarmSeedOutcome, ServiceInfo, ServiceStatus, ShellCloseReason,
+    PROTOCOL_VERSION,
 };
 use mitibox_protocol::messages::LifecycleMutationResponse;
 use mitibox_runtime::{
-    container_relates_to_env, ContainerRunState, ObservedContainer, RunOwnership, RuntimeAdapter,
-    RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
-    RuntimeOpenShell, RuntimePty, RuntimeShellHandle, StartContainerError, StorageInspection,
-    StorageOwnership, StorageToken,
+    container_relates_to_env, ContainerRunState, EnvironmentCachePin, ObservedContainer,
+    RunOwnership, RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInstanceId,
+    RuntimeOpenServiceStream, RuntimeOpenShell, RuntimePty, RuntimeShellHandle,
+    StartContainerError, StorageInspection, StorageOwnership, StorageToken,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -343,7 +345,236 @@ impl LifecycleManager {
         let mut core = self.core.lock().await;
         core.warnings.extend(orphan_warnings);
         core.save().map_err(DaemonError::Reconcile)?;
+        drop(core);
+
+        // Reconcile bounded Rust cache stores after environment adoption so live/retained pins
+        // are protected while abandoned incomplete writes and crashed reservations are reaped.
+        let (env_pins, _) = self.collect_env_cache_pins_and_reuse().await;
+        let cache_reconcile = self
+            .call_runtime(move |rt| rt.reconcile_rust_cache_stores(&env_pins))
+            .await
+            .map_err(DaemonError::Reconcile)?;
+        if !cache_reconcile.warnings.is_empty() {
+            let mut core = self.core.lock().await;
+            core.warnings.extend(cache_reconcile.warnings);
+        }
         Ok(())
+    }
+
+    async fn collect_env_cache_pins_and_reuse(
+        &self,
+    ) -> (Vec<EnvironmentCachePin>, RustCacheReuseSummary) {
+        let records: Vec<PersistedEnvRecord> = {
+            let core = self.core.lock().await;
+            core.persisted.environments.values().cloned().collect()
+        };
+        let mut pins = Vec::new();
+        let mut reuse = RustCacheReuseSummary::default();
+
+        for rec in records {
+            if rec.profile != EnvironmentProfile::RustShell {
+                continue;
+            }
+            let (state_label, is_active) = match &rec.state {
+                EnvironmentState::Creating
+                | EnvironmentState::Starting
+                | EnvironmentState::Running
+                | EnvironmentState::Stopping => ("running_environment".to_string(), true),
+                EnvironmentState::Uncertain { .. } => ("uncertain_environment".to_string(), true),
+                EnvironmentState::Stopped
+                | EnvironmentState::Deleting
+                | EnvironmentState::Failed { .. } => ("retained_environment".to_string(), false),
+            };
+            let dep_bundle_id = rec
+                .rust_status
+                .as_ref()
+                .map(|s| s.dependency_reuse.bundle_id.to_string())
+                .or_else(|| {
+                    rec.rust_config
+                        .as_ref()
+                        .and_then(|c| c.dep_bundle_id.as_ref().map(ToString::to_string))
+                });
+            let warm_seed_id = rec
+                .rust_status
+                .as_ref()
+                .and_then(|s| s.warm_seed.as_ref())
+                .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
+                .map(|ws| ws.seed_id.to_string())
+                .or_else(|| {
+                    if is_active {
+                        rec.rust_config
+                            .as_ref()
+                            .and_then(|c| c.warm_seed.as_ref())
+                            .map(|ws| ws.seed_id.to_string())
+                    } else {
+                        None
+                    }
+                });
+            let project_id = rec
+                .rust_config
+                .as_ref()
+                .map(|c| c.project_id.clone())
+                .or_else(|| {
+                    rec.rust_status
+                        .as_ref()
+                        .map(|s| s.dependency_reuse.project_id.clone())
+                });
+            let trust_boundary = rec
+                .rust_config
+                .as_ref()
+                .map(|c| c.trust_boundary.clone())
+                .or_else(|| {
+                    rec.rust_status
+                        .as_ref()
+                        .map(|s| s.dependency_reuse.trust_boundary.clone())
+                });
+            let toolchain = rec
+                .rust_status
+                .as_ref()
+                .map(|s| s.dependency_reuse.toolchain.clone())
+                .or_else(|| rec.rust_config.as_ref().and_then(|c| c.toolchain.clone()));
+            let compiler_cache_enabled = rec
+                .rust_config
+                .as_ref()
+                .is_some_and(|c| c.compiler_cache.is_enabled())
+                || rec
+                    .rust_status
+                    .as_ref()
+                    .is_some_and(|s| s.compiler_cache.enabled);
+
+            pins.push(EnvironmentCachePin {
+                env_id: rec.env_id.clone(),
+                state_label,
+                is_active,
+                project_id,
+                trust_boundary,
+                toolchain,
+                dep_bundle_id,
+                warm_seed_id,
+                compiler_cache_enabled,
+                compiler_cache_namespace_id: None,
+            });
+
+            if let Some(mut rust_status) = rec.rust_status {
+                if let Some(live) = self.runtime.rust_compiler_cache_report(&rec.env_id) {
+                    rust_status.compiler_cache = live;
+                }
+                if rust_status.dependency_reuse.immutable_mount_verified {
+                    reuse.dep_bundles_reused_envs = reuse.dep_bundles_reused_envs.saturating_add(1);
+                }
+                let cc = &rust_status.compiler_cache;
+                if cc.enabled {
+                    reuse.compiler_cache_enabled_envs =
+                        reuse.compiler_cache_enabled_envs.saturating_add(1);
+                    reuse.compiler_cache_hits =
+                        reuse.compiler_cache_hits.saturating_add(cc.hits as u64);
+                    reuse.compiler_cache_misses =
+                        reuse.compiler_cache_misses.saturating_add(cc.misses as u64);
+                    reuse.compiler_cache_bypasses = reuse
+                        .compiler_cache_bypasses
+                        .saturating_add(cc.bypasses as u64);
+                    reuse.compiler_cache_rejected_restores = reuse
+                        .compiler_cache_rejected_restores
+                        .saturating_add(cc.rejected_restores as u64);
+                    reuse.compiler_cache_restore_bytes = reuse
+                        .compiler_cache_restore_bytes
+                        .saturating_add(cc.restore_bytes);
+                    for (reason, count) in &cc.bypass_reasons {
+                        *reuse.bypass_reasons.entry(reason.clone()).or_insert(0) += *count;
+                    }
+                }
+                if let Some(ref ws) = rust_status.warm_seed {
+                    match ws.outcome {
+                        RustWarmSeedOutcome::Cloned => {
+                            reuse.warm_seed_cloned_envs =
+                                reuse.warm_seed_cloned_envs.saturating_add(1);
+                        }
+                        RustWarmSeedOutcome::FallbackPrivate => {
+                            reuse.warm_seed_fallback_envs =
+                                reuse.warm_seed_fallback_envs.saturating_add(1);
+                            if let Some(ref reason) = ws.fallback_reason {
+                                *reuse.fallback_reasons.entry(reason.clone()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (pins, reuse)
+    }
+
+    /// Return bounded Rust cache status across dependency, compiler, and warm seed stores.
+    pub async fn rust_cache_status(
+        &self,
+        req: RustCacheStatusRequest,
+    ) -> Result<RustCacheStatusReport, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info
+            .capabilities
+            .supports(Capability::RustCacheManagementV1)
+        {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::RustCacheManagementV1)
+                .unwrap_or("bounded Rust cache management is not enabled");
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                reason,
+            ));
+        }
+        let (env_pins, reuse) = self.collect_env_cache_pins_and_reuse().await;
+        self.call_runtime(move |rt| rt.rust_cache_status(&req, &env_pins, Some(reuse)))
+            .await
+    }
+
+    /// Run safe, bounded Rust cache cleanup with idempotent OperationId support.
+    pub async fn rust_cache_cleanup(
+        &self,
+        req: RustCacheCleanupRequest,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let rt_info = self.runtime.info();
+        if !rt_info
+            .capabilities
+            .supports(Capability::RustCacheManagementV1)
+        {
+            let reason = rt_info
+                .capabilities
+                .unsupported_reason(Capability::RustCacheManagementV1)
+                .unwrap_or("bounded Rust cache management is not enabled");
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                reason,
+            )
+            .with_operation_id(req.operation_id));
+        }
+        req.validate()
+            .map_err(|e| ApiError::from(e).with_operation_id(req.operation_id.clone()))?;
+
+        let op_id = req.operation_id.clone();
+        let ticket = match self.begin_operation(&op_id, &fingerprint).await? {
+            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
+            BeginOp::Proceed(t) => t,
+        };
+
+        let (env_pins, _) = self.collect_env_cache_pins_and_reuse().await;
+        let res = match self
+            .call_runtime(move |rt| rt.rust_cache_cleanup(&req, &env_pins))
+            .await
+        {
+            Ok(cleanup_resp) => {
+                let response = Response::RustCacheCleanup(cleanup_resp);
+                let mut core = self.core.lock().await;
+                core.record_and_save(op_id.clone(), fingerprint, response.clone())
+                    .map_err(|e| e.with_operation_id(op_id))?;
+                Ok(response)
+            }
+            Err(err) => Err(err.with_operation_id(op_id)),
+        };
+
+        ticket.finish(&self.core, &res).await;
+        res
     }
 
     async fn reconcile_one_env(

@@ -25,16 +25,20 @@ pub use messages::{
     DeleteEnvironmentResponse, HelloRequest, ImportSnapshotRequest, ImportSnapshotResponse,
     ImportSnapshotUploadReady, OpenServiceStreamRequest, OpenServiceStreamResponse,
     OpenShellRequest, OpenShellResponse, Request, RequestEnvelope, Response, ResponseEnvelope,
-    ServerHello,
+    RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheStatusRequest, ServerHello,
 };
 pub use types::{
     Capability, CapabilitySet, CowMechanism, DaemonLimits, DaemonStatus, DeclaredService,
     EnvironmentDetail, EnvironmentProfile, EnvironmentState, EnvironmentSummary, NetworkMode,
-    ResourceProfile, RuntimeHealth, RustCompilerCacheMode, RustCompilerReuseReport,
-    RustDependencyReuseReport, RustEnvironmentConfig, RustEnvironmentStatus, RustInternalPaths,
-    RustWarmBuildSettings, RustWarmSeedConfig, RustWarmSeedMode, RustWarmSeedOutcome,
-    RustWarmSeedReport, ServiceInfo, ServiceStatus, ShellCloseReason, ShellMode, ShellSignal,
-    SnapshotFormat, SnapshotLimits, SnapshotMetadata, UnsupportedCapability,
+    ResourceProfile, RuntimeHealth, RustCacheBudgetConfig, RustCacheCleanupMode,
+    RustCacheEntryHealth, RustCacheEntrySummary, RustCacheProjectUsage, RustCacheReclaimedEntry,
+    RustCacheReservationSummary, RustCacheReuseSummary, RustCacheSkippedEntry,
+    RustCacheStatusReport, RustCacheStoreKind, RustCacheStoreStatus, RustCompilerCacheMode,
+    RustCompilerReuseReport, RustDependencyReuseReport, RustEnvironmentConfig,
+    RustEnvironmentStatus, RustInternalPaths, RustWarmBuildSettings, RustWarmSeedConfig,
+    RustWarmSeedMode, RustWarmSeedOutcome, RustWarmSeedReport, ServiceInfo, ServiceStatus,
+    ShellCloseReason, ShellMode, ShellSignal, SnapshotFormat, SnapshotLimits, SnapshotMetadata,
+    UnsupportedCapability,
 };
 pub use version::{
     negotiate_version, ProtocolVersion, MIN_SUPPORTED_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,

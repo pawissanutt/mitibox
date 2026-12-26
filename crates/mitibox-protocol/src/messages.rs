@@ -3,12 +3,15 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ApiError, ValidationError};
 use crate::ids::{
-    EnvironmentId, OperationId, RunGeneration, ServiceStreamId, ShellId, SnapshotDigest, SnapshotId,
+    EnvironmentId, OperationId, ProjectId, RunGeneration, ServiceStreamId, ShellId, SnapshotDigest,
+    SnapshotId,
 };
 use crate::types::{
     validate_env_name, Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService,
     EnvironmentDetail, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RuntimeHealth,
-    RustEnvironmentConfig, ServiceInfo, ShellMode, ShellSignal, SnapshotFormat, SnapshotMetadata,
+    RustCacheCleanupMode, RustCacheReclaimedEntry, RustCacheSkippedEntry, RustCacheStatusReport,
+    RustCacheStoreKind, RustEnvironmentConfig, ServiceInfo, ShellMode, ShellSignal, SnapshotFormat,
+    SnapshotMetadata,
 };
 use crate::version::ProtocolVersion;
 
@@ -321,6 +324,99 @@ pub struct CancelOperationResponse {
     pub cancelled: bool,
 }
 
+/// Request bounded Rust cache status, accounting, limits, reuse, and fallback diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheStatusRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<RustCacheStoreKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+/// Request safe, bounded cleanup of inactive/corrupt/version-mismatched Rust cache entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheCleanupRequest {
+    pub operation_id: OperationId,
+    #[serde(default = "default_cleanup_mode")]
+    pub mode: RustCacheCleanupMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<RustCacheStoreKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+fn default_cleanup_mode() -> RustCacheCleanupMode {
+    RustCacheCleanupMode::InactiveOverBudget
+}
+
+impl RustCacheCleanupRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(ref entry_id) = self.entry_id {
+            if entry_id.is_empty() || entry_id.len() > 160 {
+                return Err(ValidationError::OutOfBounds {
+                    field: "entry_id",
+                    reason: "length must be 1..=160 bytes".to_string(),
+                });
+            }
+            if entry_id == "." || entry_id == ".." || entry_id.contains("..") {
+                return Err(ValidationError::OutOfBounds {
+                    field: "entry_id",
+                    reason: "must not contain '.' or '..' traversal".to_string(),
+                });
+            }
+            if !entry_id.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')
+            }) {
+                return Err(ValidationError::OutOfBounds {
+                    field: "entry_id",
+                    reason: "must contain only ASCII [A-Za-z0-9._:-]".to_string(),
+                });
+            }
+        }
+        if self.mode == RustCacheCleanupMode::Targeted
+            && self.store.is_none()
+            && self.project_id.is_none()
+            && self.entry_id.is_none()
+        {
+            return Err(ValidationError::OutOfBounds {
+                field: "mode",
+                reason: "targeted cleanup requires at least one of store, project_id, or entry_id"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Result of a safe Rust cache cleanup request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCacheCleanupResponse {
+    pub replayed: bool,
+    pub dry_run: bool,
+    pub mode: RustCacheCleanupMode,
+    #[serde(default)]
+    pub reclaimed_entries: Vec<RustCacheReclaimedEntry>,
+    pub reclaimed_logical_bytes: u64,
+    pub reclaimed_allocated_bytes: u64,
+    pub reclaimed_incomplete_writes: u32,
+    pub reclaimed_orphan_blobs: u32,
+    #[serde(default)]
+    pub skipped_pinned_entries: Vec<RustCacheSkippedEntry>,
+    pub remaining_allocated_bytes: u64,
+    pub within_budget: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+}
+
 /// Tagged control RPC request union.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -382,6 +478,8 @@ pub enum Request {
     CancelOperation {
         operation_id: OperationId,
     },
+    RustCacheStatus(RustCacheStatusRequest),
+    RustCacheCleanup(RustCacheCleanupRequest),
 }
 
 impl Request {
@@ -393,6 +491,7 @@ impl Request {
             Self::StartEnvironment { operation_id, .. }
             | Self::StopEnvironment { operation_id, .. }
             | Self::DeleteEnvironment { operation_id, .. } => Some(operation_id),
+            Self::RustCacheCleanup(r) => Some(&r.operation_id),
             _ => None,
         }
     }
@@ -431,6 +530,8 @@ pub enum Response {
     },
     OpenServiceStream(OpenServiceStreamResponse),
     CancelOperation(CancelOperationResponse),
+    RustCacheStatus(Box<RustCacheStatusReport>),
+    RustCacheCleanup(RustCacheCleanupResponse),
 }
 
 #[cfg(test)]

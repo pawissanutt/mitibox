@@ -5,13 +5,15 @@ use std::sync::Arc;
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, DaemonLimits, DeclaredService, EnvironmentDetail,
     EnvironmentId, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RunGeneration,
-    RuntimeHealth, RustCompilerReuseReport, RustEnvironmentConfig, RustEnvironmentStatus,
-    ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest,
-    SnapshotFormat, SnapshotId, SnapshotMetadata,
+    RuntimeHealth, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheReuseSummary,
+    RustCacheStatusReport, RustCacheStatusRequest, RustCompilerReuseReport, RustEnvironmentConfig,
+    RustEnvironmentStatus, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellMode,
+    ShellSignal, SnapshotDigest, SnapshotFormat, SnapshotId, SnapshotMetadata,
 };
 
 use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
 use crate::pty::{RuntimePty, RuntimeSpawnPty};
+use crate::rust_cache_store::{CacheReconciliationReport, EnvironmentCachePin};
 
 /// Failure outcome from `RuntimeAdapter::start_owned_container`.
 #[derive(Debug, Clone)]
@@ -264,5 +266,46 @@ pub trait RuntimeAdapter: Send + Sync {
         _env_id: &EnvironmentId,
     ) -> Option<RustCompilerReuseReport> {
         None
+    }
+
+    /// Return bounded Rust cache status across dependency, compiler, and warm seed stores.
+    fn rust_cache_status(
+        &self,
+        _req: &RustCacheStatusRequest,
+        _env_pins: &[EnvironmentCachePin],
+        _reuse_overlay: Option<RustCacheReuseSummary>,
+    ) -> Result<RustCacheStatusReport, ApiError> {
+        let caps = self.info().capabilities;
+        let reason = caps
+            .unsupported_reason(Capability::RustCacheManagementV1)
+            .unwrap_or("bounded Rust cache management is not enabled on this runtime");
+        Err(ApiError::unsupported_capability(
+            Capability::RustCacheManagementV1,
+            reason,
+        ))
+    }
+
+    /// Execute safe, bounded Rust cache cleanup respecting active pins and budgets.
+    fn rust_cache_cleanup(
+        &self,
+        _req: &RustCacheCleanupRequest,
+        _env_pins: &[EnvironmentCachePin],
+    ) -> Result<RustCacheCleanupResponse, ApiError> {
+        let caps = self.info().capabilities;
+        let reason = caps
+            .unsupported_reason(Capability::RustCacheManagementV1)
+            .unwrap_or("bounded Rust cache management is not enabled on this runtime");
+        Err(ApiError::unsupported_capability(
+            Capability::RustCacheManagementV1,
+            reason,
+        ))
+    }
+
+    /// Reconcile incomplete writes, stale reservations, and orphan blobs on daemon startup.
+    fn reconcile_rust_cache_stores(
+        &self,
+        _env_pins: &[EnvironmentCachePin],
+    ) -> Result<CacheReconciliationReport, ApiError> {
+        Ok(CacheReconciliationReport::default())
     }
 }

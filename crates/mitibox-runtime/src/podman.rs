@@ -25,7 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mitibox_protocol::{
     ApiError, Capability, CapabilitySet, CowMechanism, DaemonLimits, DeclaredService,
     EnvironmentDetail, EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary,
-    ErrorCode, NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustCompilerReuseReport,
+    ErrorCode, NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustCacheBudgetConfig,
+    RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheReuseSummary,
+    RustCacheStatusReport, RustCacheStatusRequest, RustCacheStoreKind, RustCompilerReuseReport,
     RustEnvironmentConfig, RustEnvironmentStatus, RustWarmBuildSettings, RustWarmSeedId,
     RustWarmSeedMode, RustWarmSeedReport, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId,
     ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
@@ -57,6 +59,10 @@ use crate::rust_cache::{
     probe_rust_image_compiler_wrapper, CacheNamespaceScope, MediatedRustcCacheBackend,
     MediatorRole, RustCacheMediator, CONTAINER_RUSTC_WRAPPER_PATH, CONTAINER_RUST_CACHE_DIR,
     CONTAINER_RUST_CACHE_SOCK,
+};
+use crate::rust_cache_store::{
+    CacheLeaseGuard, CacheReconciliationReport, EnvironmentCachePin, LeaseHolderKind,
+    RustCacheStoreManager,
 };
 use crate::rust_deps::{
     initial_rust_environment_status, initial_rust_environment_status_with_cache,
@@ -222,6 +228,7 @@ pub struct VerifiedRustProfile {
     pub policy: RustDependencyPolicy,
     pub compiler_cache_enabled: bool,
     pub cache_backend: Option<Arc<MediatedRustcCacheBackend>>,
+    pub cache_manager: Arc<RustCacheStoreManager>,
 }
 
 /// Read-only mounts and validated build environment attached to a Rust-profile container.
@@ -268,6 +275,8 @@ pub struct PodmanRuntimeConfig {
     /// Optional opt-in offline Rust profile configuration. When `None`, `rust_offline_deps_v1`
     /// is explicitly reported unsupported and the Node/web profile is unchanged.
     pub rust_profile: Option<RustProfileConfig>,
+    /// Bounded global, per-store, and per-project Rust cache storage budgets.
+    pub cache_budgets: RustCacheBudgetConfig,
     /// Optional explicit path to the `mitibox-quotafs` binary.
     pub quotafs_bin: Option<PathBuf>,
     pub limits: DaemonLimits,
@@ -284,6 +293,7 @@ impl PodmanRuntimeConfig {
             image,
             approved_images: Vec::new(),
             rust_profile: None,
+            cache_budgets: RustCacheBudgetConfig::default(),
             quotafs_bin: None,
             limits: DaemonLimits::default(),
             cow_override_for_tests: None,
@@ -1244,6 +1254,7 @@ struct ActiveContainer {
     generation: RunGeneration,
     netns_target: ContainerNetnsTarget,
     cache_mediator: Option<RustCacheMediator>,
+    _cache_leases: Vec<CacheLeaseGuard>,
 }
 
 struct StandaloneEnvRecord {
@@ -1431,10 +1442,16 @@ impl PodmanRuntime {
             ensure_private_dir(&config.state_dir.join("rust-warm-seeds").join("seeds"))?;
             let rust_image_id = resolve_local_pinned_image(&config.podman_bin, &rust_cfg.image)?;
             let toolchain = probe_rust_image_toolchain(&config.podman_bin, &rust_image_id)?;
+            let cache_manager = Arc::new(RustCacheStoreManager::open(
+                &config.state_dir,
+                config.cache_budgets.clone(),
+            )?);
+            cache_manager.save_budgets(&config.cache_budgets)?;
             let cache_backend = if rust_cfg.compiler_cache_enabled {
                 probe_rust_image_compiler_wrapper(&config.podman_bin, &rust_image_id)?;
-                Some(Arc::new(MediatedRustcCacheBackend::open_for_state_dir(
+                Some(Arc::new(MediatedRustcCacheBackend::open_with_governance(
                     &config.state_dir,
+                    cache_manager.clone(),
                 )?))
             } else {
                 None
@@ -1446,6 +1463,7 @@ impl PodmanRuntime {
                 policy: rust_cfg.policy.clone(),
                 compiler_cache_enabled: rust_cfg.compiler_cache_enabled,
                 cache_backend,
+                cache_manager,
             })
         } else {
             None
@@ -1551,6 +1569,7 @@ impl PodmanRuntime {
         set.insert(Capability::StreamCancellationV1);
         if let Some(ref rp) = self.preflight.rust_profile {
             set.insert(Capability::RustOfflineDepsV1);
+            set.insert(Capability::RustCacheManagementV1);
             if rp.compiler_cache_enabled {
                 set.insert(Capability::RustCompilerCacheV1);
             }
@@ -1585,6 +1604,9 @@ impl PodmanRuntime {
                         "opt-in mediated Rust compiler cache is disabled; configure --rust-image and --rust-compiler-cache"
                     }
                     Capability::RustWarmSeedV1 => warm_reason.as_str(),
+                    Capability::RustCacheManagementV1 => {
+                        "bounded Rust cache storage management requires --rust-image <repo>@sha256:<digest>"
+                    }
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
                     Capability::StreamCancellationV1 => "stream cancellation disabled",
@@ -2243,6 +2265,28 @@ impl RuntimeAdapter for PodmanRuntime {
                     ApiError::new(ErrorCode::InvalidRequest, "Cargo.lock is not valid UTF-8")
                 })?;
 
+                let _dep_provision_lease = rust_cfg.dep_bundle_id.as_ref().and_then(|bid| {
+                    rust_profile
+                        .cache_manager
+                        .acquire_lease(
+                            RustCacheStoreKind::Dependencies,
+                            bid.as_str(),
+                            LeaseHolderKind::ActiveReader,
+                            ownership.env_id.as_str(),
+                        )
+                        .ok()
+                });
+                let _seed_provision_lease = rust_cfg.warm_seed.as_ref().and_then(|ws| {
+                    rust_profile
+                        .cache_manager
+                        .acquire_lease(
+                            RustCacheStoreKind::WarmSeeds,
+                            ws.seed_id.as_str(),
+                            LeaseHolderKind::ActiveClone,
+                            ownership.env_id.as_str(),
+                        )
+                        .ok()
+                });
                 let verified = verify_rust_dep_bundle(
                     &self.config.state_dir,
                     &rust_profile.policy,
@@ -2692,6 +2736,7 @@ impl RuntimeAdapter for PodmanRuntime {
         // Read optional private profile marker (outside `backing/`, unreadable by container).
         let profile_marker_path = env_dir.join(PROFILE_MARKER_FILE);
         let mut cache_mediator: Option<RustCacheMediator> = None;
+        let mut active_cache_leases: Vec<CacheLeaseGuard> = Vec::new();
         let (target_image_id, rust_mounts, overlay_spec_path) = match fs::symlink_metadata(&profile_marker_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
@@ -2830,6 +2875,24 @@ impl RuntimeAdapter for PodmanRuntime {
                         Ok(v) => v,
                         Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
                     };
+                    if let Ok(lease) = rust_profile.cache_manager.acquire_lease(
+                        RustCacheStoreKind::Dependencies,
+                        verified.manifest.bundle_id.as_str(),
+                        LeaseHolderKind::RunningEnvironment,
+                        ownership.env_id.as_str(),
+                    ) {
+                        active_cache_leases.push(lease);
+                    }
+                    if let Some(ref ws) = marker.warm_seed_storage {
+                        if let Ok(lease) = rust_profile.cache_manager.acquire_lease(
+                            RustCacheStoreKind::WarmSeeds,
+                            ws.seed_id.as_str(),
+                            LeaseHolderKind::RunningEnvironment,
+                            ownership.env_id.as_str(),
+                        ) {
+                            active_cache_leases.push(lease);
+                        }
+                    }
                     let cache_sock_dir = if rust_cfg.compiler_cache.is_enabled() {
                         let backend = match rust_profile.cache_backend.as_ref() {
                             Some(b) if rust_profile.compiler_cache_enabled => b.clone(),
@@ -3027,6 +3090,7 @@ impl RuntimeAdapter for PodmanRuntime {
                     generation: ownership.generation,
                     netns_target,
                     cache_mediator,
+                    _cache_leases: active_cache_leases,
                 },
             );
         }
@@ -3065,6 +3129,7 @@ impl RuntimeAdapter for PodmanRuntime {
         }
         let netns_target = self.resolve_container_netns_target(&observed.container_id)?;
         let cache_mediator = self.maybe_start_consumer_mediator_for_adoption(&ownership.env_id)?;
+        let adopted_leases = self.acquire_running_cache_leases_for_adoption(&ownership.env_id);
         self.state.lock().expect("podman state lock").active_containers.insert(
             ownership.env_id.clone(),
             ActiveContainer {
@@ -3073,6 +3138,7 @@ impl RuntimeAdapter for PodmanRuntime {
                 generation: ownership.generation,
                 netns_target,
                 cache_mediator,
+                _cache_leases: adopted_leases,
             },
         );
         Ok(())
@@ -3742,6 +3808,88 @@ impl RuntimeAdapter for PodmanRuntime {
             }
         }
         state.retained_cache_reports.get(env_id).cloned()
+    }
+
+    fn rust_cache_status(
+        &self,
+        req: &RustCacheStatusRequest,
+        env_pins: &[EnvironmentCachePin],
+        reuse_overlay: Option<RustCacheReuseSummary>,
+    ) -> Result<RustCacheStatusReport, ApiError> {
+        let Some(ref rp) = self.preflight.rust_profile else {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                "bounded Rust cache storage management requires --rust-image <repo>@sha256:<digest>",
+            ));
+        };
+        rp.cache_manager.status(req, env_pins, reuse_overlay)
+    }
+
+    fn rust_cache_cleanup(
+        &self,
+        req: &RustCacheCleanupRequest,
+        env_pins: &[EnvironmentCachePin],
+    ) -> Result<RustCacheCleanupResponse, ApiError> {
+        let Some(ref rp) = self.preflight.rust_profile else {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                "bounded Rust cache storage management requires --rust-image <repo>@sha256:<digest>",
+            ));
+        };
+        rp.cache_manager.cleanup(req, env_pins)
+    }
+
+    fn reconcile_rust_cache_stores(
+        &self,
+        env_pins: &[EnvironmentCachePin],
+    ) -> Result<CacheReconciliationReport, ApiError> {
+        let Some(ref rp) = self.preflight.rust_profile else {
+            return Ok(CacheReconciliationReport::default());
+        };
+        rp.cache_manager.reconcile_on_startup(env_pins)
+    }
+}
+
+impl PodmanRuntime {
+    fn acquire_running_cache_leases_for_adoption(
+        &self,
+        env_id: &EnvironmentId,
+    ) -> Vec<CacheLeaseGuard> {
+        let mut leases = Vec::new();
+        let Some(ref rp) = self.preflight.rust_profile else {
+            return leases;
+        };
+        let marker_path = self.env_dir_path(env_id).join(PROFILE_MARKER_FILE);
+        let Ok(bytes) = read_file_nofollow(&marker_path) else {
+            return leases;
+        };
+        let Ok(marker) = serde_json::from_slice::<EnvProfileMarker>(&bytes) else {
+            return leases;
+        };
+        if marker.profile != EnvironmentProfile::RustShell {
+            return leases;
+        }
+        if let Some(ref rust_status) = marker.rust_status {
+            if let Ok(l) = rp.cache_manager.acquire_lease(
+                RustCacheStoreKind::Dependencies,
+                rust_status.dependency_reuse.bundle_id.as_str(),
+                LeaseHolderKind::RunningEnvironment,
+                env_id.as_str(),
+            ) {
+                leases.push(l);
+            }
+        }
+        if let Some(ref ws) = marker.warm_seed_storage {
+            if let Ok(l) = rp.cache_manager.acquire_lease(
+                RustCacheStoreKind::WarmSeeds,
+                ws.seed_id.as_str(),
+                LeaseHolderKind::RunningEnvironment,
+                env_id.as_str(),
+            ) {
+                leases.push(l);
+            }
+        }
+        leases
     }
 }
 

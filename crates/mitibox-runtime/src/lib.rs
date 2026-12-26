@@ -12,6 +12,7 @@ pub mod podman;
 pub mod pty;
 pub mod quotafs;
 pub mod rust_cache;
+pub mod rust_cache_store;
 pub mod rust_cache_wire;
 pub mod rust_deps;
 pub mod rust_warm_seed;
@@ -51,6 +52,12 @@ pub use rust_cache::{
     MediatedRustcCacheBackend, MediatorRole, RustCacheMediator, SeedRustCacheReport,
     SeedRustCacheRequest, StoreActionInput, TrustedProducerContext, CONTAINER_RUSTC_WRAPPER_PATH,
     CONTAINER_RUST_CACHE_DIR, CONTAINER_RUST_CACHE_SOCK,
+};
+pub use rust_cache_store::{
+    shared_block_accounting_summary, store_invalidation_rules, store_trust_rule,
+    BudgetReservationGuard, CacheGovernanceTelemetry, CacheLeaseGuard, CacheReconciliationReport,
+    EnvironmentCachePin, LeaseHolderKind, RustCacheStoreManager, StoreVersionsRecord,
+    RUST_CACHE_GOVERNANCE_SCHEMA_VERSION,
 };
 pub use rust_cache_wire::{RUST_CACHE_BACKEND_NAME, RUST_CACHE_SCHEMA_VERSION};
 pub use rust_deps::{

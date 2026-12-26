@@ -11,6 +11,7 @@ MitiBox is a standalone local Linux development environment service, Rust client
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
 - [`docs/rust-compiler-cache.md`](docs/rust-compiler-cache.md): Opt-in host-mediated read-only Rust compiler result cache (`mediated_rustc_v1`), `mbx` evaluation, trust/HMAC boundary, and test results.
 - [`docs/rust-warm-seeds.md`](docs/rust-warm-seeds.md): Opt-in versioned immutable trusted warm Cargo seeds, rootless CoW proof (`FICLONE` vs kernel `overlayfs` + overlay-aware `mitibox-quotafs`), validation matrix, and measured disk/compile results.
+- [`docs/rust-cache-storage.md`](docs/rust-cache-storage.md): Opt-in bounded Rust cache governance across dependency, compiler, and warm-seed stores (shared-block accounting, global/per-project budgets, reservations, active pin protection, disabling, and recovery).
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
 - [`profiles/rust-shell/`](profiles/rust-shell/): Opt-in reproducible offline Rust OCI profile (`Containerfile` and digest-pinned `build-local-profile.sh`).
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
@@ -119,7 +120,16 @@ mitibox service ws <env_id> --name web --path /ws --send 'hello-ws'
 printf 'payload' | mitibox service connect <env_id> --port 3001
 ```
 
-Every control-plane, inspect, HTTP, and WebSocket subcommand accepts `--json` for scripting and `--socket <path>` / `MITIBOX_SOCKET` to target a specific daemon socket. Run `mitibox --help`, `mitibox env --help`, `mitibox shell --help`, or `mitibox service --help` for full usage.
+Inspect and reclaim opt-in Rust cache storage safely (respects active pins and never deletes private source or retained environment data):
+
+```bash
+mitibox cache status
+mitibox cache cleanup --mode inactive-over-budget --dry-run
+mitibox cache cleanup --mode corrupt-and-incomplete
+mitibox cache status --offline --state-dir "$HOME/.local/share/mitibox"
+```
+
+Every control-plane, inspect, HTTP, and WebSocket subcommand accepts `--json` for scripting and `--socket <path>` / `MITIBOX_SOCKET` to target a specific daemon socket. Run `mitibox --help`, `mitibox env --help`, `mitibox shell --help`, `mitibox service --help`, or `mitibox cache --help` for full usage.
 
 ### Running Against the Fake Runtime (No Podman Required)
 
@@ -205,7 +215,9 @@ cargo test -p mitibox-daemon --test rust_offline_deps           # Opt-in offline
 cargo test -p mitibox-daemon --test rust_compiler_cache         # Opt-in mediated compiler cache capability and reporting
 cargo test -p mitibox-runtime --test rust_compiler_cache_host   # Real-Cargo host compiler cache reuse, isolation & rejection
 cargo test -p mitibox-daemon --test rust_warm_seeds             # Opt-in warm Cargo seed trust, policy, fallback, and refusal rules
-cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, errors
+cargo test -p mitibox-runtime --test rust_cache_storage         # Bounded Rust cache budgets, pins, concurrency, crash recovery, versions
+cargo test -p mitibox-daemon --test rust_cache_governance       # Local API cache status/cleanup, restart reconciliation, disabled stores
+cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, cache, errors
 cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check
 ```
 
