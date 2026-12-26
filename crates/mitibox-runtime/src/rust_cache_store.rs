@@ -3332,21 +3332,261 @@ impl RustCacheStoreManager {
         let (active_res, _) = self.scan_reservations(true);
         let (mut entries, _, _) = self.scan_all_entries(env_pins, true);
 
-        // Evict unpinned inactive entries in scope to free up to `desired` where possible.
-        if let Some(pid) = project_id {
-            if let Some(p_max) = budgets.project_budget_bytes(pid) {
-                let res_p: u64 = active_res
+        let res_p: u64 = project_id
+            .map(|pid| {
+                active_res
                     .iter()
                     .filter(|r| r.project_id.as_ref() == Some(pid))
                     .map(|r| r.reserved_bytes)
+                    .sum()
+            })
+            .unwrap_or(0);
+        let res_s: u64 = active_res
+            .iter()
+            .filter(|r| r.store == store)
+            .map(|r| r.reserved_bytes)
+            .sum();
+        let res_g: u64 = active_res.iter().map(|r| r.reserved_bytes).sum();
+
+        // Phase 1: Compute the exact cross-scope reservable `target` BEFORE deleting anything on
+        // disk. First clamp `target` by every configured scope ceiling minus active reservations,
+        // then simulate eviction in dry-run across project -> store -> global so:
+        //   (a) a looser scope (e.g. global) never evicts entries to chase headroom that a tighter
+        //       scope (e.g. per-project) cannot grant, and
+        //   (b) if pinned entries make `min_bytes` unreachable in any scope, we fail cleanly
+        //       without evicting unrelated entries.
+        let mut target = desired;
+        if let Some(pid) = project_id {
+            if let Some(p_max) = budgets.project_budget_bytes(pid) {
+                let ceil_p = p_max.saturating_sub(res_p);
+                if ceil_p < min_bytes {
+                    let used_p: u64 = entries
+                        .iter()
+                        .filter(|e| e.project_id.as_ref() == Some(pid))
+                        .map(|e| e.allocated_bytes)
+                        .sum();
+                    let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                        summarize_scope(&entries, |e| e.project_id.as_ref() == Some(pid));
+                    return Err(self.make_budget_exceeded_err(
+                        "project",
+                        store,
+                        project_id,
+                        min_bytes,
+                        used_p,
+                        res_p,
+                        p_max,
+                        pinned_bytes,
+                        pinned_count,
+                        reclaimable_bytes,
+                        "insufficient remaining per-project cache headroom for build",
+                    ));
+                }
+                target = target.min(ceil_p);
+            }
+        }
+        if let Some(s_max) = budgets.store_budget_bytes(store) {
+            let ceil_s = s_max.saturating_sub(res_s);
+            if ceil_s < min_bytes {
+                let used_s: u64 = entries
+                    .iter()
+                    .filter(|e| e.store == store)
+                    .map(|e| e.allocated_bytes)
                     .sum();
+                let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                    summarize_scope(&entries, |e| e.store == store);
+                return Err(self.make_budget_exceeded_err(
+                    "store",
+                    store,
+                    project_id,
+                    min_bytes,
+                    used_s,
+                    res_s,
+                    s_max,
+                    pinned_bytes,
+                    pinned_count,
+                    reclaimable_bytes,
+                    "insufficient remaining per-store cache headroom for build",
+                ));
+            }
+            target = target.min(ceil_s);
+        }
+        if let Some(g_max) = budgets.global_max_bytes {
+            let ceil_g = g_max.saturating_sub(res_g);
+            if ceil_g < min_bytes {
+                let used_g: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
+                let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                    summarize_scope(&entries, |_| true);
+                return Err(self.make_budget_exceeded_err(
+                    "global",
+                    store,
+                    project_id,
+                    min_bytes,
+                    used_g,
+                    res_g,
+                    g_max,
+                    pinned_bytes,
+                    pinned_count,
+                    reclaimable_bytes,
+                    "insufficient remaining global cache headroom for build",
+                ));
+            }
+            target = target.min(ceil_g);
+        }
+
+        let mut sim_entries = entries.clone();
+        let mut sim_planned = BTreeSet::new();
+        if let Some(pid) = project_id {
+            if let Some(p_max) = budgets.project_budget_bytes(pid) {
+                let used_p: u64 = sim_entries
+                    .iter()
+                    .filter(|e| e.project_id.as_ref() == Some(pid))
+                    .map(|e| e.allocated_bytes)
+                    .sum();
+                let needed = used_p
+                    .saturating_add(res_p)
+                    .saturating_add(target)
+                    .saturating_sub(p_max);
+                if needed > 0 {
+                    let _ = self.evict_to_free_tracking(
+                        &mut sim_entries,
+                        needed,
+                        |e| e.project_id.as_ref() == Some(pid),
+                        true,
+                        &mut sim_planned,
+                    );
+                }
+                let used_p_after: u64 = sim_entries
+                    .iter()
+                    .filter(|e| e.project_id.as_ref() == Some(pid))
+                    .map(|e| e.allocated_bytes)
+                    .sum();
+                let rem_p = p_max.saturating_sub(used_p_after.saturating_add(res_p));
+                if rem_p < min_bytes {
+                    let orig_used_p: u64 = entries
+                        .iter()
+                        .filter(|e| e.project_id.as_ref() == Some(pid))
+                        .map(|e| e.allocated_bytes)
+                        .sum();
+                    let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                        summarize_scope(&entries, |e| e.project_id.as_ref() == Some(pid));
+                    return Err(self.make_budget_exceeded_err(
+                        "project",
+                        store,
+                        project_id,
+                        min_bytes,
+                        orig_used_p,
+                        res_p,
+                        p_max,
+                        pinned_bytes,
+                        pinned_count,
+                        reclaimable_bytes,
+                        "insufficient remaining per-project cache headroom for build",
+                    ));
+                }
+                target = target.min(rem_p);
+            }
+        }
+        if let Some(s_max) = budgets.store_budget_bytes(store) {
+            let used_s: u64 = sim_entries
+                .iter()
+                .filter(|e| e.store == store)
+                .map(|e| e.allocated_bytes)
+                .sum();
+            let needed = used_s
+                .saturating_add(res_s)
+                .saturating_add(target)
+                .saturating_sub(s_max);
+            if needed > 0 {
+                let _ = self.evict_to_free_tracking(
+                    &mut sim_entries,
+                    needed,
+                    |e| e.store == store,
+                    true,
+                    &mut sim_planned,
+                );
+            }
+            let used_s_after: u64 = sim_entries
+                .iter()
+                .filter(|e| e.store == store)
+                .map(|e| e.allocated_bytes)
+                .sum();
+            let rem_s = s_max.saturating_sub(used_s_after.saturating_add(res_s));
+            if rem_s < min_bytes {
+                let orig_used_s: u64 = entries
+                    .iter()
+                    .filter(|e| e.store == store)
+                    .map(|e| e.allocated_bytes)
+                    .sum();
+                let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                    summarize_scope(&entries, |e| e.store == store);
+                return Err(self.make_budget_exceeded_err(
+                    "store",
+                    store,
+                    project_id,
+                    min_bytes,
+                    orig_used_s,
+                    res_s,
+                    s_max,
+                    pinned_bytes,
+                    pinned_count,
+                    reclaimable_bytes,
+                    "insufficient remaining per-store cache headroom for build",
+                ));
+            }
+            target = target.min(rem_s);
+        }
+        if let Some(g_max) = budgets.global_max_bytes {
+            let used_g: u64 = sim_entries.iter().map(|e| e.allocated_bytes).sum();
+            let needed = used_g
+                .saturating_add(res_g)
+                .saturating_add(target)
+                .saturating_sub(g_max);
+            if needed > 0 {
+                let _ = self.evict_to_free_tracking(
+                    &mut sim_entries,
+                    needed,
+                    |_| true,
+                    true,
+                    &mut sim_planned,
+                );
+            }
+            let used_g_after: u64 = sim_entries.iter().map(|e| e.allocated_bytes).sum();
+            let rem_g = g_max.saturating_sub(used_g_after.saturating_add(res_g));
+            if rem_g < min_bytes {
+                let orig_used_g: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
+                let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                    summarize_scope(&entries, |_| true);
+                return Err(self.make_budget_exceeded_err(
+                    "global",
+                    store,
+                    project_id,
+                    min_bytes,
+                    orig_used_g,
+                    res_g,
+                    g_max,
+                    pinned_bytes,
+                    pinned_count,
+                    reclaimable_bytes,
+                    "insufficient remaining global cache headroom for build",
+                ));
+            }
+            target = target.min(rem_g);
+        }
+
+        // Phase 2: Perform real eviction ONLY up to the cross-scope achievable `target`,
+        // tightening `target` after each scope in case a concurrent entry lock reduced
+        // actual reclamation.
+        if let Some(pid) = project_id {
+            if let Some(p_max) = budgets.project_budget_bytes(pid) {
                 let used_p: u64 = entries
                     .iter()
                     .filter(|e| e.project_id.as_ref() == Some(pid))
                     .map(|e| e.allocated_bytes)
                     .sum();
-                let want = desired.min(p_max);
-                let needed = used_p.saturating_add(res_p).saturating_add(want).saturating_sub(p_max);
+                let needed = used_p
+                    .saturating_add(res_p)
+                    .saturating_add(target)
+                    .saturating_sub(p_max);
                 if needed > 0 {
                     let _ = self.evict_to_free(
                         &mut entries,
@@ -3355,47 +3595,54 @@ impl RustCacheStoreManager {
                         false,
                     );
                 }
+                let used_p_after: u64 = entries
+                    .iter()
+                    .filter(|e| e.project_id.as_ref() == Some(pid))
+                    .map(|e| e.allocated_bytes)
+                    .sum();
+                target = target.min(p_max.saturating_sub(used_p_after.saturating_add(res_p)));
             }
         }
         if let Some(s_max) = budgets.store_budget_bytes(store) {
-            let res_s: u64 = active_res
-                .iter()
-                .filter(|r| r.store == store)
-                .map(|r| r.reserved_bytes)
-                .sum();
             let used_s: u64 = entries
                 .iter()
                 .filter(|e| e.store == store)
                 .map(|e| e.allocated_bytes)
                 .sum();
-            let want = desired.min(s_max);
-            let needed = used_s.saturating_add(res_s).saturating_add(want).saturating_sub(s_max);
+            let needed = used_s
+                .saturating_add(res_s)
+                .saturating_add(target)
+                .saturating_sub(s_max);
             if needed > 0 {
                 let _ = self.evict_to_free(&mut entries, needed, |e| e.store == store, false);
             }
+            let used_s_after: u64 = entries
+                .iter()
+                .filter(|e| e.store == store)
+                .map(|e| e.allocated_bytes)
+                .sum();
+            target = target.min(s_max.saturating_sub(used_s_after.saturating_add(res_s)));
         }
         if let Some(g_max) = budgets.global_max_bytes {
-            let res_g: u64 = active_res.iter().map(|r| r.reserved_bytes).sum();
             let used_g: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
-            let want = desired.min(g_max);
-            let needed = used_g.saturating_add(res_g).saturating_add(want).saturating_sub(g_max);
+            let needed = used_g
+                .saturating_add(res_g)
+                .saturating_add(target)
+                .saturating_sub(g_max);
             if needed > 0 {
                 let _ = self.evict_to_free(&mut entries, needed, |_| true, false);
             }
+            let used_g_after: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
+            target = target.min(g_max.saturating_sub(used_g_after.saturating_add(res_g)));
         }
 
         let live_keys = Self::collect_live_lru_keys(&entries);
         let _ = self.reap_abandoned_governance_metadata(&gov_lock, Some(&live_keys));
 
         // Compute exact available headroom across all configured scopes.
-        let mut avail = desired;
+        let mut avail = target;
         if let Some(pid) = project_id {
             if let Some(p_max) = budgets.project_budget_bytes(pid) {
-                let res_p: u64 = active_res
-                    .iter()
-                    .filter(|r| r.project_id.as_ref() == Some(pid))
-                    .map(|r| r.reserved_bytes)
-                    .sum();
                 let used_p: u64 = entries
                     .iter()
                     .filter(|e| e.project_id.as_ref() == Some(pid))
@@ -3423,11 +3670,6 @@ impl RustCacheStoreManager {
             }
         }
         if let Some(s_max) = budgets.store_budget_bytes(store) {
-            let res_s: u64 = active_res
-                .iter()
-                .filter(|r| r.store == store)
-                .map(|r| r.reserved_bytes)
-                .sum();
             let used_s: u64 = entries
                 .iter()
                 .filter(|e| e.store == store)
@@ -3454,7 +3696,6 @@ impl RustCacheStoreManager {
             avail = avail.min(rem);
         }
         if let Some(g_max) = budgets.global_max_bytes {
-            let res_g: u64 = active_res.iter().map(|r| r.reserved_bytes).sum();
             let used_g: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
             let rem = g_max.saturating_sub(used_g.saturating_add(res_g));
             if rem < min_bytes {

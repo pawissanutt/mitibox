@@ -18,7 +18,8 @@ use mitibox_runtime::rust_cache_wire::{
     sha256_hex, WireArtifactPayload, RUST_CACHE_SCHEMA_VERSION,
 };
 use mitibox_runtime::{
-    remove_readonly_tree, CacheNamespaceScope, CompilerCacheBackend, EnvironmentCachePin,
+    break_internal_target_hardlinks_with_budget, measure_disk_allocation, remove_readonly_tree,
+    try_reuse_existing_warm_seed, CacheNamespaceScope, CompilerCacheBackend, EnvironmentCachePin,
     FetchResult, LeaseHolderKind, MediatedRustcCacheBackend, RustCacheStoreManager,
     RustDepBundleManifest, RustToolchainRecord, RustWarmSeedManifest, StoreActionInput,
     StoreVersionsRecord, TrustedProducerContext, RUST_DEP_BUNDLE_SCHEMA_VERSION,
@@ -2088,5 +2089,253 @@ fn unreadable_ownership_pins_older_version_seeds_authenticated_scope_lock_gc_and
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::ResourceLimitExceeded);
         drop(res);
+    }
+}
+
+#[test]
+fn warm_seed_cross_scope_reservation_reuse_protection_and_hardlink_budget() {
+    // 1. Cross-scope `reserve_up_to_budget`: with 1 MiB global limit, 32 KiB per-project limit,
+    //    and 16 KiB existing seed in another project, requesting 512 MiB desired for `proj-small`
+    //    MUST grant 32 KiB WITHOUT evicting `other-project`'s 16 KiB seed (1,008 KiB already free).
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let mgr = RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(1024 * 1024),
+                default_per_project_max_bytes: Some(32 * 1024),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap();
+        let other_seed = write_fake_warm_seed(
+            &state,
+            "rseed_71111111111111111111111111111111",
+            "other-project",
+            RUST_WARM_SEED_SCHEMA_VERSION,
+            8192,
+        );
+        assert!(other_seed.exists());
+
+        let proj_small = ProjectId::parse("proj-small").unwrap();
+        let res = mgr
+            .reserve_up_to_budget(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj_small),
+                8 * 1024,
+                512 * 1024 * 1024,
+                "warm_seed_build_quota",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res.reserved_bytes(), 32 * 1024);
+        assert!(
+            other_seed.exists(),
+            "global eviction must NOT remove another project's seed when project ceiling already caps reservation"
+        );
+        drop(res);
+
+        // Also verify impossible per-project headroom (due to a pinned entry) fails cleanly
+        // without evicting unrelated entries in other projects!
+        let pinned_seed_id = "rseed_72222222222222222222222222222222";
+        let pinned_seed = write_fake_warm_seed(
+            &state,
+            pinned_seed_id,
+            "proj-pinned",
+            RUST_WARM_SEED_SCHEMA_VERSION,
+            20 * 1024,
+        );
+        let _pin = mgr
+            .acquire_lease(
+                RustCacheStoreKind::WarmSeeds,
+                pinned_seed_id,
+                LeaseHolderKind::ActiveReader,
+                "proj-pinned",
+            )
+            .unwrap();
+        let proj_pinned = ProjectId::parse("proj-pinned").unwrap();
+        let err = mgr
+            .reserve_up_to_budget(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj_pinned),
+                16 * 1024,
+                512 * 1024 * 1024,
+                "warm_seed_build_quota",
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceLimitExceeded);
+        assert!(pinned_seed.exists());
+        assert!(
+            other_seed.exists(),
+            "impossible project reservation must not evict other projects' entries"
+        );
+    }
+
+    // 2. Existing reusable seed check & lease protection before requesting build quota.
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let proj = ProjectId::parse("warm-project").unwrap();
+        let boundary = TrustBoundaryId::parse("local-trusted").unwrap();
+        let mgr = RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(1024 * 1024),
+                default_per_project_max_bytes: Some(1024 * 1024),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap();
+        let seed_id_str = "rseed_73333333333333333333333333333333";
+        let seed_dir = write_fake_warm_seed(
+            &state,
+            seed_id_str,
+            "warm-project",
+            RUST_WARM_SEED_SCHEMA_VERSION,
+            8192,
+        );
+        let seed_id = RustWarmSeedId::parse(seed_id_str).unwrap();
+        let seed_alloc = measure_disk_allocation(&seed_dir).unwrap().allocated_bytes;
+
+        let reused =
+            try_reuse_existing_warm_seed(&state, &mgr, &seed_id, &proj, &boundary).unwrap();
+        let (manifest, reused_dir, reuse_lease) = reused.expect("valid seed must be reused");
+        assert_eq!(manifest.seed_id, seed_id);
+        assert_eq!(reused_dir, seed_dir);
+        assert!(seed_dir.exists());
+
+        // While the reuse lease is active, even a concurrent full-budget reservation must NOT
+        // evict the reused seed; it can only claim the remaining headroom.
+        let concurrent_res = mgr
+            .reserve_up_to_budget(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj),
+                32 * 1024,
+                512 * 1024 * 1024,
+                "warm_seed_build_quota",
+                &[],
+            )
+            .unwrap();
+        assert!(seed_dir.exists(), "active reuse lease must protect existing seed");
+        assert_eq!(
+            concurrent_res.reserved_bytes(),
+            (1024 * 1024u64).saturating_sub(seed_alloc)
+        );
+        drop(concurrent_res);
+        drop(reuse_lease);
+    }
+
+    // 3. Hardlink-breaking during warm-seed sealing MUST reserve the additional blocks BEFORE
+    //    copying any extra link (reproducing the 700 KiB Cargo binary + hardlink case).
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let proj = ProjectId::parse("hardlink-project").unwrap();
+        let mgr_1m = RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(1024 * 1024),
+                default_per_project_max_bytes: Some(1024 * 1024),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap();
+
+        let pre_res = mgr_1m
+            .reserve_up_to_budget(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj),
+                32 * 1024,
+                512 * 1024 * 1024,
+                "warm_seed_build_quota",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(pre_res.reserved_bytes(), 1024 * 1024);
+
+        let build_name = ".build-hardlink-fixture";
+        let build_root = state.join("rust-warm-seeds/seeds").join(build_name);
+        let backing = build_root.join("backing");
+        let tgt = backing.join("data/cargo-target");
+        fs::create_dir_all(tgt.join("debug/deps")).unwrap();
+        fs::create_dir_all(backing.join("project")).unwrap();
+        fs::write(backing.join("project/Cargo.toml"), b"[package]\n").unwrap();
+        let bin_a = tgt.join("debug/deps/app-abcd");
+        let bin_b = tgt.join("debug/app");
+        fs::write(&bin_a, vec![0x44u8; 700 * 1024]).unwrap();
+        fs::hard_link(&bin_a, &bin_b).unwrap();
+
+        let alloc_before = measure_disk_allocation(&build_root).unwrap().allocated_bytes;
+        assert!(alloc_before <= 1024 * 1024);
+        assert_eq!(fs::symlink_metadata(&bin_a).unwrap().nlink(), 2);
+
+        // Under 1 MiB budget, breaking the 700 KiB hardlink would expand to ~1.4 MiB -> MUST
+        // refuse BEFORE writing a single extra copy!
+        let mut res_opt = Some(pre_res);
+        let err = break_internal_target_hardlinks_with_budget(
+            &tgt,
+            &build_root,
+            &mgr_1m,
+            &proj,
+            Some(build_name),
+            &mut res_opt,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceLimitExceeded);
+        let alloc_after_refusal = measure_disk_allocation(&build_root).unwrap().allocated_bytes;
+        assert_eq!(
+            alloc_after_refusal, alloc_before,
+            "hardlink-break refusal must NOT copy any bytes before budget reservation succeeds"
+        );
+        assert!(alloc_after_refusal <= 1024 * 1024);
+        assert_eq!(fs::symlink_metadata(&bin_a).unwrap().nlink(), 2);
+
+        // Under a 2 MiB budget, re-reserving succeeds BEFORE copying and both files become
+        // independent (`nlink == 1`) strictly within the updated reservation!
+        let mgr_2m = RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(2 * 1024 * 1024),
+                default_per_project_max_bytes: Some(2 * 1024 * 1024),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap();
+        let initial_1m = mgr_2m
+            .reserve_budget_excluding(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj),
+                1024 * 1024,
+                "warm_seed_build_quota",
+                &[],
+                Some(build_name),
+            )
+            .unwrap();
+        let mut res_2m = Some(initial_1m);
+        break_internal_target_hardlinks_with_budget(
+            &tgt,
+            &build_root,
+            &mgr_2m,
+            &proj,
+            Some(build_name),
+            &mut res_2m,
+        )
+        .unwrap();
+        let alloc_after_ok = measure_disk_allocation(&build_root).unwrap().allocated_bytes;
+        let updated_res = res_2m.expect("updated reservation must be held after hardlink break");
+        assert!(
+            updated_res.reserved_bytes() >= alloc_after_ok,
+            "reservation ({}) must cover actual post-break allocation ({})",
+            updated_res.reserved_bytes(),
+            alloc_after_ok
+        );
+        assert!(alloc_after_ok <= 2 * 1024 * 1024);
+        assert_eq!(fs::symlink_metadata(&bin_a).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&bin_b).unwrap().nlink(), 1);
+        assert_ne!(
+            fs::symlink_metadata(&bin_a).unwrap().ino(),
+            fs::symlink_metadata(&bin_b).unwrap().ino()
+        );
+        drop(updated_res);
+        remove_readonly_tree(&build_root).unwrap();
     }
 }

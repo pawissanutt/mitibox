@@ -74,13 +74,13 @@ pub use rust_deps::{
     CONTAINER_RUST_VENDOR_DIR, CONTAINER_RUST_WORKSPACE_DIR, RUST_DEP_BUNDLE_SCHEMA_VERSION,
 };
 pub use rust_warm_seed::{
-    apply_snapshot_diff_to_workspace, build_rust_warm_seed, cloned_warm_seed_report,
-    execute_overlay_staging_plan, fallback_warm_seed_report, inspect_rust_warm_seed,
-    list_rust_warm_seeds, read_overlay_file, verify_rust_warm_seed_for_clone,
-    verify_rust_warm_seed_integrity, warm_seed_dir_path, BuildRustWarmSeedRequest,
-    BuiltRustWarmSeed, OverlayStagingPlan, RustWarmSeedManifest, SeedWorkspaceEntry,
-    SeedWorkspaceEntryKind, VerifiedWarmSeed, WarmSeedValidationOutcome, WorkspaceDiffStats,
-    RUST_WARM_SEED_SCHEMA_VERSION,
+    apply_snapshot_diff_to_workspace, break_internal_target_hardlinks_with_budget,
+    build_rust_warm_seed, cloned_warm_seed_report, execute_overlay_staging_plan,
+    fallback_warm_seed_report, inspect_rust_warm_seed, list_rust_warm_seeds, read_overlay_file,
+    try_reuse_existing_warm_seed, verify_rust_warm_seed_for_clone, verify_rust_warm_seed_integrity,
+    warm_seed_dir_path, BuildRustWarmSeedRequest, BuiltRustWarmSeed, OverlayStagingPlan,
+    RustWarmSeedManifest, SeedWorkspaceEntry, SeedWorkspaceEntryKind, VerifiedWarmSeed,
+    WarmSeedValidationOutcome, WorkspaceDiffStats, RUST_WARM_SEED_SCHEMA_VERSION,
 };
 pub use snapshot::{
     compute_snapshot_digest, extract_validated_ustar_snapshot, pack_directory_snapshot,

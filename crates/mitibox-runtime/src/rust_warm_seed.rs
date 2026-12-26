@@ -43,7 +43,9 @@ use crate::podman::{
     WritableBudgetSplit,
 };
 use crate::quotafs::{mount_kernel_overlay, unmount_overlay_path};
-use crate::rust_cache_store::{LeaseHolderKind, RustCacheStoreManager};
+use crate::rust_cache_store::{
+    BudgetReservationGuard, CacheLeaseGuard, LeaseHolderKind, RustCacheStoreManager,
+};
 use crate::rust_deps::{
     copy_sanitized_project, current_euid, parse_cargo_json_build_report,
     probe_rust_image_toolchain, read_file_nofollow, remove_readonly_tree, sha256_hex,
@@ -637,14 +639,124 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         format!("warm_seed_build:{}", req.project_id),
     )?;
     let split = WritableBudgetSplit::from_total_mib(req.resources.writable_disk_mib)?;
+    let resolved_image_id = resolve_local_pinned_image(&req.podman_bin, &req.image)?;
+    let image_tc = probe_rust_image_toolchain(&req.podman_bin, &resolved_image_id)?;
+    let tc_record = image_tc.to_record(Some(&req.build_settings.target))?;
+    let default_target = image_tc.default_target()?.to_string();
+
+    let canonical_settings = req.build_settings.canonicalized();
+    let settings_sha256 = canonical_settings.canonical_sha256();
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+
+    // Sanitize and pack the base workspace in a private temporary directory OUTSIDE `seeds_dir`
+    // so we can derive `seed_id`, verify dependencies, and reuse an existing published seed
+    // BEFORE consuming shared cache space or requesting build-quota eviction!
+    let temp_src_dir = std::env::temp_dir().join(format!(
+        "mitibox-seed-src-{pid}-{nanos}-{}",
+        generate_random_hex_16()
+    ));
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = remove_readonly_tree(&self.0);
+            }
+        }
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temp_src_dir)
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("failed to create private temp dir for seed source packing: {e}"),
+            )
+        })?;
+    let _ = fs::set_permissions(&temp_src_dir, fs::Permissions::from_mode(0o700));
+    let temp_src_guard = TempDirGuard(temp_src_dir.clone());
+
+    copy_sanitized_project(&req.base_source_dir, &temp_src_dir)?;
+    let (base_archive, validated_base) =
+        pack_directory_snapshot(&temp_src_dir, &req.snapshot_limits)?;
+    let lock_bytes = read_file_nofollow(&temp_src_dir.join("Cargo.lock")).map_err(|_| {
+        ApiError::new(
+            ErrorCode::InvalidRequest,
+            "base source is missing Cargo.lock; warm seeds require a locked dependency graph",
+        )
+        .with_detail("reason", "missing_offline_rust_inputs")
+    })?;
+    drop(temp_src_guard);
+
+    let base_snapshot_digest = validated_base.digest.clone();
+    let lock_str = std::str::from_utf8(&lock_bytes).map_err(|_| {
+        ApiError::new(ErrorCode::InvalidRequest, "Cargo.lock is not valid UTF-8")
+    })?;
+    let lockfile_sha256 = SnapshotDigest::from_bytes(&lock_bytes);
+
+    let rust_cfg_for_deps = RustEnvironmentConfig {
+        project_id: req.project_id.clone(),
+        trust_boundary: req.trust_boundary.clone(),
+        dep_bundle_id: Some(req.dep_bundle_id.clone()),
+        toolchain: Some(tc_record.toolchain.clone()),
+        target: Some(tc_record.target.clone()),
+        compiler_cache: RustCompilerCacheMode::Off,
+        warm_seed: None,
+    };
+    let verified_deps = verify_rust_dep_bundle(
+        &req.state_dir,
+        &req.policy,
+        req.image.digest(),
+        &image_tc,
+        &rust_cfg_for_deps,
+        lock_str,
+    )?;
+
+    let seed_id = derive_seed_id(
+        &req.project_id,
+        &req.trust_boundary,
+        &base_snapshot_digest,
+        &req.dep_bundle_id,
+        req.image.digest(),
+        &tc_record,
+        &settings_sha256,
+    );
+    let final_seed_dir = seeds_dir.join(seed_id.as_str());
+
+    // Check and protect an already reusable published seed BEFORE reserving build quota so a
+    // repeat build never evicts its own cache hit!
+    if let Some((existing_manifest, reused_dir, _reuse_lease)) = try_reuse_existing_warm_seed(
+        &req.state_dir,
+        &store_mgr,
+        &seed_id,
+        &req.project_id,
+        &req.trust_boundary,
+    )? {
+        return Ok(BuiltRustWarmSeed {
+            manifest: existing_manifest,
+            seed_dir: reused_dir,
+            reused_existing: true,
+            build_report: RustCompilerReuseReport::disabled(),
+        });
+    }
+
+    let quotafs_bin = locate_quotafs_bin(req.quotafs_bin.as_deref())?;
 
     // Bound ACTUAL in-progress warm-seed build output BEFORE creating `build_root` inside
     // `seeds_dir`: reserve up to `split.persistent_bytes() + manifest_headroom` strictly within
     // remaining shared cache headroom, and cap `mitibox-quotafs` by that reserved byte budget!
-    let base_est = measure_disk_allocation(&req.base_source_dir)
-        .map(|a| a.allocated_bytes)
-        .unwrap_or(4096)
-        .max(4096);
+    let base_est: u64 = validated_base
+        .entries
+        .iter()
+        .map(|e| match e.kind {
+            SnapshotEntryKind::File { size } => size.div_ceil(4096).max(1).saturating_mul(4096),
+            SnapshotEntryKind::Directory | SnapshotEntryKind::RelativeSymlink { .. } => 4096,
+        })
+        .fold(4096u64, |acc, v| acc.saturating_add(v));
     const MANIFEST_HEADROOM_BYTES: u64 = 64 * 1024;
     let min_build_bytes = base_est.saturating_add(16 * 1024);
     let desired_build_bytes = split
@@ -674,20 +786,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     let effective_build_quota_bytes = split
         .persistent_bytes()
         .min(reserved_for_build.saturating_sub(manifest_reserve));
-    let quotafs_bin = locate_quotafs_bin(req.quotafs_bin.as_deref())?;
-    let resolved_image_id = resolve_local_pinned_image(&req.podman_bin, &req.image)?;
-    let image_tc = probe_rust_image_toolchain(&req.podman_bin, &resolved_image_id)?;
-    let tc_record = image_tc.to_record(Some(&req.build_settings.target))?;
-    let default_target = image_tc.default_target()?.to_string();
 
-    let canonical_settings = req.build_settings.canonicalized();
-    let settings_sha256 = canonical_settings.canonical_sha256();
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id();
     let build_name = format!(".build-{pid}-{nanos}");
     let stage_name = format!(".stage-{pid}-{nanos}");
     let build_root = seeds_dir.join(&build_name);
@@ -747,7 +846,6 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     let home_dir = backing_dir.join("home");
     let data_dir = backing_dir.join(DATA_SUBDIR);
     let mnt_dir = build_root.join("mnt");
-    let sanitized_src = build_root.join("sanitized-src");
     let pid_file = build_root.join(QUOTAFS_META_FILE);
 
     for (d, mode) in [
@@ -759,7 +857,6 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         (&data_dir, 0o700),
         (&data_dir.join(TARGET_SUBDIR), 0o700),
         (&mnt_dir, 0o700),
-        (&sanitized_src, 0o700),
     ] {
         fs::DirBuilder::new()
             .mode(mode)
@@ -768,77 +865,12 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         let _ = fs::set_permissions(d, fs::Permissions::from_mode(mode));
     }
 
-    copy_sanitized_project(&req.base_source_dir, &sanitized_src)?;
-    let (base_archive, validated_base) =
-        pack_directory_snapshot(&sanitized_src, &req.snapshot_limits)?;
-    let _ = remove_readonly_tree(&sanitized_src);
-    let base_snapshot_digest = validated_base.digest.clone();
-
     extract_validated_ustar_snapshot(
         &base_archive,
         &base_snapshot_digest,
         &req.snapshot_limits,
         &project_dir,
     )?;
-
-    let lock_bytes = read_file_nofollow(&project_dir.join("Cargo.lock")).map_err(|_| {
-        ApiError::new(
-            ErrorCode::InvalidRequest,
-            "base source is missing Cargo.lock; warm seeds require a locked dependency graph",
-        )
-        .with_detail("reason", "missing_offline_rust_inputs")
-    })?;
-    let lock_str = std::str::from_utf8(&lock_bytes).map_err(|_| {
-        ApiError::new(ErrorCode::InvalidRequest, "Cargo.lock is not valid UTF-8")
-    })?;
-    let lockfile_sha256 = SnapshotDigest::from_bytes(&lock_bytes);
-
-    let rust_cfg_for_deps = RustEnvironmentConfig {
-        project_id: req.project_id.clone(),
-        trust_boundary: req.trust_boundary.clone(),
-        dep_bundle_id: Some(req.dep_bundle_id.clone()),
-        toolchain: Some(tc_record.toolchain.clone()),
-        target: Some(tc_record.target.clone()),
-        compiler_cache: RustCompilerCacheMode::Off,
-        warm_seed: None,
-    };
-    let verified_deps = verify_rust_dep_bundle(
-        &req.state_dir,
-        &req.policy,
-        req.image.digest(),
-        &image_tc,
-        &rust_cfg_for_deps,
-        lock_str,
-    )?;
-
-    let seed_id = derive_seed_id(
-        &req.project_id,
-        &req.trust_boundary,
-        &base_snapshot_digest,
-        &req.dep_bundle_id,
-        req.image.digest(),
-        &tc_record,
-        &settings_sha256,
-    );
-    let final_seed_dir = seeds_dir.join(seed_id.as_str());
-    if final_seed_dir.exists() {
-        let (_, existing_manifest) = verify_rust_warm_seed_integrity(&req.state_dir, &seed_id)?;
-        if existing_manifest.project_id != req.project_id
-            || existing_manifest.trust_boundary != req.trust_boundary
-        {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                "existing warm seed belongs to another project or trust boundary",
-            )
-            .with_detail("reason", "project_or_trust_boundary_denied"));
-        }
-        return Ok(BuiltRustWarmSeed {
-            manifest: existing_manifest,
-            seed_dir: final_seed_dir,
-            reused_existing: true,
-            build_report: RustCompilerReuseReport::disabled(),
-        });
-    }
 
     spawn_quotafs_persistent(
         &req.podman_bin,
@@ -969,7 +1001,11 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     }
     let build_report = parse_cargo_json_build_report(&String::from_utf8_lossy(&build_out.stdout));
 
-    // Discard `backing/home` completely (never store secret-bearing or mutable Cargo homes).
+    // Discard `backing/home` completely right after build teardown (never store secret-bearing or
+    // mutable Cargo homes, and release its blocks before measuring hardlink expansion).
+    if home_dir.exists() {
+        let _ = remove_readonly_tree(&home_dir);
+    }
     // Verify `backing/data` contains ONLY `cargo-target` (no unrelated service state).
     let data_entries: Vec<_> = fs::read_dir(&data_dir)
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("read data dir failed: {e}")))?
@@ -992,8 +1028,16 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     }
 
     // Break legitimate Cargo-internal hardlinks (e.g. target/debug/deps/<bin>-<hash> <->
-    // target/debug/<bin>) while rejecting any external hardlink escaping `target_dir`.
-    break_internal_target_hardlinks(&target_dir)?;
+    // target/debug/<bin>) while rejecting any external hardlink escaping `target_dir`, AND
+    // reserving the additional disk blocks required BEFORE copying any extra link!
+    break_internal_target_hardlinks_with_budget(
+        &target_dir,
+        &build_root,
+        &store_mgr,
+        &req.project_id,
+        Some(&build_name),
+        &mut pre_reservation,
+    )?;
 
     // Verify clean build did not mutate the pinned base workspace files.
     let proj_audit = hash_and_audit_seed_tree(&project_dir, "project", true)?;
@@ -1185,17 +1229,122 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
     })
 }
 
-fn break_internal_target_hardlinks(target_root: &Path) -> Result<(), ApiError> {
+/// Check for and protect an already published warm seed before requesting build quota.
+///
+/// Acquires an `ActiveReader` lease on `seed_id` before verifying integrity and ownership so a
+/// concurrent cleanup or reservation cannot evict the seed while it is validated for reuse.
+pub fn try_reuse_existing_warm_seed(
+    state_dir: &Path,
+    store_mgr: &RustCacheStoreManager,
+    seed_id: &RustWarmSeedId,
+    project_id: &ProjectId,
+    trust_boundary: &TrustBoundaryId,
+) -> Result<Option<(RustWarmSeedManifest, PathBuf, CacheLeaseGuard)>, ApiError> {
+    let final_seed_dir = warm_seed_dir_path(state_dir, seed_id);
+    if !final_seed_dir.exists() {
+        return Ok(None);
+    }
+    let lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::WarmSeeds,
+        seed_id.as_str(),
+        LeaseHolderKind::ActiveReader,
+        format!("warm_seed_reuse:{project_id}"),
+    )?;
+    if !final_seed_dir.exists() {
+        return Ok(None);
+    }
+    let (_, existing_manifest) = verify_rust_warm_seed_integrity(state_dir, seed_id)?;
+    if existing_manifest.project_id != *project_id
+        || existing_manifest.trust_boundary != *trust_boundary
+    {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "existing warm seed belongs to another project or trust boundary",
+        )
+        .with_detail("reason", "project_or_trust_boundary_denied"));
+    }
+    store_mgr.touch_entry(RustCacheStoreKind::WarmSeeds, seed_id.as_str());
+    Ok(Some((existing_manifest, final_seed_dir, lease)))
+}
+
+/// Break legitimate Cargo-internal hardlinks inside `target_root` while reserving the additional
+/// disk blocks required for independent copies BEFORE writing any extra file onto disk.
+///
+/// If the projected allocation of `accounting_root` after turning extra links into independent
+/// files exceeds the currently held `reservation`, `reservation` is replaced with a fresh budget
+/// reservation for the projected total (excluding `excluded_entry_name`, whose existing blocks are
+/// already counted inside `accounting_root`). On budget refusal, no copies are written.
+pub fn break_internal_target_hardlinks_with_budget(
+    target_root: &Path,
+    accounting_root: &Path,
+    store_mgr: &RustCacheStoreManager,
+    project_id: &ProjectId,
+    excluded_entry_name: Option<&str>,
+    reservation: &mut Option<BudgetReservationGuard>,
+) -> Result<(), ApiError> {
     let mut inode_paths: BTreeMap<(u64, u64), (u64, Vec<PathBuf>)> = BTreeMap::new();
     collect_target_hardlinks(target_root, &mut inode_paths)?;
 
-    for ((_dev, _ino), (nlink, paths)) in inode_paths {
-        if nlink as usize != paths.len() {
+    if inode_paths.is_empty() {
+        return Ok(());
+    }
+
+    // Validate all hardlinks stay strictly inside `target_root` and calculate the exact extra
+    // allocated bytes needed before modifying any file on disk.
+    let mut extra_alloc_bytes: u64 = 0;
+    for ((_dev, _ino), (nlink, paths)) in &inode_paths {
+        if *nlink as usize != paths.len() {
             return Err(corrupt_seed_err(format!(
                 "hardlink escaping seed target directory detected (nlink={nlink}, internal_refs={})",
                 paths.len()
             )));
         }
+        if paths.len() > 1 {
+            let meta = fs::symlink_metadata(&paths[0]).map_err(|e| {
+                corrupt_seed_err(format!("failed to stat hardlinked target file: {e}"))
+            })?;
+            let blk_size = (meta.blksize() as u64).max(4096);
+            let blocks_bytes = meta.blocks().saturating_mul(512);
+            let logical_rounded = meta.len().div_ceil(blk_size).saturating_mul(blk_size);
+            let per_copy_alloc = blocks_bytes.max(logical_rounded);
+            let extra_copies = (paths.len() - 1) as u64;
+            extra_alloc_bytes =
+                extra_alloc_bytes.saturating_add(per_copy_alloc.saturating_mul(extra_copies));
+        }
+    }
+
+    if extra_alloc_bytes > 0 {
+        let current_alloc = measure_disk_allocation(accounting_root)?.allocated_bytes;
+        let projected_total = current_alloc.saturating_add(extra_alloc_bytes);
+        let already_covered = reservation
+            .as_ref()
+            .map(|r| projected_total <= r.reserved_bytes())
+            .unwrap_or(false);
+        if !already_covered {
+            drop(reservation.take());
+            match store_mgr.reserve_budget_excluding(
+                RustCacheStoreKind::WarmSeeds,
+                Some(project_id),
+                projected_total,
+                "warm_seed_hardlink_break",
+                &[],
+                excluded_entry_name,
+            ) {
+                Ok(new_res) => {
+                    *reservation = Some(new_res);
+                }
+                Err(err) => {
+                    if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled")
+                    {
+                        store_mgr.record_budget_refusal("cache_budget_exceeded");
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    for ((_dev, _ino), (_nlink, paths)) in inode_paths {
         // Keep the first occurrence as-is and replace each remaining hardlinked path atomically
         // with an independent copy preserving sanitized mode and exact nanosecond mtime.
         for dup_path in paths.into_iter().skip(1) {
