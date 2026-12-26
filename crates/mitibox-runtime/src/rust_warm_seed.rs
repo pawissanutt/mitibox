@@ -636,16 +636,26 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         LeaseHolderKind::ActiveReader,
         format!("warm_seed_build:{}", req.project_id),
     )?;
-    // Bound in-progress warm-seed build BEFORE consuming shared store space under `seeds_dir`.
+    let split = WritableBudgetSplit::from_total_mib(req.resources.writable_disk_mib)?;
+
+    // Bound ACTUAL in-progress warm-seed build output BEFORE creating `build_root` inside
+    // `seeds_dir`: reserve up to `split.persistent_bytes() + manifest_headroom` strictly within
+    // remaining shared cache headroom, and cap `mitibox-quotafs` by that reserved byte budget!
     let base_est = measure_disk_allocation(&req.base_source_dir)
         .map(|a| a.allocated_bytes)
         .unwrap_or(4096)
         .max(4096);
-    let mut pre_reservation = match store_mgr.reserve_budget(
+    const MANIFEST_HEADROOM_BYTES: u64 = 64 * 1024;
+    let min_build_bytes = base_est.saturating_add(16 * 1024);
+    let desired_build_bytes = split
+        .persistent_bytes()
+        .saturating_add(MANIFEST_HEADROOM_BYTES);
+    let mut pre_reservation = match store_mgr.reserve_up_to_budget(
         RustCacheStoreKind::WarmSeeds,
         Some(&req.project_id),
-        base_est,
-        "warm_seed_stage",
+        min_build_bytes,
+        desired_build_bytes,
+        "warm_seed_build_quota",
         &[],
     ) {
         Ok(r) => Some(r),
@@ -656,6 +666,14 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
             return Err(err);
         }
     };
+    let reserved_for_build = pre_reservation
+        .as_ref()
+        .map(|r| r.reserved_bytes())
+        .unwrap_or(0);
+    let manifest_reserve = MANIFEST_HEADROOM_BYTES.min(reserved_for_build / 2).max(4096);
+    let effective_build_quota_bytes = split
+        .persistent_bytes()
+        .min(reserved_for_build.saturating_sub(manifest_reserve));
     let quotafs_bin = locate_quotafs_bin(req.quotafs_bin.as_deref())?;
     let resolved_image_id = resolve_local_pinned_image(&req.podman_bin, &req.image)?;
     let image_tc = probe_rust_image_toolchain(&req.podman_bin, &resolved_image_id)?;
@@ -664,7 +682,6 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
 
     let canonical_settings = req.build_settings.canonicalized();
     let settings_sha256 = canonical_settings.canonical_sha256();
-    let split = WritableBudgetSplit::from_total_mib(req.resources.writable_disk_mib)?;
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -829,7 +846,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         &backing_dir,
         &mnt_dir,
         &pid_file,
-        split.persistent_bytes(),
+        effective_build_quota_bytes,
         None,
     )?;
 
@@ -1051,6 +1068,47 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
             format!("failed to encode seed manifest: {e}"),
         )
     })?;
+
+    // Tear down temporary build workspace BEFORE reserving the final sealed seed + manifest and
+    // BEFORE writing `seed.manifest.json` onto disk so shared budgets are never exceeded even
+    // transiently during final staging.
+    if build_root.exists() {
+        let _ = shutdown_quotafs_for_env(&req.podman_bin, &build_root);
+        let _ = remove_readonly_tree(&build_root);
+    }
+    drop(_build_lease);
+    drop(pre_reservation.take());
+
+    let payload_stage_alloc = measure_disk_allocation(&stage_root)?.allocated_bytes;
+    let manifest_alloc = (manifest_bytes.len() as u64)
+        .div_ceil(4096)
+        .max(1)
+        .saturating_mul(4096);
+    let projected_sealed_alloc = payload_stage_alloc.saturating_add(manifest_alloc);
+
+    // Reserve bounded global/store/project cache budget for the COMPLETE sealed seed BEFORE
+    // writing `seed.manifest.json`!
+    let mut reservation = if final_seed_dir.exists() {
+        None
+    } else {
+        match store_mgr.reserve_budget_excluding(
+            RustCacheStoreKind::WarmSeeds,
+            Some(&req.project_id),
+            projected_sealed_alloc,
+            "warm_seed_build",
+            &[],
+            Some(&stage_name),
+        ) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
+                    store_mgr.record_budget_refusal("cache_budget_exceeded");
+                }
+                return Err(err);
+            }
+        }
+    };
+
     write_file_atomic(&stage_root.join(SEED_MANIFEST_FILE), &manifest_bytes, 0o400)?;
 
     // Lock outer seed directories (`0500`) while keeping user-accessible modes INSIDE
@@ -1065,38 +1123,33 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         ApiError::new(ErrorCode::Internal, format!("chmod stage root failed: {e}"))
     })?;
 
-    // Tear down temporary build workspace before measuring and reserving the complete sealed seed
-    // (`payload/` + `seed.manifest.json`) so scratch build space is freed and the publication
-    // reservation reflects the exact on-disk allocation that the store scanner will charge.
-    if build_root.exists() {
-        let _ = shutdown_quotafs_for_env(&req.podman_bin, &build_root);
-        let _ = remove_readonly_tree(&build_root);
-    }
-    drop(_build_lease);
-    drop(pre_reservation.take());
-    let sealed_alloc = measure_disk_allocation(&stage_root)?.allocated_bytes;
-
-    // Reserve bounded global/store/project cache budget for the COMPLETE sealed seed before publishing.
-    let reservation = if final_seed_dir.exists() {
-        None
-    } else {
-        match store_mgr.reserve_budget_excluding(
-            RustCacheStoreKind::WarmSeeds,
-            Some(&req.project_id),
-            sealed_alloc,
-            "warm_seed_build",
-            &[],
-            Some(&stage_name),
-        ) {
-            Ok(r) => Some(r),
-            Err(err) => {
-                if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
-                    store_mgr.record_budget_refusal("cache_budget_exceeded");
+    // Verify actual on-disk sealed allocation fits inside our reservation; extend or refuse
+    // before atomic publish if the filesystem allocated extra blocks.
+    if let Some(ref res) = reservation {
+        let actual_sealed_alloc = measure_disk_allocation(&stage_root)?.allocated_bytes;
+        if actual_sealed_alloc > res.reserved_bytes() {
+            drop(reservation.take());
+            match store_mgr.reserve_budget_excluding(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&req.project_id),
+                actual_sealed_alloc,
+                "warm_seed_build_exact",
+                &[],
+                Some(&stage_name),
+            ) {
+                Ok(r) => {
+                    reservation = Some(r);
                 }
-                return Err(err);
+                Err(err) => {
+                    if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled")
+                    {
+                        store_mgr.record_budget_refusal("cache_budget_exceeded");
+                    }
+                    return Err(err);
+                }
             }
         }
-    };
+    }
 
     // Atomic publish via rename + parent fsync.
     if let Err(e) = fs::rename(&stage_root, &final_seed_dir) {

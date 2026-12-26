@@ -2110,7 +2110,7 @@ impl RustCacheStoreManager {
                     }
                 };
 
-            if ownership_uncertain && health == RustCacheEntryHealth::Valid {
+            if ownership_uncertain && !meta.file_type().is_symlink() && meta.is_dir() {
                 pinned = true;
                 let reason = "unreadable_environment_ownership_state".to_string();
                 if !pin_reasons.contains(&reason) {
@@ -2310,7 +2310,7 @@ impl RustCacheStoreManager {
                     }
                 };
 
-            if ownership_uncertain && health == RustCacheEntryHealth::Valid {
+            if ownership_uncertain && !meta.file_type().is_symlink() && meta.is_dir() {
                 pinned = true;
                 let reason = "unreadable_environment_ownership_state".to_string();
                 if !pin_reasons.contains(&reason) {
@@ -2519,10 +2519,45 @@ impl RustCacheStoreManager {
             let (logical, allocated, mtime) = measure_tree_dedup(&path, seen_inodes);
 
             // Inspect actions, manifests, and blobs inside verified subdirectories.
+            // Derive namespace `(project_id, trust_boundary, toolchain)` ONLY from records
+            // authenticated for `name` (`hmac_valid && namespace_id == name`). If authenticated
+            // records ever disagree on scope, mark scope ambiguous (`None`) so project-filtered
+            // cleanup refuses to delete the namespace or its actions.
             let mut project_id: Option<ProjectId> = None;
             let mut trust_boundary: Option<TrustBoundaryId> = None;
             let mut toolchain: Option<String> = None;
+            let mut scope_ambiguous = false;
             let mut observed_schema: Option<u32> = None;
+            let mut record_authenticated_scope =
+                |pid_str: &str, tb_str: &str, tc_str: &str, schema_ver: u32| {
+                    if observed_schema.is_none() {
+                        observed_schema = Some(schema_ver);
+                    }
+                    if scope_ambiguous {
+                        return;
+                    }
+                    let parsed_pid = ProjectId::parse(pid_str).ok();
+                    let parsed_tb = TrustBoundaryId::parse(tb_str).ok();
+                    let parsed_tc = (!tc_str.is_empty()).then(|| tc_str.to_string());
+                    match (&project_id, &trust_boundary, &toolchain) {
+                        (None, None, None) => {
+                            project_id = parsed_pid;
+                            trust_boundary = parsed_tb;
+                            toolchain = parsed_tc;
+                        }
+                        _ => {
+                            if project_id != parsed_pid
+                                || trust_boundary != parsed_tb
+                                || toolchain != parsed_tc
+                            {
+                                scope_ambiguous = true;
+                                project_id = None;
+                                trust_boundary = None;
+                                toolchain = None;
+                            }
+                        }
+                    }
+                };
             let mut valid_actions = 0u32;
             let mut live_action_keys: Vec<String> = Vec::new();
             let mut version_mismatch_actions = 0u32;
@@ -2592,18 +2627,6 @@ impl RustCacheStoreManager {
                             });
                             continue;
                         };
-                        if project_id.is_none() {
-                            project_id = ProjectId::parse(&payload.project_id).ok();
-                        }
-                        if trust_boundary.is_none() {
-                            trust_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
-                        }
-                        if toolchain.is_none() {
-                            toolchain = Some(payload.toolchain.clone());
-                        }
-                        if observed_schema.is_none() {
-                            observed_schema = Some(payload.schema_version);
-                        }
 
                         // Check action-level pin as well!
                         let action_lease_id = format!("{name}:{}", payload.action_key);
@@ -2622,17 +2645,7 @@ impl RustCacheStoreManager {
                             }
                         }
 
-                        if payload.schema_version != expected_ver {
-                            version_mismatch_actions += 1;
-                            bad_files.push(CompilerBadFile {
-                                subdir: "actions",
-                                filename: aname_str.to_string(),
-                                path: apath,
-                                health: RustCacheEntryHealth::VersionMismatch,
-                            });
-                            continue;
-                        }
-
+                        // Authenticate HMAC and namespace binding BEFORE trusting scope fields!
                         if !payload.hmac_valid || payload.namespace_id != name {
                             corrupt_files += 1;
                             bad_files.push(CompilerBadFile {
@@ -2640,6 +2653,24 @@ impl RustCacheStoreManager {
                                 filename: aname_str.to_string(),
                                 path: apath,
                                 health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        }
+
+                        record_authenticated_scope(
+                            &payload.project_id,
+                            &payload.trust_boundary,
+                            &payload.toolchain,
+                            payload.schema_version,
+                        );
+
+                        if payload.schema_version != expected_ver {
+                            version_mismatch_actions += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "actions",
+                                filename: aname_str.to_string(),
+                                path: apath,
+                                health: RustCacheEntryHealth::VersionMismatch,
                             });
                             continue;
                         }
@@ -2678,7 +2709,7 @@ impl RustCacheStoreManager {
                 }
             }
 
-            // Also inspect manifests for project_id/schema/corrupt JSON if no actions exist.
+            // Also inspect manifests for authenticated project_id/schema/corrupt JSON.
             if let Some(ref manifests_dir) = manifests_dir_opt {
                 if let Ok(m_rd) = fs::read_dir(manifests_dir) {
                     for m_ent in m_rd.flatten() {
@@ -2713,28 +2744,6 @@ impl RustCacheStoreManager {
                             });
                             continue;
                         };
-                        if project_id.is_none() {
-                            project_id = ProjectId::parse(&payload.project_id).ok();
-                        }
-                        if trust_boundary.is_none() {
-                            trust_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
-                        }
-                        if toolchain.is_none() {
-                            toolchain = Some(payload.toolchain.clone());
-                        }
-                        if observed_schema.is_none() {
-                            observed_schema = Some(payload.schema_version);
-                        }
-                        if payload.schema_version != expected_ver {
-                            version_mismatch_actions += 1;
-                            bad_files.push(CompilerBadFile {
-                                subdir: "manifests",
-                                filename: mname_str.to_string(),
-                                path: mpath,
-                                health: RustCacheEntryHealth::VersionMismatch,
-                            });
-                            continue;
-                        }
                         if !payload.hmac_valid || payload.namespace_id != name {
                             corrupt_files += 1;
                             bad_files.push(CompilerBadFile {
@@ -2742,6 +2751,22 @@ impl RustCacheStoreManager {
                                 filename: mname_str.to_string(),
                                 path: mpath,
                                 health: RustCacheEntryHealth::Corrupt,
+                            });
+                            continue;
+                        }
+                        record_authenticated_scope(
+                            &payload.project_id,
+                            &payload.trust_boundary,
+                            &payload.toolchain,
+                            payload.schema_version,
+                        );
+                        if payload.schema_version != expected_ver {
+                            version_mismatch_actions += 1;
+                            bad_files.push(CompilerBadFile {
+                                subdir: "manifests",
+                                filename: mname_str.to_string(),
+                                path: mpath,
+                                health: RustCacheEntryHealth::VersionMismatch,
                             });
                         }
                     }
@@ -2782,7 +2807,7 @@ impl RustCacheStoreManager {
                     }
                 }
             }
-            if ownership_uncertain && valid_actions > 0 {
+            if ownership_uncertain {
                 ns_level_pinned = true;
                 let reason = "unreadable_environment_ownership_state".to_string();
                 if !pin_reasons.contains(&reason) {
@@ -3050,6 +3075,14 @@ impl RustCacheStoreManager {
             entries.retain(|e| !(e.store == store && e.entry_id == ex_name));
         }
 
+        let reap_on_evict = |cur_entries: &[ScannedEntry]| {
+            let mut live_keys = Self::collect_live_lru_keys(cur_entries);
+            if let Some(ex_name) = exclude_staging_entry {
+                live_keys.insert(lease_key_filename(store, ex_name));
+            }
+            let _ = self.reap_abandoned_governance_metadata(&gov_lock, Some(&live_keys));
+        };
+
         // Enforce per-project budget first (only evicting entries belonging to that project).
         if let Some(pid) = project_id {
             if let Some(p_max) = budgets.project_budget_bytes(pid) {
@@ -3084,6 +3117,7 @@ impl RustCacheStoreManager {
                         .saturating_add(estimated_bytes)
                         > p_max
                     {
+                        reap_on_evict(&entries);
                         let (pinned_bytes, pinned_count, reclaimable_bytes) =
                             summarize_scope(&entries, |e| e.project_id.as_ref() == Some(pid));
                         return Err(self.make_budget_exceeded_err(
@@ -3132,6 +3166,7 @@ impl RustCacheStoreManager {
                     .saturating_add(estimated_bytes)
                     > s_max
                 {
+                    reap_on_evict(&entries);
                     let (pinned_bytes, pinned_count, reclaimable_bytes) =
                         summarize_scope(&entries, |e| e.store == store);
                     return Err(self.make_budget_exceeded_err(
@@ -3167,6 +3202,7 @@ impl RustCacheStoreManager {
                     .saturating_add(estimated_bytes)
                     > g_max
                 {
+                    reap_on_evict(&entries);
                     let (pinned_bytes, pinned_count, reclaimable_bytes) =
                         summarize_scope(&entries, |_| true);
                     return Err(self.make_budget_exceeded_err(
@@ -3186,7 +3222,272 @@ impl RustCacheStoreManager {
             }
         }
 
+        // Reclaim abandoned unlocked lock/meta/LRU files during normal reservation and automatic
+        // eviction so lease metadata stays bounded O(1) rather than growing with write count.
+        reap_on_evict(&entries);
+
         // All budgets satisfied: create locked reservation record atomically under governance lock.
+        self.create_reservation_record_locked(
+            &gov_lock,
+            store,
+            project_id,
+            estimated_bytes,
+            holder_kind,
+        )
+    }
+
+    /// Reserve between `min_bytes` and `desired_bytes` (capped strictly by available headroom
+    /// across global, per-store, and per-project budgets after evicting unpinned inactive entries).
+    ///
+    /// Used by in-progress builders (e.g., warm seed builds under FUSE quota) so the build's
+    /// writable ceiling is bounded by actual reserved shared headroom from the start.
+    pub fn reserve_up_to_budget(
+        &self,
+        store: RustCacheStoreKind,
+        project_id: Option<&ProjectId>,
+        min_bytes: u64,
+        desired_bytes: u64,
+        holder_kind: &str,
+        env_pins: &[EnvironmentCachePin],
+    ) -> Result<BudgetReservationGuard, ApiError> {
+        let desired = desired_bytes.max(min_bytes);
+        let budgets = self.effective_budgets()?;
+        if budgets.is_store_disabled(store) {
+            self.record_budget_bypass("cache_store_disabled");
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("Rust cache store '{store}' is explicitly disabled by host configuration"),
+            )
+            .with_detail("reason", "cache_store_disabled")
+            .with_detail("store", store.to_string()));
+        }
+
+        let gov_lock = self.acquire_governance_lock()?;
+        let budgets = self.effective_budgets()?;
+        if budgets.is_store_disabled(store) {
+            self.record_budget_bypass_locked(&gov_lock, "cache_store_disabled");
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("Rust cache store '{store}' is explicitly disabled by host configuration"),
+            )
+            .with_detail("reason", "cache_store_disabled")
+            .with_detail("store", store.to_string()));
+        }
+
+        // Check hard impossible minimum fits before evicting useful entries.
+        if let Some(g_max) = budgets.global_max_bytes {
+            if min_bytes > g_max {
+                return Err(self.make_budget_exceeded_err(
+                    "global",
+                    store,
+                    project_id,
+                    min_bytes,
+                    0,
+                    0,
+                    g_max,
+                    0,
+                    0,
+                    0,
+                    "minimum required build budget exceeds configured global cache budget",
+                ));
+            }
+        }
+        if let Some(s_max) = budgets.store_budget_bytes(store) {
+            if min_bytes > s_max {
+                return Err(self.make_budget_exceeded_err(
+                    "store",
+                    store,
+                    project_id,
+                    min_bytes,
+                    0,
+                    0,
+                    s_max,
+                    0,
+                    0,
+                    0,
+                    "minimum required build budget exceeds configured per-store cache budget",
+                ));
+            }
+        }
+        if let Some(pid) = project_id {
+            if let Some(p_max) = budgets.project_budget_bytes(pid) {
+                if min_bytes > p_max {
+                    return Err(self.make_budget_exceeded_err(
+                        "project",
+                        store,
+                        project_id,
+                        min_bytes,
+                        0,
+                        0,
+                        p_max,
+                        0,
+                        0,
+                        0,
+                        "minimum required build budget exceeds configured per-project cache budget",
+                    ));
+                }
+            }
+        }
+
+        let (active_res, _) = self.scan_reservations(true);
+        let (mut entries, _, _) = self.scan_all_entries(env_pins, true);
+
+        // Evict unpinned inactive entries in scope to free up to `desired` where possible.
+        if let Some(pid) = project_id {
+            if let Some(p_max) = budgets.project_budget_bytes(pid) {
+                let res_p: u64 = active_res
+                    .iter()
+                    .filter(|r| r.project_id.as_ref() == Some(pid))
+                    .map(|r| r.reserved_bytes)
+                    .sum();
+                let used_p: u64 = entries
+                    .iter()
+                    .filter(|e| e.project_id.as_ref() == Some(pid))
+                    .map(|e| e.allocated_bytes)
+                    .sum();
+                let want = desired.min(p_max);
+                let needed = used_p.saturating_add(res_p).saturating_add(want).saturating_sub(p_max);
+                if needed > 0 {
+                    let _ = self.evict_to_free(
+                        &mut entries,
+                        needed,
+                        |e| e.project_id.as_ref() == Some(pid),
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(s_max) = budgets.store_budget_bytes(store) {
+            let res_s: u64 = active_res
+                .iter()
+                .filter(|r| r.store == store)
+                .map(|r| r.reserved_bytes)
+                .sum();
+            let used_s: u64 = entries
+                .iter()
+                .filter(|e| e.store == store)
+                .map(|e| e.allocated_bytes)
+                .sum();
+            let want = desired.min(s_max);
+            let needed = used_s.saturating_add(res_s).saturating_add(want).saturating_sub(s_max);
+            if needed > 0 {
+                let _ = self.evict_to_free(&mut entries, needed, |e| e.store == store, false);
+            }
+        }
+        if let Some(g_max) = budgets.global_max_bytes {
+            let res_g: u64 = active_res.iter().map(|r| r.reserved_bytes).sum();
+            let used_g: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
+            let want = desired.min(g_max);
+            let needed = used_g.saturating_add(res_g).saturating_add(want).saturating_sub(g_max);
+            if needed > 0 {
+                let _ = self.evict_to_free(&mut entries, needed, |_| true, false);
+            }
+        }
+
+        let live_keys = Self::collect_live_lru_keys(&entries);
+        let _ = self.reap_abandoned_governance_metadata(&gov_lock, Some(&live_keys));
+
+        // Compute exact available headroom across all configured scopes.
+        let mut avail = desired;
+        if let Some(pid) = project_id {
+            if let Some(p_max) = budgets.project_budget_bytes(pid) {
+                let res_p: u64 = active_res
+                    .iter()
+                    .filter(|r| r.project_id.as_ref() == Some(pid))
+                    .map(|r| r.reserved_bytes)
+                    .sum();
+                let used_p: u64 = entries
+                    .iter()
+                    .filter(|e| e.project_id.as_ref() == Some(pid))
+                    .map(|e| e.allocated_bytes)
+                    .sum();
+                let rem = p_max.saturating_sub(used_p.saturating_add(res_p));
+                if rem < min_bytes {
+                    let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                        summarize_scope(&entries, |e| e.project_id.as_ref() == Some(pid));
+                    return Err(self.make_budget_exceeded_err(
+                        "project",
+                        store,
+                        project_id,
+                        min_bytes,
+                        used_p,
+                        res_p,
+                        p_max,
+                        pinned_bytes,
+                        pinned_count,
+                        reclaimable_bytes,
+                        "insufficient remaining per-project cache headroom for build",
+                    ));
+                }
+                avail = avail.min(rem);
+            }
+        }
+        if let Some(s_max) = budgets.store_budget_bytes(store) {
+            let res_s: u64 = active_res
+                .iter()
+                .filter(|r| r.store == store)
+                .map(|r| r.reserved_bytes)
+                .sum();
+            let used_s: u64 = entries
+                .iter()
+                .filter(|e| e.store == store)
+                .map(|e| e.allocated_bytes)
+                .sum();
+            let rem = s_max.saturating_sub(used_s.saturating_add(res_s));
+            if rem < min_bytes {
+                let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                    summarize_scope(&entries, |e| e.store == store);
+                return Err(self.make_budget_exceeded_err(
+                    "store",
+                    store,
+                    project_id,
+                    min_bytes,
+                    used_s,
+                    res_s,
+                    s_max,
+                    pinned_bytes,
+                    pinned_count,
+                    reclaimable_bytes,
+                    "insufficient remaining per-store cache headroom for build",
+                ));
+            }
+            avail = avail.min(rem);
+        }
+        if let Some(g_max) = budgets.global_max_bytes {
+            let res_g: u64 = active_res.iter().map(|r| r.reserved_bytes).sum();
+            let used_g: u64 = entries.iter().map(|e| e.allocated_bytes).sum();
+            let rem = g_max.saturating_sub(used_g.saturating_add(res_g));
+            if rem < min_bytes {
+                let (pinned_bytes, pinned_count, reclaimable_bytes) =
+                    summarize_scope(&entries, |_| true);
+                return Err(self.make_budget_exceeded_err(
+                    "global",
+                    store,
+                    project_id,
+                    min_bytes,
+                    used_g,
+                    res_g,
+                    g_max,
+                    pinned_bytes,
+                    pinned_count,
+                    reclaimable_bytes,
+                    "insufficient remaining global cache headroom for build",
+                ));
+            }
+            avail = avail.min(rem);
+        }
+
+        self.create_reservation_record_locked(&gov_lock, store, project_id, avail, holder_kind)
+    }
+
+    fn create_reservation_record_locked(
+        &self,
+        _gov_lock: &File,
+        store: RustCacheStoreKind,
+        project_id: Option<&ProjectId>,
+        reserved_bytes: u64,
+        holder_kind: &str,
+    ) -> Result<BudgetReservationGuard, ApiError> {
         ensure_private_dir(&self.reservations_dir)?;
         let res_id = format!("res_{}", next_unique_token());
         let res_path = self.reservations_dir.join(format!("{res_id}.res"));
@@ -3213,7 +3514,7 @@ impl RustCacheStoreManager {
             reservation_id: res_id.clone(),
             store,
             project_id: project_id.cloned(),
-            reserved_bytes: estimated_bytes,
+            reserved_bytes,
             holder_kind: holder_kind.to_string(),
             pid: std::process::id(),
             created_at_unix_secs: now_unix_secs(),
@@ -3233,7 +3534,7 @@ impl RustCacheStoreManager {
 
         Ok(BudgetReservationGuard {
             reservation_id: res_id,
-            reserved_bytes: estimated_bytes,
+            reserved_bytes,
             res_file: Some(res_file),
             res_path,
             committed: false,
@@ -3579,7 +3880,7 @@ impl RustCacheStoreManager {
 
         let auth_key = self.load_compiler_auth_key();
         let expected_ver = self.expected_version(RustCacheStoreKind::CompilerCache);
-        let mut action_items: Vec<(String, String, u64, u64, u64, Vec<String>)> = Vec::new();
+        let mut action_items: Vec<(String, String, u64, u64, u64, BTreeSet<String>)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&actions_dir) {
             for ent in rd.flatten() {
                 let fname = ent.file_name();
@@ -3619,7 +3920,9 @@ impl RustCacheStoreManager {
                 {
                     continue;
                 }
-                let blobs: Vec<String> = payload
+                // Deduplicate artifact digests within an action so preview and execution count
+                // each shared blob at most once!
+                let blobs: BTreeSet<String> = payload
                     .artifacts
                     .into_iter()
                     .map(|(sha, _)| sha)
@@ -4582,22 +4885,25 @@ impl RustCacheStoreManager {
         let entry_label = format!("{ns_id}:{action_key}");
         let auth_key = self.load_compiler_auth_key();
 
-        // Derive namespace scope `(project_id, trust_boundary, toolchain)` consistently with
-        // `status()` and whole-namespace cleanup so scope-based environment pins are honored!
+        // Derive namespace scope `(project_id, trust_boundary, toolchain)` strictly from records
+        // authenticated for `ns_id` (`hmac_valid && namespace_id == ns_id`) so an unauthenticated
+        // or misplaced sibling can never spoof project ownership!
         let mut scope_project = ns_entry.and_then(|e| e.project_id.clone());
         let mut scope_boundary = ns_entry.and_then(|e| e.trust_boundary.clone());
         let mut scope_toolchain = ns_entry.and_then(|e| e.toolchain.clone());
         if scope_project.is_none() || scope_boundary.is_none() || scope_toolchain.is_none() {
             if let Some(bytes) = read_regular_nofollow_small(&action_path, 32 * 1024 * 1024) {
                 if let Some(payload) = inspect_signed_action_bytes(auth_key.as_ref(), &bytes) {
-                    if scope_project.is_none() {
-                        scope_project = ProjectId::parse(&payload.project_id).ok();
-                    }
-                    if scope_boundary.is_none() {
-                        scope_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
-                    }
-                    if scope_toolchain.is_none() {
-                        scope_toolchain = Some(payload.toolchain);
+                    if payload.hmac_valid && payload.namespace_id == ns_id {
+                        if scope_project.is_none() {
+                            scope_project = ProjectId::parse(&payload.project_id).ok();
+                        }
+                        if scope_boundary.is_none() {
+                            scope_boundary = TrustBoundaryId::parse(&payload.trust_boundary).ok();
+                        }
+                        if scope_toolchain.is_none() {
+                            scope_toolchain = Some(payload.toolchain);
+                        }
                     }
                 }
             }

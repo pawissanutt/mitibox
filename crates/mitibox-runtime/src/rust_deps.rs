@@ -1856,9 +1856,65 @@ pub fn prepare_rust_dependency_bundle(
     let offline_cfg = generate_offline_cargo_config(&sources)?;
     let config_sha256 = SnapshotDigest::from_bytes(offline_cfg.as_bytes());
 
-    // Bound in-progress write before consuming shared store space under `bundles_dir`.
+    let round_alloc = |byte_len: usize| -> u64 {
+        (byte_len as u64)
+            .div_ceil(4096)
+            .max(1)
+            .saturating_mul(4096)
+    };
+
+    // Bound ACTUAL in-progress staging bytes BEFORE writing into `bundles_dir`, including exact
+    // variable-length Cargo configs (x2) and variable-length `sources`-bearing manifests!
     let raw_vendor_alloc = measure_disk_allocation(&raw_vendor)?.allocated_bytes;
-    let pre_stage_est = raw_vendor_alloc.saturating_add(16 * 1024);
+    let placeholder_id = RustDepBundleId::parse(format!("rdep_{}", "0".repeat(32)))
+        .expect("placeholder bundle id is valid");
+    let placeholder_tree = SnapshotDigest::parse(format!("sha256:{}", "0".repeat(64)))
+        .expect("placeholder tree digest is valid");
+    let est_registry_crates = sources
+        .iter()
+        .filter(|s| s.kind == VerifiedSourceKind::Registry)
+        .count() as u32;
+    let est_git_crates = sources
+        .iter()
+        .filter(|s| s.kind == VerifiedSourceKind::Git)
+        .count() as u32;
+    let est_host_manifest_len = serde_json::to_vec_pretty(&RustDepBundleManifest {
+        schema_version: RUST_DEP_BUNDLE_SCHEMA_VERSION,
+        bundle_id: placeholder_id.clone(),
+        project_id: req.project_id.clone(),
+        trust_boundary: req.trust_boundary.clone(),
+        image_ref: req.image.as_str().to_string(),
+        image_digest: req.image.digest().to_string(),
+        toolchain: req.expected_toolchain.clone(),
+        lockfile_sha256: lockfile_sha256.clone(),
+        sources: sources.clone(),
+        config_sha256: config_sha256.clone(),
+        tree_sha256: placeholder_tree.clone(),
+        total_files: u64::MAX,
+        total_bytes: u64::MAX,
+    })
+    .map(|v| v.len())
+    .unwrap_or(4096);
+    let est_guest_manifest_len = serde_json::to_vec_pretty(&SanitizedBundleManifest {
+        schema_version: RUST_DEP_BUNDLE_SCHEMA_VERSION,
+        bundle_id: placeholder_id,
+        project_id: req.project_id.clone(),
+        trust_boundary: req.trust_boundary.clone(),
+        image_digest: req.image.digest().to_string(),
+        toolchain: req.expected_toolchain.clone(),
+        lockfile_sha256: lockfile_sha256.clone(),
+        registry_crates: est_registry_crates,
+        git_crates: est_git_crates,
+        total_vendored_crates: sources.len() as u32,
+        config_sha256: config_sha256.clone(),
+        tree_sha256: placeholder_tree,
+    })
+    .map(|v| v.len())
+    .unwrap_or(4096);
+    let pre_stage_est = raw_vendor_alloc
+        .saturating_add(round_alloc(offline_cfg.len()).saturating_mul(2))
+        .saturating_add(round_alloc(est_guest_manifest_len))
+        .saturating_add(round_alloc(est_host_manifest_len));
     let mut pre_reservation = match store_mgr.reserve_budget(
         RustCacheStoreKind::Dependencies,
         Some(&req.project_id),
@@ -1966,10 +2022,42 @@ pub fn prepare_rust_dependency_bundle(
 
         let guest_bytes = serde_json::to_vec_pretty(&sanitized)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("manifest encode failed: {e}")))?;
-        write_file_atomic(&ro_dir.join(GUEST_MANIFEST_FILE), &guest_bytes, 0o400)?;
-
         let host_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("manifest encode failed: {e}")))?;
+
+        // Extend reservation BEFORE writing variable-size manifests if actual staging + manifests
+        // exceeds the pre-stage reservation!
+        let cur_stage_alloc = measure_disk_allocation(&staging_dir)?.allocated_bytes;
+        let needed_with_manifests = cur_stage_alloc
+            .saturating_add(round_alloc(guest_bytes.len()))
+            .saturating_add(round_alloc(host_bytes.len()));
+        if let Some(ref cur_res) = pre_reservation {
+            if needed_with_manifests > cur_res.reserved_bytes() {
+                drop(pre_reservation.take());
+                match store_mgr.reserve_budget_excluding(
+                    RustCacheStoreKind::Dependencies,
+                    Some(&req.project_id),
+                    needed_with_manifests,
+                    "dep_bundle_stage_extend",
+                    &[],
+                    Some(&staging_name),
+                ) {
+                    Ok(r) => {
+                        pre_reservation = Some(r);
+                    }
+                    Err(err) => {
+                        if err.details.get("reason").map(String::as_str)
+                            != Some("cache_store_disabled")
+                        {
+                            store_mgr.record_budget_refusal("cache_budget_exceeded");
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        write_file_atomic(&ro_dir.join(GUEST_MANIFEST_FILE), &guest_bytes, 0o400)?;
         write_file_atomic(&staging_dir.join(BUNDLE_MANIFEST_FILE), &host_bytes, 0o400)?;
 
         chmod_tree_readonly_dirs(&ro_dir)?;

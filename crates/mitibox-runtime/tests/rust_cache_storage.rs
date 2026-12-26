@@ -1791,3 +1791,302 @@ fn mixed_namespace_preserves_valid_action_payload_integrity_corrupt_budgets_disa
     };
     Frame::control_json(&gc_env).expect("bounded cleanup response MUST always fit in a protocol frame");
 }
+
+#[test]
+fn unreadable_ownership_pins_older_version_seeds_authenticated_scope_lock_gc_and_dup_blob_dedup() {
+    // 1. Unreadable ownership state MUST protect VersionMismatch retained seeds and dep bundles!
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let seed_id = "rseed_55555555555555555555555555555555";
+        let dep_id = "rdep_5555555555555555";
+        write_fake_warm_seed(&state, seed_id, "v1-app", RUST_WARM_SEED_SCHEMA_VERSION, 8192);
+        write_fake_dep_bundle(&state, dep_id, "v1-app", RUST_DEP_BUNDLE_SCHEMA_VERSION, 8192);
+
+        let env_dir = state.join("envs/env_5555555555555555");
+        fs::create_dir_all(&env_dir).unwrap();
+        fs::write(env_dir.join(".mitibox-profile.json"), b"{corrupt").unwrap();
+
+        let mgr_v2 = RustCacheStoreManager::open_with_versions(
+            &state,
+            RustCacheBudgetConfig::default(),
+            StoreVersionsRecord {
+                governance_schema_version: 1,
+                dependencies: RUST_DEP_BUNDLE_SCHEMA_VERSION + 1,
+                compiler_cache: RUST_CACHE_SCHEMA_VERSION + 1,
+                warm_seeds: RUST_WARM_SEED_SCHEMA_VERSION + 1,
+            },
+        )
+        .unwrap();
+        let st = mgr_v2
+            .status(&RustCacheStatusRequest::default(), &[], None)
+            .unwrap();
+        assert_eq!(
+            st.pinned_allocated_bytes, st.total_allocated_bytes,
+            "unreadable ownership must pin ALL retained v1 entries regardless of schema version"
+        );
+        let gc = mgr_v2
+            .cleanup(
+                &RustCacheCleanupRequest {
+                    operation_id: OperationId::parse("op_v2_unreadable").unwrap(),
+                    mode: RustCacheCleanupMode::VersionMismatch,
+                    store: None,
+                    project_id: None,
+                    entry_id: None,
+                    target_free_bytes: None,
+                    dry_run: false,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(gc.reclaimed_entries.is_empty());
+        assert!(state.join("rust-warm-seeds/seeds").join(seed_id).exists());
+        assert!(state.join("rust-deps/bundles").join(dep_id).exists());
+    }
+
+    // 2. Misplaced sibling from project B inside project A's namespace MUST NOT spoof scope or
+    //    allow a project-B filtered targeted cleanup to delete project A's valid action!
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let proj_a = ProjectId::parse("proj-a").unwrap();
+        let proj_b = ProjectId::parse("proj-b").unwrap();
+        let boundary = TrustBoundaryId::parse("local-trusted").unwrap();
+        let scope_a = CacheNamespaceScope::new(
+            boundary.clone(),
+            proj_a.clone(),
+            format!("sha256:{}", "a".repeat(64)),
+            "1.100.1-x86_64-unknown-linux-gnu",
+        );
+        let scope_b = CacheNamespaceScope::new(
+            boundary,
+            proj_b.clone(),
+            format!("sha256:{}", "a".repeat(64)),
+            "1.100.1-x86_64-unknown-linux-gnu",
+        );
+        let mgr = Arc::new(RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap());
+        let backend = MediatedRustcCacheBackend::open_with_governance(&state, mgr.clone()).unwrap();
+        let producer = TrustedProducerContext::new("p", "spoof");
+        let (pk_a, ak_a, in_a) = make_action_input("a-work", vec![0x11; 4096]);
+        let (_pk_b, ak_b, in_b) = make_action_input("b-work", vec![0x22; 4096]);
+        backend.store_action(&scope_a, &producer, in_a).unwrap();
+        backend.store_action(&scope_b, &producer, in_b).unwrap();
+
+        // Copy project B's signed action JSON into project A's actions dir with a filename sorting
+        // FIRST (`0000...json`) so it is scanned before project A's real action!
+        let b_action_bytes = fs::read(
+            backend
+                .namespace_dir(&scope_b)
+                .join("actions")
+                .join(format!("{ak_b}.json")),
+        )
+        .unwrap();
+        let misplaced_path = backend
+            .namespace_dir(&scope_a)
+            .join("actions")
+            .join(format!("{}.json", "0".repeat(64)));
+        fs::write(&misplaced_path, &b_action_bytes).unwrap();
+
+        let ns_a = scope_a.namespace_id();
+        let st = mgr
+            .status(&RustCacheStatusRequest::default(), &[], None)
+            .unwrap();
+        let cc_st = st
+            .stores
+            .iter()
+            .find(|s| s.store == RustCacheStoreKind::CompilerCache)
+            .unwrap();
+        let ns_a_entry = cc_st.entries.iter().find(|e| e.entry_id == ns_a).unwrap();
+        assert_eq!(
+            ns_a_entry.project_id,
+            Some(proj_a),
+            "misplaced project B sibling must NEVER overwrite project A's authenticated namespace scope"
+        );
+
+        let gc_b = mgr
+            .cleanup(
+                &RustCacheCleanupRequest {
+                    operation_id: OperationId::parse("op_spoof_b").unwrap(),
+                    mode: RustCacheCleanupMode::Targeted,
+                    store: Some(RustCacheStoreKind::CompilerCache),
+                    project_id: Some(proj_b),
+                    entry_id: Some(format!("{ns_a}:{ak_a}")),
+                    target_free_bytes: None,
+                    dry_run: false,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(gc_b.reclaimed_entries.is_empty());
+        assert!(
+            matches!(backend.fetch_action(&scope_a, &pk_a, &ak_a), FetchResult::Hit(_)),
+            "project B cleanup must NEVER delete project A's valid action"
+        );
+    }
+
+    // 3. Normal reservations & automatic eviction MUST reap abandoned `.lock` files so `leases/`
+    //    stays bounded O(1) across repeated writes under a tight budget!
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let mgr = Arc::new(
+            RustCacheStoreManager::open(
+                &state,
+                RustCacheBudgetConfig {
+                    global_max_bytes: Some(12_288),
+                    default_per_project_max_bytes: Some(12_288),
+                    ..RustCacheBudgetConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let backend = MediatedRustcCacheBackend::open_with_governance(&state, mgr.clone()).unwrap();
+        let scope = CacheNamespaceScope::new(
+            TrustBoundaryId::parse("local-trusted").unwrap(),
+            ProjectId::parse("lock-gc-app").unwrap(),
+            format!("sha256:{}", "e".repeat(64)),
+            "1.100.1-x86_64-unknown-linux-gnu",
+        );
+        let producer = TrustedProducerContext::new("p", "lock-gc");
+        let leases_dir = state.join("rust-cache-meta/leases");
+
+        for i in 1..=8u32 {
+            let (_pk, _ak, inp) = make_action_input(&format!("iter-{i}"), vec![i as u8; 2048]);
+            backend.store_action(&scope, &producer, inp).unwrap();
+            let count = fs::read_dir(&leases_dir).unwrap().count();
+            assert!(
+                count <= 2,
+                "leases dir must stay O(1) bounded after write {i}, found {count} files"
+            );
+        }
+    }
+
+    // 4. Deduplicate artifact digests within an action: dry-run and real fine-grained eviction
+    //    MUST select the exact same actions and credit each blob once!
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let mgr = Arc::new(RustCacheStoreManager::open(&state, RustCacheBudgetConfig::default()).unwrap());
+        let backend = MediatedRustcCacheBackend::open_with_governance(&state, mgr.clone()).unwrap();
+        let scope = CacheNamespaceScope::new(
+            TrustBoundaryId::parse("local-trusted").unwrap(),
+            ProjectId::parse("dup-blob-app").unwrap(),
+            format!("sha256:{}", "f".repeat(64)),
+            "1.100.1-x86_64-unknown-linux-gnu",
+        );
+        let producer = TrustedProducerContext::new("p", "dup-blob");
+
+        // Action 1 has TWO artifact filenames referencing the EXACT SAME 4,096-byte blob!
+        let blob1 = vec![0x91; 4096];
+        let sha1 = sha256_hex(&blob1);
+        let ak1 = sha256_hex(b"dup-ak-1");
+        let in1 = StoreActionInput {
+            primary_key: sha256_hex(b"dup-pk-1"),
+            action_key: ak1.clone(),
+            file_deps: Vec::new(),
+            env_deps: Vec::new(),
+            artifacts: vec![
+                WireArtifactPayload {
+                    filename: "libfirst.rlib".to_string(),
+                    sha256: sha1.clone(),
+                    executable: false,
+                    bytes: blob1.clone(),
+                },
+                WireArtifactPayload {
+                    filename: "libsecond.rlib".to_string(),
+                    sha256: sha1,
+                    executable: false,
+                    bytes: blob1,
+                },
+            ],
+            dep_info_filename: "libfirst.d".to_string(),
+            dep_info_template: "out: src/lib.rs\n".to_string(),
+            stdout: Vec::new(),
+            stderr_template: Vec::new(),
+        };
+        let (_pk2, ak2, in2) = make_action_input("dup-2", vec![0x92; 4096]);
+        backend.store_action(&scope, &producer, in1).unwrap();
+        backend.store_action(&scope, &producer, in2).unwrap();
+
+        let ns_id = scope.namespace_id();
+        mgr.touch_entry_at(RustCacheStoreKind::CompilerCache, &format!("{ns_id}:{ak1}"), 100)
+            .unwrap();
+        mgr.touch_entry_at(RustCacheStoreKind::CompilerCache, &format!("{ns_id}:{ak2}"), 200)
+            .unwrap();
+
+        // Request 12,288 B freed: action 1 alone is only 8,192 B (1 action + 1 unique blob), so
+        // BOTH dry-run and real cleanup must select BOTH actions (not 1 in dry-run vs 2 in real)!
+        let dry = mgr
+            .cleanup(
+                &RustCacheCleanupRequest {
+                    operation_id: OperationId::parse("op_dup_dry").unwrap(),
+                    mode: RustCacheCleanupMode::InactiveOverBudget,
+                    store: Some(RustCacheStoreKind::CompilerCache),
+                    project_id: None,
+                    entry_id: None,
+                    target_free_bytes: Some(12_288),
+                    dry_run: true,
+                },
+                &[],
+            )
+            .unwrap();
+        let real = mgr
+            .cleanup(
+                &RustCacheCleanupRequest {
+                    operation_id: OperationId::parse("op_dup_real").unwrap(),
+                    mode: RustCacheCleanupMode::InactiveOverBudget,
+                    store: Some(RustCacheStoreKind::CompilerCache),
+                    project_id: None,
+                    entry_id: None,
+                    target_free_bytes: Some(12_288),
+                    dry_run: false,
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(dry.reclaimed_entry_count, 2);
+        assert_eq!(real.reclaimed_entry_count, dry.reclaimed_entry_count);
+        assert_eq!(real.reclaimed_allocated_bytes, dry.reclaimed_allocated_bytes);
+        assert_eq!(real.remaining_allocated_bytes, dry.remaining_allocated_bytes);
+    }
+
+    // 5. `reserve_up_to_budget` caps in-progress warm-seed build reservation strictly to remaining
+    //    shared headroom and refuses when remaining headroom is below `min_bytes`.
+    {
+        let (_tmp, state) = make_disposable_state_dir();
+        let proj = ProjectId::parse("bound-build").unwrap();
+        let mgr = RustCacheStoreManager::open(
+            &state,
+            RustCacheBudgetConfig {
+                global_max_bytes: Some(64 * 1024),
+                default_per_project_max_bytes: Some(32 * 1024),
+                ..RustCacheBudgetConfig::default()
+            },
+        )
+        .unwrap();
+        let res = mgr
+            .reserve_up_to_budget(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj),
+                8 * 1024,
+                512 * 1024 * 1024, // 512 MiB desired environment disk limit
+                "warm_seed_build_quota",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            res.reserved_bytes(),
+            32 * 1024,
+            "in-progress warm build reservation must be capped by project/global shared headroom"
+        );
+        // Second concurrent builder sees 0 headroom and is refused immediately before writing!
+        let err = mgr
+            .reserve_up_to_budget(
+                RustCacheStoreKind::WarmSeeds,
+                Some(&proj),
+                8 * 1024,
+                64 * 1024,
+                "warm_seed_build_quota_2",
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceLimitExceeded);
+        drop(res);
+    }
+}
