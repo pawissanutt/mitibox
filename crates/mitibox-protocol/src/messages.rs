@@ -1,0 +1,402 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{ApiError, ValidationError};
+use crate::ids::{
+    EnvironmentId, OperationId, RunGeneration, ServiceStreamId, ShellId, SnapshotDigest, SnapshotId,
+};
+use crate::types::{
+    validate_env_name, Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService,
+    EnvironmentDetail, EnvironmentSummary, ResourceProfile, RuntimeHealth, ServiceInfo, ShellMode,
+    ShellSignal, SnapshotFormat, SnapshotMetadata,
+};
+use crate::version::ProtocolVersion;
+
+/// Envelope for every client-to-daemon JSON control frame (`stream_id = 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestEnvelope {
+    /// Per-connection monotonically increasing correlation identifier (`>= 1`).
+    pub request_id: u64,
+    pub request: Request,
+}
+
+/// Envelope for every daemon-to-client JSON control frame (`stream_id = 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub outcome: ResponseOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ResponseOutcome {
+    Ok { response: Response },
+    Err { error: ApiError },
+}
+
+impl ResponseEnvelope {
+    pub fn ok(request_id: u64, response: Response) -> Self {
+        Self {
+            request_id,
+            outcome: ResponseOutcome::Ok { response },
+        }
+    }
+
+    pub fn err(request_id: u64, error: ApiError) -> Self {
+        Self {
+            request_id,
+            outcome: ResponseOutcome::Err { error },
+        }
+    }
+}
+
+/// Handshake request sent as the first control message on every connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloRequest {
+    pub client_version: ProtocolVersion,
+    pub client_name: String,
+    #[serde(default)]
+    pub client_impl_version: Option<String>,
+    /// Capabilities the client requires immediately. If any are unsupported, the server
+    /// rejects the handshake with `ErrorCode::UnsupportedCapability`.
+    #[serde(default)]
+    pub required_capabilities: Vec<Capability>,
+}
+
+impl HelloRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.client_name.is_empty() || self.client_name.len() > 64 {
+            return Err(ValidationError::OutOfBounds {
+                field: "client_name",
+                reason: "length must be 1..=64 bytes".to_string(),
+            });
+        }
+        if !self
+            .client_name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/')
+        {
+            return Err(ValidationError::OutOfBounds {
+                field: "client_name",
+                reason: "must contain printable ASCII without spaces or '/'".to_string(),
+            });
+        }
+        if let Some(ref v) = self.client_impl_version {
+            if v.len() > 64 {
+                return Err(ValidationError::OutOfBounds {
+                    field: "client_impl_version",
+                    reason: "length must be <= 64 bytes".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Handshake response returned by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerHello {
+    pub negotiated_version: ProtocolVersion,
+    pub server_version: ProtocolVersion,
+    pub daemon_version: String,
+    pub runtime: RuntimeHealth,
+    pub capabilities: CapabilitySet,
+    pub limits: DaemonLimits,
+}
+
+/// Initiate a bounded snapshot archive import over a dedicated binary stream.
+///
+/// The client streams archive bytes over the returned `stream_id`; host filesystem
+/// paths are never accepted as daemon authority or implicit bind mounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSnapshotRequest {
+    pub operation_id: OperationId,
+    #[serde(default)]
+    pub format: SnapshotFormat,
+    pub declared_bytes: u64,
+    pub declared_digest: SnapshotDigest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSnapshotUploadReady {
+    pub stream_id: u32,
+    pub max_chunk_bytes: u32,
+    pub initial_window_bytes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSnapshotResponse {
+    pub snapshot: SnapshotMetadata,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEnvironmentRequest {
+    pub operation_id: OperationId,
+    pub snapshot_id: SnapshotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub resources: ResourceProfile,
+    #[serde(default)]
+    pub declared_services: Vec<DeclaredService>,
+}
+
+impl CreateEnvironmentRequest {
+    pub fn validate(&self, max_services: u16) -> Result<(), ValidationError> {
+        if let Some(ref name) = self.name {
+            validate_env_name(name)?;
+        }
+        self.resources.validate()?;
+        if self.declared_services.len() > max_services as usize {
+            return Err(ValidationError::OutOfBounds {
+                field: "declared_services",
+                reason: format!("at most {max_services} declared services are permitted"),
+            });
+        }
+        let mut seen_ports = std::collections::BTreeSet::new();
+        for svc in &self.declared_services {
+            svc.validate()?;
+            if !seen_ports.insert(svc.internal_port) {
+                return Err(ValidationError::OutOfBounds {
+                    field: "declared_services",
+                    reason: format!("duplicate internal_port {}", svc.internal_port),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEnvironmentResponse {
+    pub environment: EnvironmentDetail,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleMutationResponse {
+    pub environment: EnvironmentDetail,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteEnvironmentResponse {
+    pub env_id: EnvironmentId,
+    pub deleted: bool,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellRequest {
+    pub env_id: EnvironmentId,
+    pub expected_generation: RunGeneration,
+    /// When `Some`, attach to an existing shell session inside this exact `(env_id, generation)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_id: Option<ShellId>,
+    #[serde(default)]
+    pub mode: ShellMode,
+    pub cols: u16,
+    pub rows: u16,
+    /// Requested bounded replay bytes on reconnect (capped by daemon limits).
+    #[serde(default)]
+    pub replay_bytes: u32,
+}
+
+impl OpenShellRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.expected_generation.is_started() {
+            return Err(ValidationError::OutOfBounds {
+                field: "expected_generation",
+                reason: "must be >= 1 for a running environment".to_string(),
+            });
+        }
+        if self.cols == 0 || self.cols > 1000 || self.rows == 0 || self.rows > 500 {
+            return Err(ValidationError::OutOfBounds {
+                field: "cols/rows",
+                reason: "terminal dimensions must be cols in 1..=1000 and rows in 1..=500"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellResponse {
+    pub shell_id: ShellId,
+    pub stream_id: u32,
+    pub run_generation: RunGeneration,
+    pub initial_window_bytes: u32,
+    pub replay_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenServiceStreamRequest {
+    pub env_id: EnvironmentId,
+    pub expected_generation: RunGeneration,
+    /// Internal loopback TCP port inside the environment (`1..=65535`).
+    /// Hostnames, IP addresses, and URLs are intentionally not accepted.
+    pub internal_port: u16,
+}
+
+impl OpenServiceStreamRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.expected_generation.is_started() {
+            return Err(ValidationError::OutOfBounds {
+                field: "expected_generation",
+                reason: "must be >= 1 for a running environment".to_string(),
+            });
+        }
+        if self.internal_port == 0 {
+            return Err(ValidationError::OutOfBounds {
+                field: "internal_port",
+                reason: "must be in 1..=65535".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenServiceStreamResponse {
+    pub service_stream_id: ServiceStreamId,
+    pub stream_id: u32,
+    pub run_generation: RunGeneration,
+    pub internal_port: u16,
+    pub initial_window_bytes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelOperationResponse {
+    pub operation_id: OperationId,
+    pub cancelled: bool,
+}
+
+/// Tagged control RPC request union.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum Request {
+    Hello(HelloRequest),
+    Status,
+    ImportSnapshot(ImportSnapshotRequest),
+    CreateEnvironment(CreateEnvironmentRequest),
+    ListEnvironments,
+    InspectEnvironment {
+        env_id: EnvironmentId,
+    },
+    StartEnvironment {
+        operation_id: OperationId,
+        env_id: EnvironmentId,
+    },
+    StopEnvironment {
+        operation_id: OperationId,
+        env_id: EnvironmentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_generation: Option<RunGeneration>,
+    },
+    DeleteEnvironment {
+        operation_id: OperationId,
+        env_id: EnvironmentId,
+        confirm_env_id: EnvironmentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_generation: Option<RunGeneration>,
+    },
+    OpenShell(OpenShellRequest),
+    ResizeShell {
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+        cols: u16,
+        rows: u16,
+    },
+    SignalShell {
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+        signal: ShellSignal,
+    },
+    DetachShell {
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+    },
+    CloseShell {
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+        shell_id: ShellId,
+    },
+    ListServices {
+        env_id: EnvironmentId,
+        expected_generation: RunGeneration,
+    },
+    OpenServiceStream(OpenServiceStreamRequest),
+    CancelOperation {
+        operation_id: OperationId,
+    },
+}
+
+impl Request {
+    /// Extract the idempotency `OperationId` for mutating requests.
+    pub fn operation_id(&self) -> Option<&OperationId> {
+        match self {
+            Self::ImportSnapshot(r) => Some(&r.operation_id),
+            Self::CreateEnvironment(r) => Some(&r.operation_id),
+            Self::StartEnvironment { operation_id, .. }
+            | Self::StopEnvironment { operation_id, .. }
+            | Self::DeleteEnvironment { operation_id, .. } => Some(operation_id),
+            _ => None,
+        }
+    }
+
+    /// Compute a deterministic SHA-256 fingerprint of the request for `OperationId`
+    /// deduplication conflict detection.
+    pub fn canonical_fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("Request serialization is infallible");
+        let digest = Sha256::digest(&bytes);
+        hex::encode(digest)
+    }
+}
+
+/// Tagged control RPC response union.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum Response {
+    Hello(ServerHello),
+    Status(DaemonStatus),
+    ImportSnapshotUploadReady(ImportSnapshotUploadReady),
+    ImportSnapshot(ImportSnapshotResponse),
+    CreateEnvironment(CreateEnvironmentResponse),
+    ListEnvironments {
+        environments: Vec<EnvironmentSummary>,
+    },
+    InspectEnvironment {
+        environment: EnvironmentDetail,
+    },
+    StartEnvironment(LifecycleMutationResponse),
+    StopEnvironment(LifecycleMutationResponse),
+    DeleteEnvironment(DeleteEnvironmentResponse),
+    OpenShell(OpenShellResponse),
+    Ack,
+    ListServices {
+        services: Vec<ServiceInfo>,
+    },
+    OpenServiceStream(OpenServiceStreamResponse),
+    CancelOperation(CancelOperationResponse),
+}

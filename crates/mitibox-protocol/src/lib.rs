@@ -1,0 +1,39 @@
+//! Versioned local API contract for MitiBox.
+//!
+//! This crate is intentionally independent of any container runtime (such as Podman)
+//! and any higher-level orchestrator (such as Kithyard). Downstream clients can pin
+//! this crate or `mitibox-client` to speak the versioned Unix-socket protocol.
+
+pub mod error;
+pub mod frame;
+pub mod ids;
+pub mod messages;
+pub mod types;
+pub mod version;
+
+pub use error::{ApiError, ErrorCode, ValidationError};
+pub use frame::{
+    Frame, FrameError, FrameHeader, FrameLimits, FrameType, CONTROL_STREAM_ID, FRAME_HEADER_LEN,
+    MAX_FRAME_PAYLOAD_BYTES,
+};
+pub use ids::{
+    EnvironmentId, OperationId, RunGeneration, ServiceStreamId, ShellId, SnapshotDigest,
+    SnapshotId,
+};
+pub use messages::{
+    CancelOperationResponse, CreateEnvironmentRequest, CreateEnvironmentResponse,
+    DeleteEnvironmentResponse, HelloRequest, ImportSnapshotRequest, ImportSnapshotResponse,
+    ImportSnapshotUploadReady, OpenServiceStreamRequest, OpenServiceStreamResponse,
+    OpenShellRequest, OpenShellResponse, Request, RequestEnvelope, Response, ResponseEnvelope,
+    ServerHello,
+};
+pub use types::{
+    Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService, EnvironmentDetail,
+    EnvironmentState, EnvironmentSummary, NetworkMode, ResourceProfile, RuntimeHealth,
+    ServiceInfo, ServiceStatus, ShellCloseReason, ShellMode, ShellSignal, SnapshotFormat,
+    SnapshotLimits, SnapshotMetadata, UnsupportedCapability,
+};
+pub use version::{
+    negotiate_version, ProtocolVersion, MIN_SUPPORTED_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    PROTOCOL_VERSION,
+};

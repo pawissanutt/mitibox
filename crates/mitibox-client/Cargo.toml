@@ -1,0 +1,14 @@
+[package]
+name = "mitibox-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Typed async Rust client for the local MitiBox Unix-socket API (independent of Podman and Kithyard)."
+
+[dependencies]
+libc.workspace = true
+mitibox-protocol = { workspace = true, features = ["async-io"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

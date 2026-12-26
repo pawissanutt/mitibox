@@ -1,0 +1,25 @@
+[package]
+name = "mitibox-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local Unix-socket daemon for MitiBox (private socket, same-user peer check, no TCP listener)."
+
+[[bin]]
+name = "mitiboxd"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
+mitibox-protocol = { workspace = true, features = ["async-io"] }
+mitibox-runtime.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+mitibox-client.workspace = true
+tempfile.workspace = true

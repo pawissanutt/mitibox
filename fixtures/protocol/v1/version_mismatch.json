@@ -1,0 +1,21 @@
+{
+  "fixture_version": "1.0",
+  "description": "Protocol version mismatch vectors that must fail handshake with protocol_version_mismatch.",
+  "cases": [
+    {
+      "name": "major_zero_pre_release",
+      "client_version": { "major": 0, "minor": 1 },
+      "expected_error_code": "protocol_version_mismatch"
+    },
+    {
+      "name": "major_two_breaking_upgrade",
+      "client_version": { "major": 2, "minor": 0 },
+      "expected_error_code": "protocol_version_mismatch"
+    },
+    {
+      "name": "major_99_unknown_future",
+      "client_version": { "major": 99, "minor": 3 },
+      "expected_error_code": "protocol_version_mismatch"
+    }
+  ]
+}

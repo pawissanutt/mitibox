@@ -1,0 +1,143 @@
+{
+  "fixture_version": "1.0",
+  "description": "Malformed wire frames, invalid control JSON inputs, and invalid snapshot archive vectors.",
+  "raw_frame_headers": [
+    {
+      "name": "oversized_payload_exceeds_256kib",
+      "header_hex": "000400010100000000",
+      "expected_error_code": "frame_too_large"
+    },
+    {
+      "name": "unknown_frame_type_0xff",
+      "header_hex": "00000004ff00000000",
+      "expected_error_code": "malformed_frame"
+    },
+    {
+      "name": "control_json_on_nonzero_stream_id",
+      "header_hex": "000000020100000001",
+      "expected_error_code": "malformed_frame"
+    },
+    {
+      "name": "control_json_empty_payload",
+      "header_hex": "000000000100000000",
+      "expected_error_code": "malformed_frame"
+    },
+    {
+      "name": "stream_half_close_with_nonzero_payload",
+      "header_hex": "000000010300000001",
+      "expected_error_code": "malformed_frame"
+    },
+    {
+      "name": "stream_data_on_control_stream_zero",
+      "header_hex": "000000040200000000",
+      "expected_error_code": "malformed_frame"
+    }
+  ],
+  "pre_handshake_requests": [
+    {
+      "name": "status_before_hello",
+      "json": "{\"request_id\":1,\"request\":{\"method\":\"status\"}}",
+      "expected_error_code": "invalid_request"
+    }
+  ],
+  "post_handshake_control_inputs": [
+    {
+      "name": "invalid_json_syntax",
+      "raw_payload": "{not-valid-json",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "raw_podman_hex_id_rejected_as_env_id",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"inspect_environment\",\"params\":{\"env_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "path_traversal_in_env_id",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"inspect_environment\",\"params\":{\"env_id\":\"env_../etc/passwd\"}}}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "unknown_host_bind_mount_field_rejected",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"create_environment\",\"params\":{\"operation_id\":\"op_bad_bind\",\"snapshot_id\":\"snap_0123456789abcdef0123456789abcdef\",\"host_bind_mount\":\"/home/user/project\"}}}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "arbitrary_upstream_host_rejected_in_service_stream",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"open_service_stream\",\"params\":{\"env_id\":\"env_0123456789abcdef\",\"expected_generation\":1,\"internal_port\":3000,\"host\":\"169.254.169.254\"}}}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "zero_internal_port_rejected",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"open_service_stream\",\"params\":{\"env_id\":\"env_0123456789abcdef\",\"expected_generation\":1,\"internal_port\":0}}}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "zero_memory_resource_profile_rejected",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"create_environment\",\"params\":{\"operation_id\":\"op_bad_mem\",\"snapshot_id\":\"snap_0123456789abcdef0123456789abcdef\",\"resources\":{\"cpu_millicores\":1000,\"memory_mib\":0,\"pids_max\":256,\"writable_disk_mib\":512,\"max_shells\":2,\"max_service_streams\":4,\"network\":\"offline\"}}}}",
+      "expected_error_code": "invalid_request"
+    },
+    {
+      "name": "slash_in_operation_id_rejected",
+      "raw_payload": "{\"request_id\":2,\"request\":{\"method\":\"start_environment\",\"params\":{\"operation_id\":\"op/slash\",\"env_id\":\"env_0123456789abcdef\"}}}",
+      "expected_error_code": "invalid_request"
+    }
+  ],
+  "malformed_snapshot_entries": [
+    {
+      "name": "parent_traversal_file",
+      "path": "../outside.txt",
+      "typeflag": "0",
+      "mode_octal": "0644",
+      "linkname": "",
+      "expected_error_code": "snapshot_invalid"
+    },
+    {
+      "name": "absolute_path_file",
+      "path": "/etc/passwd",
+      "typeflag": "0",
+      "mode_octal": "0644",
+      "linkname": "",
+      "expected_error_code": "snapshot_invalid"
+    },
+    {
+      "name": "escaping_relative_symlink",
+      "path": "app/link",
+      "typeflag": "2",
+      "mode_octal": "0777",
+      "linkname": "../../etc/shadow",
+      "expected_error_code": "snapshot_invalid"
+    },
+    {
+      "name": "absolute_symlink",
+      "path": "app/abs",
+      "typeflag": "2",
+      "mode_octal": "0777",
+      "linkname": "/etc/hosts",
+      "expected_error_code": "snapshot_invalid"
+    },
+    {
+      "name": "hardlink_entry",
+      "path": "app/hard",
+      "typeflag": "1",
+      "mode_octal": "0644",
+      "linkname": "app/index.js",
+      "expected_error_code": "snapshot_invalid"
+    },
+    {
+      "name": "fifo_special_file",
+      "path": "app/pipe",
+      "typeflag": "6",
+      "mode_octal": "0644",
+      "linkname": "",
+      "expected_error_code": "snapshot_invalid"
+    },
+    {
+      "name": "setuid_regular_file",
+      "path": "app/suid",
+      "typeflag": "0",
+      "mode_octal": "4755",
+      "linkname": "",
+      "expected_error_code": "snapshot_invalid"
+    }
+  ]
+}

@@ -1,0 +1,211 @@
+# MitiBox Local API Specification (v1.0)
+
+Status: **v1.0 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
+
+This document defines the versioned local Unix-socket API, wire framing, opaque identifier model, bounded snapshot import format, runtime adapter boundary, and downstream client pinning rules for MitiBox.
+
+MitiBox is standalone and has **no dependency on Kithyard**, its board, a Git checkout, or an agent.
+
+---
+
+## 1. Transport & Local Security Boundary
+
+### 1.1 Private Unix Domain Socket Only
+- `mitiboxd` listens **exclusively** on a local Unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`).
+- `mitiboxd` **never** opens a TCP listener or binds to any IP address.
+- Default socket path: `$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock`. If `XDG_RUNTIME_DIR` is unset, `--socket <path>` (or `MITIBOX_SOCKET`) must be supplied explicitly inside a private directory; the daemon never silently falls back to shared `/tmp`.
+
+### 1.2 Directory & Socket Permissions
+- The parent directory must be owned by the daemon's effective UID (`geteuid()`) and have mode `0700` (no group or world access: `mode & 0o077 == 0`). The daemon refuses to bind inside more permissive directories.
+- The bound socket file is set to mode `0600` (owner read/write only).
+
+### 1.3 Same-User Peer Credential Checks
+- Immediately upon accepting a Unix connection (before reading a single byte), `mitiboxd` inspects kernel-authenticated credentials via `SO_PEERCRED` and verifies `peer_uid == geteuid()`. Mismatched peers are dropped immediately.
+- `MitiBoxClient` performs the reciprocal `SO_PEERCRED` check on connect to ensure it is speaking to a daemon owned by the same user.
+
+### 1.4 Safe Stale-Socket Handling
+- Before touching an existing path at `--socket`, `mitiboxd`:
+  1. Acquires an exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` on `<socket_path>.lock` (`0600`). If the lock is held, startup fails with `SocketInUse`.
+  2. Inspects `<socket_path>` with `lstat` (`symlink_metadata`, never following symlinks). Symlinks, regular files, directories, or sockets owned by another UID are rejected without modification.
+  3. Probes an existing socket with `connect()`. If `connect()` succeeds, another listener is active and startup fails with `SocketInUse`. Only when `connect()` returns `ECONNREFUSED` (confirmed stale socket) does the daemon unlink it and bind.
+  4. Records `(dev, ino)` of the bound socket and unlinks it on graceful shutdown only if the path still resolves to that exact `(dev, ino)`.
+
+---
+
+## 2. Framed Wire Transport
+
+Every message on the Unix socket uses a fixed 9-byte big-endian binary header followed by `payload_len` bytes:
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                        payload_len (u32 BE)                   |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+| frame_type(u8)|                stream_id (u32 BE)             |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|   ... stream_id (continued)   |   payload (payload_len bytes) |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+### 2.1 Frame Types
+| Byte | Name | `stream_id` | Payload | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x01` | `ControlJson` | MUST be `0` | Non-empty UTF-8 JSON (`RequestEnvelope` / `ResponseEnvelope`) | Control-plane RPC requests and responses |
+| `0x02` | `StreamData` | MUST be `>= 1` | Raw binary bytes | Shell PTY I/O, internal service traffic, or snapshot archive chunks |
+| `0x03` | `StreamHalfClose` | MUST be `>= 1` | MUST be `0` bytes | Clean write-side EOF on a stream (preserves half-close semantics) |
+| `0x04` | `StreamReset` | MUST be `>= 1` | Optional UTF-8 JSON `ApiError` | Explicit stream cancellation / abort |
+| `0x05` | `StreamWindowUpdate` | MUST be `>= 1` | MUST be 4 bytes (`u32 BE > 0`) | Credit-based flow control window replenishment |
+
+### 2.2 Bounds & Backpressure
+- **Maximum frame payload**: `MAX_FRAME_PAYLOAD_BYTES = 262,144` bytes (256 KiB), verified from the 9-byte header **before** allocating payload buffers. Exceeding it yields `frame_too_large` and terminates the connection.
+- **Credit-based flow control**: Every opened stream advertises `initial_window_bytes` (default 256 KiB). Senders must never send more `StreamData` bytes than remaining window credit. Receivers issue `StreamWindowUpdate` frames as data is consumed. Exceeding window credit is a protocol violation (`malformed_frame`).
+- **Connection & stream caps**: Default limits are advertised in `ServerHello.limits` (`max_streams_per_connection = 32`, `max_frame_payload_bytes = 262144`).
+
+---
+
+## 3. Versioning & Capability Negotiation
+
+### 3.1 Handshake-First Rule
+The very first frame sent by a client after connecting MUST be `ControlJson` carrying `Request::Hello`. Any other method or frame type before handshake fails with `invalid_request` / `malformed_frame` and closes the connection. Handshakes must complete within the daemon's handshake timeout (default 5s).
+
+### 3.2 Version Negotiation (`major.minor`)
+- Current protocol version: **`1.0`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 0`, `MIN_SUPPORTED_MINOR = 0`).
+- `major` MUST match exactly. A client sending `0.x` or `2.x` receives `ErrorCode::ProtocolVersionMismatch` with `client_version`, `server_version`, and `server_min_version` in `error.details`, and the connection closes.
+- Within matching `major`, `negotiated_minor = min(client.minor, server.minor)` provided `client.minor >= server_min_minor`.
+
+### 3.3 Explicit Capabilities
+Capabilities are enumerated in `Capability`:
+- `lifecycle_v1` — create, list, inspect, start, stop, and delete environments
+- `snapshot_import_v1` — bounded `mitibox.snapshot.v1` archive streaming import
+- `shell_attach_v1` — interactive PTY open, attach, resize, signal, detach, and close
+- `service_stream_v1` — internal loopback byte streams by `(env_id, generation, internal_port)`
+- `stream_cancellation_v1` — explicit cancellation of in-flight operations and streams
+
+`ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
+- If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.
+- If a client calls an RPC requiring an unsupported capability, the daemon returns `ErrorCode::UnsupportedCapability`.
+
+---
+
+## 4. Core Types, Opaque Identifiers & Typed Failures
+
+### 4.1 Opaque Identifiers (No Podman Authority)
+Podman container IDs, OCI bundle paths, image references, and host storage paths are **never** accepted as client authority or returned in any API payload.
+
+| Type | Format | Semantics |
+| :--- | :--- | :--- |
+| `EnvironmentId` | `env_<16..=64 lowercase hex>` | Daemon-issued opaque environment identity |
+| `RunGeneration` | `u64` (`0` = never started, `>= 1` = run) | Monotonically incremented on every successful `StartEnvironment` |
+| `SnapshotId` | `snap_<16..=64 lowercase hex>` | Daemon-issued immutable snapshot identity |
+| `SnapshotDigest` | `sha256:<64 lowercase hex>` | Content-addressed SHA-256 of the raw snapshot archive |
+| `OperationId` | `1..=128` ASCII `[A-Za-z0-9._:-]` (not `.` or `..`) | Client-supplied idempotency key for mutating operations |
+| `ShellId` | `sh_<16..=64 lowercase hex>` | Opaque interactive shell session identifier |
+| `ServiceStreamId` | `svc_<16..=64 lowercase hex>` | Opaque internal loopback service stream identifier |
+
+### 4.2 Resource Profile
+`ResourceProfile` specifies bounded per-environment budgets and uses `#[serde(deny_unknown_fields)]` so no host bind mounts or runtime passthrough options can sneak in:
+- `cpu_millicores`: `100..=16_000` (default `1000`)
+- `memory_mib`: `64..=32_768` (default `512`)
+- `pids_max`: `16..=4_096` (default `256`)
+- `writable_disk_mib`: `64..=65_536` (default `2048`)
+- `max_shells`: `1..=16` (default `4`)
+- `max_service_streams`: `1..=64` (default `16`)
+- `network`: `NetworkMode::Offline` (only mode in v1; private network namespace, no host port publishing)
+
+### 4.3 Typed Failures (`ApiError`)
+Every error response carries `{ code, message, retryable, operation_id?, details? }`. Defined `ErrorCode` variants:
+`protocol_version_mismatch`, `unsupported_capability`, `invalid_request`, `frame_too_large`, `malformed_frame`, `unauthorized_peer`, `not_found`, `conflict`, `stale_generation`, `duplicate_operation_conflict`, `invalid_state_transition`, `resource_limit_exceeded`, `snapshot_invalid`, `shell_unavailable`, `shell_lost`, `writer_conflict`, `service_unavailable`, `service_not_listening`, `cancelled`, `timeout`, `runtime_unavailable`, `internal`.
+
+---
+
+## 5. Operation Semantics
+
+### 5.1 Lifecycle & Idempotency
+- **States**: `creating`, `stopped`, `starting`, `running`, `stopping`, `deleting`, `uncertain { reason }`, `failed { reason }`.
+- **Transitions**:
+  - `CreateEnvironment` -> `stopped` at `run_generation = 0`.
+  - `StartEnvironment` (`stopped` -> `running`) increments `run_generation` (`+1`). Starting a previously stopped environment creates a new run generation and does not claim to resurrect prior processes.
+  - `StopEnvironment` (`running` -> `stopped`) validates optional `expected_generation` (returning `stale_generation` on mismatch), invalidates all active shell attachments and service streams for that generation, ends the process tree, and retains persistent environment files.
+  - `DeleteEnvironment` requires the environment to be `stopped`, requires `confirm_env_id == env_id`, validates optional `expected_generation`, and removes only owned private storage. Attempting to delete a `running` environment returns `conflict`.
+- **Client disconnect**: Closing a client Unix socket never stops a running environment.
+- **Duplicate `OperationId` handling**:
+  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`) carry an `OperationId`.
+  - The daemon computes a canonical SHA-256 fingerprint of the request and checks its bounded operation journal:
+    - Same `OperationId` + identical fingerprint -> returns the cached response with `replayed: true` without executing the runtime mutation again.
+    - Same `OperationId` + different fingerprint -> returns `duplicate_operation_conflict`.
+
+### 5.2 Interactive Shell Attach Semantics (`shell_attach_v1`)
+- Every shell RPC (`OpenShell`, `ResizeShell`, `SignalShell`, `DetachShell`, `CloseShell`) binds strictly to `(env_id, expected_generation)` (and `shell_id` once opened). Stale generations or stopped environments are rejected with `stale_generation` / `shell_unavailable`.
+- **Single writer**: At most one `ShellMode::ReadWrite` client may attach to a given `shell_id`; a second writer receives `writer_conflict`. `ShellMode::ReadOnly` observers may attach up to daemon limits.
+- **Detach vs Close**: Disconnecting or calling `DetachShell` leaves the PTY process running inside the container. Reconnecting with `shell_id` resumes the session with bounded replay (`replay_bytes` capped by daemon limit) and sets `replay_truncated = true` when older output was evicted. Uncertain input is never replayed.
+- **Bounds & invalidation**: Per-environment shell count is capped by `ResourceProfile.max_shells`. Slow readers that exhaust window credits are disconnected with `ShellCloseReason::SlowReaderDropped` rather than stalling the container PTY. `StopEnvironment` or a generation advance invalidates all open shell streams (`StreamReset` with `ShellCloseReason::EnvironmentStopped` / `GenerationChanged`). A lost PTY is reported explicitly (`shell_lost`) rather than silently replaced.
+- **Cancellation**: Either side may send `StreamReset` on the shell's `stream_id` to terminate the attachment cleanly.
+
+### 5.3 Internal Service Stream Semantics (`service_stream_v1`)
+- `OpenServiceStream` accepts **only** `{ env_id, expected_generation, internal_port }` where `internal_port` is `1..=65535`. Arbitrary hostnames, IP addresses, and URLs are rejected by the schema (`deny_unknown_fields`).
+- Connects **exclusively** to `127.0.0.1:<internal_port>` inside the target environment's private offline network namespace. Never falls back to host loopback and never publishes host ports.
+- **Protocol preservation**: Raw bidirectional byte stream over `StreamData` + `StreamHalfClose`, preserving HTTP/1.1, HTTP/2, and WebSocket framing and one-sided EOF.
+- **Distinct failure codes**:
+  - `service_unavailable`: environment is stopped/unavailable or namespace connector failed.
+  - `service_not_listening`: namespace connector reached container loopback, and `127.0.0.1:<internal_port>` actively refused the connection.
+- **Bounds & invalidation**: Active streams are capped by `ResourceProfile.max_service_streams` and connection `max_streams_per_connection`, governed by `StreamWindowUpdate` credits. `StopEnvironment`, `DeleteEnvironment`, or generation change immediately resets active streams (`StreamReset`). Either peer may cancel at any time via `StreamReset`.
+
+### 5.4 Cancellation
+- In-flight binary streams (including `ImportSnapshot` uploads, shells, and service streams) are cancelled immediately by sending `StreamReset` on that `stream_id`. For `ImportSnapshot`, a cancelled upload discards all buffered bytes without storing a snapshot and returns `ErrorCode::Cancelled`.
+- Control-plane cancellation is requested via `CancelOperation { operation_id }`.
+
+---
+
+## 6. Bounded Snapshot Import Format (`mitibox.snapshot.v1`)
+
+MitiBox never accepts implicit host bind mounts. To create an environment, a client streams an immutable snapshot archive over `ImportSnapshot` (`SnapshotFormat::UstarV1`).
+
+### 6.1 Archive Format & Limits
+- **Encoding**: Uncompressed POSIX `ustar` tar archive (512-byte blocks, two zero-block terminator). Uncompressed framing eliminates decompression-bomb expansion ambiguity.
+- **Integrity**: Client declares `declared_bytes` and `declared_digest` (`sha256:<64 hex>`). The daemon streams chunks under flow control, rejects streams exceeding `declared_bytes` or `limits.snapshot.max_archive_bytes`, and verifies exact SHA-256 match.
+- **Default bounds** (`SnapshotLimits`):
+  - `max_archive_bytes`: 256 MiB
+  - `max_entry_count`: 50,000
+  - `max_entry_bytes`: 64 MiB
+  - `max_path_bytes`: 512
+  - `max_path_depth`: 32
+- **Allowed entry types**:
+  - Regular files (`'0'` / `'\0'`)
+  - Directories (`'5'`, size MUST be 0)
+  - Relative in-tree symlinks (`'2'`, size MUST be 0) whose normalized target relative to the link's parent directory remains strictly inside the snapshot root (when `allow_relative_symlinks = true`)
+- **Explicitly rejected (`snapshot_invalid`)**:
+  - Path traversal (`..`), non-canonical `.`, leading `/` (absolute paths), backslashes, NUL bytes, duplicate paths, or file/directory ancestor collisions
+  - Escaping relative symlinks or absolute symlinks
+  - Hardlinks (`'1'`), character/block devices (`'3'`, `'4'`), FIFOs (`'6'`), PAX/GNU extension headers
+  - Special permission bits (`setuid`, `setgid`, `sticky`: `mode & 0o7000 != 0`)
+  - Bad header checksums, missing `ustar` magic, non-512-aligned length, or trailing non-zero data
+
+---
+
+## 7. Runtime Adapter Boundary
+
+`mitibox-runtime::RuntimeAdapter` isolates the daemon from container engine specifics:
+- Implementations (`FakeRuntime` today; rootless `PodmanRuntime` in subsequent milestones) accept only validated protocol/runtime structs (`RuntimeImportSnapshot`, `RuntimeCreateEnv`, `RuntimeOpenShell`, `RuntimeOpenServiceStream`).
+- All runtime-internal identifiers (container IDs, storage paths, namespaces) remain private inside the adapter and never cross into `mitibox-protocol`.
+- Missing runtime prerequisites or unsupported features must return explicit `RuntimeUnavailable` or `UnsupportedCapability` errors — never fall back to running commands on the host.
+
+---
+
+## 8. Pinning the Contract from a Downstream Client (Without a Sibling Checkout)
+
+Downstream Rust consumers (for example, a standalone tool or a Kithyard client adapter) must **not** depend on a sibling relative path such as `path = "../mitibox/crates/mitibox-client"`. Instead, pin the contract via one of these reproducible mechanisms:
+
+1. **Pinned Git tag + commit revision (recommended for source builds)**:
+   ```toml
+   [dependencies]
+   mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
+   mitibox-protocol = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
+   ```
+   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.0`) are locked reproducibly.
+
+2. **Packaged crate artifacts / Cargo vendor directory (for offline or air-gapped builds)**:
+   - Run `cargo package -p mitibox-protocol` and `cargo package -p mitibox-client` (or vendor into a local Cargo registry / `[source.<name>]` directory) and reference the exact semver version (`mitibox-client = "=0.1.0"`) without any relative path dependency.
+
+3. **Language-agnostic contract pinning via golden fixtures**:
+   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`) and verify their framing and JSON serialization against `PROTOCOL_VERSION = 1.0`.

@@ -1,0 +1,47 @@
+{
+  "fixture_version": "1.0",
+  "description": "Valid v1 client compatibility vectors for handshake negotiation, status, and opaque-handle boundary checks.",
+  "handshakes": [
+    {
+      "name": "exact_v1_0_client",
+      "request": {
+        "request_id": 1,
+        "request": {
+          "method": "hello",
+          "params": {
+            "client_version": { "major": 1, "minor": 0 },
+            "client_name": "compat-test-client",
+            "client_impl_version": "0.1.0",
+            "required_capabilities": ["lifecycle_v1", "snapshot_import_v1"]
+          }
+        }
+      },
+      "expected_negotiated_version": { "major": 1, "minor": 0 }
+    },
+    {
+      "name": "newer_minor_v1_5_client_negotiates_down_to_server_minor",
+      "request": {
+        "request_id": 1,
+        "request": {
+          "method": "hello",
+          "params": {
+            "client_version": { "major": 1, "minor": 5 },
+            "client_name": "future-minor-client",
+            "required_capabilities": []
+          }
+        }
+      },
+      "expected_negotiated_version": { "major": 1, "minor": 0 }
+    }
+  ],
+  "required_unsupported_capabilities_on_fake_runtime": [
+    "shell_attach_v1",
+    "service_stream_v1"
+  ],
+  "forbidden_response_substrings": [
+    "podman-internal-secret-handle",
+    "container_id",
+    "/var/run/podman",
+    "bind_mount"
+  ]
+}

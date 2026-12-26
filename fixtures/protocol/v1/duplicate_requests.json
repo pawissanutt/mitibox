@@ -1,0 +1,12 @@
+{
+  "fixture_version": "1.0",
+  "description": "Idempotent duplicate OperationId replay and conflicting payload rejection vectors.",
+  "snapshot_import_op_id": "op_fixture_snap_001",
+  "create_env_op_id": "op_fixture_create_001",
+  "create_env_initial_name": "app-copy-1",
+  "create_env_conflicting_name": "app-copy-2",
+  "start_env_op_id": "op_fixture_start_001",
+  "stop_env_op_id": "op_fixture_stop_001",
+  "delete_env_op_id": "op_fixture_delete_001",
+  "expected_conflict_error_code": "duplicate_operation_conflict"
+}

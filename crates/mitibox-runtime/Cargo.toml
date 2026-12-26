@@ -1,0 +1,15 @@
+[package]
+name = "mitibox-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Runtime adapter boundary, bounded snapshot archive validation, and in-memory fake runtime for MitiBox."
+
+[dependencies]
+hex.workspace = true
+mitibox-protocol.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

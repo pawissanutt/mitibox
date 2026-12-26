@@ -1,0 +1,467 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ValidationError;
+use crate::ids::{EnvironmentId, RunGeneration, SnapshotDigest, SnapshotId};
+use crate::version::ProtocolVersion;
+
+/// Discrete feature capabilities negotiated during `Hello`.
+///
+/// Capabilities are explicit: if a daemon/runtime does not support a capability,
+/// it lists it in `unsupported` with a reason and rejects calls requiring it
+/// with `ErrorCode::UnsupportedCapability`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Core environment lifecycle (create, inspect, list, start, stop, delete).
+    LifecycleV1,
+    /// Bounded snapshot archive import (`mitibox.snapshot.v1`).
+    SnapshotImportV1,
+    /// Interactive PTY shell open, attach, resize, signal, detach and close.
+    ShellAttachV1,
+    /// Bidirectional internal loopback service byte streams by environment and port.
+    ServiceStreamV1,
+    /// Explicit cancellation of in-flight operations and streams.
+    StreamCancellationV1,
+}
+
+impl Capability {
+    pub const ALL: &'static [Capability] = &[
+        Capability::LifecycleV1,
+        Capability::SnapshotImportV1,
+        Capability::ShellAttachV1,
+        Capability::ServiceStreamV1,
+        Capability::StreamCancellationV1,
+    ];
+}
+
+impl fmt::Display for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::LifecycleV1 => "lifecycle_v1",
+            Self::SnapshotImportV1 => "snapshot_import_v1",
+            Self::ShellAttachV1 => "shell_attach_v1",
+            Self::ServiceStreamV1 => "service_stream_v1",
+            Self::StreamCancellationV1 => "stream_cancellation_v1",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Explanation for a capability that is explicitly unavailable on the current daemon/runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsupportedCapability {
+    pub capability: Capability,
+    pub reason: String,
+}
+
+/// Negotiated capability summary returned in `ServerHello` and `DaemonStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitySet {
+    pub supported: BTreeSet<Capability>,
+    pub unsupported: Vec<UnsupportedCapability>,
+}
+
+impl CapabilitySet {
+    pub fn supports(&self, cap: Capability) -> bool {
+        self.supported.contains(&cap)
+    }
+
+    pub fn unsupported_reason(&self, cap: Capability) -> Option<&str> {
+        self.unsupported
+            .iter()
+            .find(|u| u.capability == cap)
+            .map(|u| u.reason.as_str())
+    }
+}
+
+/// Network isolation mode for an environment.
+///
+/// Offline private network namespace is the default and only mode in v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    #[default]
+    Offline,
+}
+
+/// Bounded resource profile requested for an environment.
+///
+/// Contains no host paths, bind mounts, or runtime-specific options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceProfile {
+    /// CPU budget in millicores (100..=16_000; 1000 = 1 vCPU).
+    pub cpu_millicores: u32,
+    /// Memory ceiling in MiB (64..=32_768).
+    pub memory_mib: u32,
+    /// Maximum processes/threads inside the environment (16..=4096).
+    pub pids_max: u32,
+    /// Maximum total writable disk budget (project + home + data) in MiB (64..=65_536).
+    pub writable_disk_mib: u32,
+    /// Maximum concurrent interactive shells per environment (1..=16).
+    pub max_shells: u16,
+    /// Maximum concurrent internal service streams per environment (1..=64).
+    pub max_service_streams: u16,
+    /// Network isolation mode (offline by default).
+    #[serde(default)]
+    pub network: NetworkMode,
+}
+
+impl Default for ResourceProfile {
+    fn default() -> Self {
+        Self {
+            cpu_millicores: 1_000,
+            memory_mib: 512,
+            pids_max: 256,
+            writable_disk_mib: 2_048,
+            max_shells: 4,
+            max_service_streams: 16,
+            network: NetworkMode::Offline,
+        }
+    }
+}
+
+impl ResourceProfile {
+    pub const MIN_CPU_MILLICORES: u32 = 100;
+    pub const MAX_CPU_MILLICORES: u32 = 16_000;
+    pub const MIN_MEMORY_MIB: u32 = 64;
+    pub const MAX_MEMORY_MIB: u32 = 32_768;
+    pub const MIN_PIDS_MAX: u32 = 16;
+    pub const MAX_PIDS_MAX: u32 = 4_096;
+    pub const MIN_WRITABLE_DISK_MIB: u32 = 64;
+    pub const MAX_WRITABLE_DISK_MIB: u32 = 65_536;
+    pub const MIN_SHELLS: u16 = 1;
+    pub const MAX_SHELLS: u16 = 16;
+    pub const MIN_SERVICE_STREAMS: u16 = 1;
+    pub const MAX_SERVICE_STREAMS: u16 = 64;
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !(Self::MIN_CPU_MILLICORES..=Self::MAX_CPU_MILLICORES).contains(&self.cpu_millicores) {
+            return Err(ValidationError::OutOfBounds {
+                field: "cpu_millicores",
+                reason: format!(
+                    "must be in {}..={}",
+                    Self::MIN_CPU_MILLICORES,
+                    Self::MAX_CPU_MILLICORES
+                ),
+            });
+        }
+        if !(Self::MIN_MEMORY_MIB..=Self::MAX_MEMORY_MIB).contains(&self.memory_mib) {
+            return Err(ValidationError::OutOfBounds {
+                field: "memory_mib",
+                reason: format!(
+                    "must be in {}..={}",
+                    Self::MIN_MEMORY_MIB,
+                    Self::MAX_MEMORY_MIB
+                ),
+            });
+        }
+        if !(Self::MIN_PIDS_MAX..=Self::MAX_PIDS_MAX).contains(&self.pids_max) {
+            return Err(ValidationError::OutOfBounds {
+                field: "pids_max",
+                reason: format!(
+                    "must be in {}..={}",
+                    Self::MIN_PIDS_MAX,
+                    Self::MAX_PIDS_MAX
+                ),
+            });
+        }
+        if !(Self::MIN_WRITABLE_DISK_MIB..=Self::MAX_WRITABLE_DISK_MIB)
+            .contains(&self.writable_disk_mib)
+        {
+            return Err(ValidationError::OutOfBounds {
+                field: "writable_disk_mib",
+                reason: format!(
+                    "must be in {}..={}",
+                    Self::MIN_WRITABLE_DISK_MIB,
+                    Self::MAX_WRITABLE_DISK_MIB
+                ),
+            });
+        }
+        if !(Self::MIN_SHELLS..=Self::MAX_SHELLS).contains(&self.max_shells) {
+            return Err(ValidationError::OutOfBounds {
+                field: "max_shells",
+                reason: format!("must be in {}..={}", Self::MIN_SHELLS, Self::MAX_SHELLS),
+            });
+        }
+        if !(Self::MIN_SERVICE_STREAMS..=Self::MAX_SERVICE_STREAMS)
+            .contains(&self.max_service_streams)
+        {
+            return Err(ValidationError::OutOfBounds {
+                field: "max_service_streams",
+                reason: format!(
+                    "must be in {}..={}",
+                    Self::MIN_SERVICE_STREAMS,
+                    Self::MAX_SERVICE_STREAMS
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Lifecycle state of an environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum EnvironmentState {
+    Creating,
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Deleting,
+    Uncertain { reason: String },
+    Failed { reason: String },
+}
+
+/// Internal loopback service declaration bound strictly to a numeric port inside the environment.
+///
+/// Arbitrary hostnames, IP addresses, and URLs are intentionally forbidden by the schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredService {
+    pub name: String,
+    pub internal_port: u16,
+}
+
+impl DeclaredService {
+    pub const MAX_NAME_LEN: usize = 64;
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.name.is_empty() || self.name.len() > Self::MAX_NAME_LEN {
+            return Err(ValidationError::OutOfBounds {
+                field: "service.name",
+                reason: format!("length must be 1..={}", Self::MAX_NAME_LEN),
+            });
+        }
+        if !self
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ValidationError::OutOfBounds {
+                field: "service.name",
+                reason: "must contain only ASCII [A-Za-z0-9_-]".to_string(),
+            });
+        }
+        if self.internal_port == 0 {
+            return Err(ValidationError::OutOfBounds {
+                field: "service.internal_port",
+                reason: "must be in 1..=65535".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Observed status of an internal loopback service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStatus {
+    Declared,
+    Listening,
+    NotListening,
+    Unavailable,
+}
+
+/// Inspected service entry returned by `ListServices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceInfo {
+    pub name: String,
+    pub internal_port: u16,
+    pub status: ServiceStatus,
+}
+
+/// Compact view of an environment (contains no Podman container IDs or host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentSummary {
+    pub env_id: EnvironmentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub snapshot_id: SnapshotId,
+    pub state: EnvironmentState,
+    pub run_generation: RunGeneration,
+}
+
+/// Detailed view of an environment (contains no Podman container IDs or host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentDetail {
+    pub env_id: EnvironmentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_digest: SnapshotDigest,
+    pub state: EnvironmentState,
+    pub run_generation: RunGeneration,
+    pub resources: ResourceProfile,
+    pub declared_services: Vec<DeclaredService>,
+    pub active_shells: u16,
+    pub active_service_streams: u16,
+}
+
+/// Supported bounded snapshot archive formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotFormat {
+    /// Uncompressed POSIX ustar archive (`mitibox.snapshot.v1`), strictly validated for
+    /// traversal, escaping links, special files, and byte/entry bounds.
+    #[default]
+    UstarV1,
+}
+
+/// Hard bounds enforced during snapshot import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotLimits {
+    pub max_archive_bytes: u64,
+    pub max_entry_count: u32,
+    pub max_entry_bytes: u64,
+    pub max_path_bytes: u16,
+    pub max_path_depth: u16,
+    pub allow_relative_symlinks: bool,
+}
+
+impl Default for SnapshotLimits {
+    fn default() -> Self {
+        Self {
+            max_archive_bytes: 256 * 1024 * 1024, // 256 MiB
+            max_entry_count: 50_000,
+            max_entry_bytes: 64 * 1024 * 1024, // 64 MiB
+            max_path_bytes: 512,
+            max_path_depth: 32,
+            allow_relative_symlinks: true,
+        }
+    }
+}
+
+/// Metadata for an imported, immutable snapshot stored by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotMetadata {
+    pub snapshot_id: SnapshotId,
+    pub digest: SnapshotDigest,
+    pub format: SnapshotFormat,
+    pub archive_bytes: u64,
+    pub entry_count: u32,
+    pub total_file_bytes: u64,
+}
+
+/// Transport and daemon-level operational bounds advertised during `Hello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonLimits {
+    pub max_frame_payload_bytes: u32,
+    pub max_streams_per_connection: u16,
+    pub default_stream_window_bytes: u32,
+    pub max_environments: u32,
+    pub max_declared_services_per_env: u16,
+    pub snapshot: SnapshotLimits,
+}
+
+impl Default for DaemonLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_payload_bytes: crate::frame::MAX_FRAME_PAYLOAD_BYTES,
+            max_streams_per_connection: 32,
+            default_stream_window_bytes: 256 * 1024,
+            max_environments: 32,
+            max_declared_services_per_env: 16,
+            snapshot: SnapshotLimits::default(),
+        }
+    }
+}
+
+/// High-level runtime readiness reported in `ServerHello` and `DaemonStatus`.
+///
+/// Intentionally omits runtime-specific handles or socket paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeHealth {
+    pub ready: bool,
+    pub summary: String,
+    /// True when the daemon is backed by an in-memory fake/test runtime rather than a
+    /// production container backend.
+    pub is_test_runtime: bool,
+}
+
+/// Daemon status response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonStatus {
+    pub protocol_version: ProtocolVersion,
+    pub daemon_version: String,
+    pub runtime: RuntimeHealth,
+    pub capabilities: CapabilitySet,
+    pub limits: DaemonLimits,
+    pub environment_count: u32,
+    pub running_environment_count: u32,
+    pub snapshot_count: u32,
+}
+
+/// Signals permitted on an interactive shell session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellSignal {
+    Interrupt,
+    Terminate,
+    Hangup,
+}
+
+/// Attachment mode for an interactive shell session.
+///
+/// Only one writer may attach to a shell at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellMode {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+/// Reason a shell attachment or session ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ShellCloseReason {
+    Detached,
+    Exited { code: i32 },
+    Signaled { signal: i32 },
+    EnvironmentStopped,
+    GenerationChanged,
+    SlowReaderDropped,
+    ShellLost,
+    Cancelled,
+}
+
+/// Validate an optional human-readable environment display name.
+pub fn validate_env_name(name: &str) -> Result<(), ValidationError> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(ValidationError::OutOfBounds {
+            field: "name",
+            reason: "length must be 1..=64 bytes".to_string(),
+        });
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ValidationError::OutOfBounds {
+            field: "name",
+            reason: "must contain only ASCII [A-Za-z0-9._-]".to_string(),
+        });
+    }
+    if name == "." || name == ".." {
+        return Err(ValidationError::OutOfBounds {
+            field: "name",
+            reason: "must not be '.' or '..'".to_string(),
+        });
+    }
+    Ok(())
+}
