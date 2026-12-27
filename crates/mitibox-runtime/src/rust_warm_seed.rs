@@ -905,13 +905,20 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         build_rustflags: canonical_settings.rustflags.clone(),
         build_env: canonical_settings.build_env.clone(),
     };
-    let create_args = build_podman_create_args_with_rust(
+    let mut create_args = build_podman_create_args_with_rust(
         &ownership,
         &req.resources,
         split,
         &mnt_dir,
         &resolved_image_id,
         Some(&rust_mounts),
+    );
+    create_args.splice(
+        1..1,
+        [
+            "--label".to_string(),
+            "mitibox.producer=warm_seed".to_string(),
+        ],
     );
     let create_out = Command::new(&req.podman_bin)
         .args(&create_args)
@@ -971,20 +978,20 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
             )
         })?;
 
-    // Always tear down the single-use build container and quotafs mount before auditing/sealing.
-    let _ = Command::new(&req.podman_bin)
-        .args(["rm", "-f", "--ignore", &ownership.container_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    guard.container_name = None;
-    shutdown_quotafs_for_env(&req.podman_bin, &build_root).map_err(|e| {
+    // Always tear down the single-use build container (fail-closed) and quotafs mount before auditing/sealing.
+    let rm_res =
+        crate::podman::force_remove_container_checked(&req.podman_bin, &ownership.container_name);
+    if rm_res.is_ok() {
+        guard.container_name = None;
+    }
+    let umount_res = shutdown_quotafs_for_env(&req.podman_bin, &build_root).map_err(|e| {
         ApiError::new(
             ErrorCode::RuntimeUnavailable,
             format!("failed to unmount seed build quota storage: {e}"),
         )
-    })?;
+    });
+    rm_res?;
+    umount_res?;
 
     if !build_out.status.success() {
         let stderr = String::from_utf8_lossy(&build_out.stderr);

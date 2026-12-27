@@ -8,12 +8,18 @@ storage, reuse diagnostics, regressions, and candidate isolation.
 Isolation & safety invariants:
 - Never edits Kithyard, its gate policy, or any live MitiBox / Cargo cache.
 - Rejects escaping symlinks, absolute symlinks, and symlinked/hardlinked edit targets before edits.
-- Enforces kernel cgroup v2 CPU caps across BOTH host-side harness processes (`systemd-run --user
-  --scope -p CPUQuota=...%`, verified against `/sys/fs/cgroup/.../cpu.max`) AND guest containers
-  (`--cpu-quota`), keeping `host_cpu_millicores + guest_cpu_millicores <= cpu_millicores <= 4000`
-  at all times with `--max-running-envs 1`.
-- Fails closed on teardown and verifies zero leaked containers or mounts belonging to this
-  invocation before starting the next trial or returning success.
+- Enforces ONE single aggregate kernel cgroup v2 CPU ceiling (`<= 4` CPUs total) via a flat
+  transient systemd user slice (`mitibox_bench_<pid>_<rand>.slice`, verified against
+  `/sys/fs/cgroup/.../<slice>/cpu.max`) shared by the benchmark driver (export copying/hashing),
+  all host control-plane processes (`mitiboxd`, `mitibox-quotafs`, `mitibox rust prepare`,
+  `mitibox rust seed-cache` mediator, `mitibox rust seed build` sealing), AND every rootless Podman
+  container (`--cgroup-parent=<slice>`, `--max-running-envs 1`, `--network=none`, `--read-only`,
+  `--cap-drop=ALL`, per-container `--cpu-quota`).
+- Tags every container with an invocation-specific identity (`mitibox.bench_run_id`) and keeps
+  temporary scratch under the invocation's private `work_dir/tmp` (`TMPDIR`).
+- Fails closed on teardown: actively force-removes any remaining cold, daemon-owned, probe, or
+  producer (`compiler_cache` / `warm_seed`) containers and FUSE/overlay mounts belonging to this
+  invocation, and verifies zero leaked containers or mounts before proceeding or returning success.
 """
 
 from __future__ import annotations
@@ -22,9 +28,11 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -130,80 +138,192 @@ def run_cmd(
     return proc
 
 
-def host_cpu_quota_pct(cpu_millicores: int) -> str:
-    # systemd CPUQuota expects percentage of one CPU (e.g. 1000m -> 100%, 500m -> 50%).
+def cpu_quota_pct(cpu_millicores: int) -> str:
+    # systemd CPUQuota expects percentage of one CPU (e.g. 4000m -> 400%, 500m -> 50%).
     pct = cpu_millicores / 10.0
     if pct.is_integer():
         return f"{int(pct)}%"
     return f"{pct:.1f}%"
 
 
-def wrap_host_cgroup_cap(
-    cmd: list[str],
-    *,
-    cpu_millicores: int,
-    memory_mib: int | None = None,
-    pids_max: int | None = None,
-) -> list[str]:
-    wrapped = [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "-p",
-        f"CPUQuota={host_cpu_quota_pct(cpu_millicores)}",
-    ]
-    if memory_mib is not None:
-        wrapped += ["-p", f"MemoryMax={memory_mib}M"]
-    if pids_max is not None:
-        wrapped += ["-p", f"TasksMax={pids_max}"]
-    wrapped += ["--", *cmd]
-    return wrapped
+def parse_podman_labels(raw: str) -> dict[str, str]:
+    """Parse Podman --format '{{.Labels}}' in either comma-separated k=v or Go map[k:v ...] form."""
+    text = raw.strip()
+    if not text or text in ("map[]", "<no value>"):
+        return {}
+    labels: dict[str, str] = {}
+    if text.startswith("map[") and text.endswith("]"):
+        inner = text[4:-1].strip()
+        for tok in inner.split():
+            if ":" in tok:
+                k, v = tok.split(":", 1)
+                labels[k.strip()] = v.strip()
+        return labels
+    for part in text.split(","):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            labels[k.strip()] = v.strip()
+    return labels
 
 
-def probe_host_cgroup_cpu_cap(cpu_millicores: int) -> dict[str, Any]:
-    """Verify systemd-run --user --scope enforces kernel cgroup v2 cpu.max <= cpu_millicores."""
-    if not shutil.which("systemd-run"):
+def _verify_slice_cpu_max_str(slice_name: str, cg_path: str, cpu_max_raw: str, cpu_millicores: int) -> dict[str, Any]:
+    if f"/{slice_name}/" not in cg_path and not cg_path.endswith(f"/{slice_name}"):
         raise RuntimeError(
-            "prerequisite gap: 'systemd-run' not found; cannot enforce kernel cgroup v2 CPU cap on host harness processes"
+            f"prerequisite gap: process cgroup '{cg_path}' is not inside aggregate slice '{slice_name}'"
         )
-    probe_code = (
-        "import json, pathlib; "
-        "cg = pathlib.Path('/proc/self/cgroup').read_text().strip().split(':', 2)[2]; "
-        "d = pathlib.Path('/sys/fs/cgroup' + cg); "
-        "print(json.dumps({'cgroup': cg, 'cpu_max': (d / 'cpu.max').read_text().strip()}))"
-    )
-    cmd = wrap_host_cgroup_cap([sys.executable, "-c", probe_code], cpu_millicores=cpu_millicores)
-    r = run_cmd(cmd)
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"prerequisite gap: systemd-run --user --scope CPU cap probe failed (rc={r.returncode}): {r.stderr.strip()}"
-        )
-    try:
-        info = json.loads(r.stdout.strip().splitlines()[-1])
-    except Exception as exc:
-        raise RuntimeError(
-            f"prerequisite gap: failed to parse systemd-run cgroup probe output ({r.stdout!r}): {exc}"
-        ) from exc
-    parts = str(info.get("cpu_max", "")).split()
+    parts = cpu_max_raw.strip().split()
     if len(parts) != 2 or parts[0] == "max":
         raise RuntimeError(
-            f"prerequisite gap: systemd-run --user --scope did not apply kernel cpu.max limit (got {info.get('cpu_max')!r})"
+            f"prerequisite gap: aggregate slice '{slice_name}' did not apply kernel cpu.max limit (got {cpu_max_raw!r})"
         )
     quota_us, period_us = int(parts[0]), int(parts[1])
-    effective_millicores = round((quota_us / period_us) * 1000.0)
-    if effective_millicores > cpu_millicores + 1:
+    if period_us <= 0 or quota_us <= 0:
         raise RuntimeError(
-            f"prerequisite gap: kernel cpu.max ({quota_us}/{period_us} = {effective_millicores}m) "
-            f"exceeds requested cap ({cpu_millicores}m)"
+            f"prerequisite gap: invalid cpu.max values on aggregate slice '{slice_name}': {cpu_max_raw!r}"
+        )
+    effective_millicores = round((quota_us / period_us) * 1000.0)
+    if effective_millicores > cpu_millicores + 1 or effective_millicores > 4001:
+        raise RuntimeError(
+            f"prerequisite gap: aggregate slice '{slice_name}' kernel cpu.max "
+            f"({quota_us}/{period_us} = {effective_millicores}m) exceeds requested cap ({cpu_millicores}m)"
         )
     return {
-        "mechanism": "systemd-run --user --scope",
+        "mechanism": "single-systemd-user-slice",
         "enforced": True,
-        "probe_cgroup": info["cgroup"],
-        "probe_cpu_max": info["cpu_max"],
+        "slice": slice_name,
+        "driver_cgroup": cg_path,
+        "slice_cpu_max": cpu_max_raw.strip(),
         "effective_millicores": effective_millicores,
     }
+
+
+def verify_active_aggregate_slice(slice_name: str, cpu_millicores: int) -> dict[str, Any]:
+    """Verify the current process runs inside `slice_name` and that the slice's kernel cpu.max <= cpu_millicores."""
+    cg_raw = Path("/proc/self/cgroup").read_text(encoding="utf-8").strip()
+    cg_path = cg_raw.split(":", 2)[2]
+    idx = cg_path.find(f"/{slice_name}")
+    if idx == -1:
+        raise RuntimeError(
+            f"prerequisite gap: current process cgroup '{cg_path}' is not under aggregate slice '{slice_name}'"
+        )
+    slice_rel = cg_path[: idx + len(f"/{slice_name}")]
+    cpu_max_path = Path("/sys/fs/cgroup" + slice_rel) / "cpu.max"
+    if not cpu_max_path.is_file():
+        raise RuntimeError(
+            f"prerequisite gap: aggregate slice cpu.max file '{cpu_max_path}' not found"
+        )
+    return _verify_slice_cpu_max_str(
+        slice_name, cg_path, cpu_max_path.read_text(encoding="utf-8"), cpu_millicores
+    )
+
+
+def probe_single_slice_cgroup_cap(
+    cpu_millicores: int,
+    *,
+    active_slice: str | None = None,
+) -> dict[str, Any]:
+    """Verify a single transient systemd user slice enforces kernel cgroup v2 cpu.max <= cpu_millicores."""
+    if active_slice:
+        return verify_active_aggregate_slice(active_slice, cpu_millicores)
+
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        raise RuntimeError(
+            "prerequisite gap: 'systemd-run' and 'systemctl' are required to enforce a single aggregate cgroup v2 CPU slice"
+        )
+    slice_name = f"mitibox_probe_{os.getpid()}_{secrets.token_hex(4)}.slice"
+    set_r = run_cmd(
+        ["systemctl", "--user", "set-property", "--runtime", slice_name, f"CPUQuota={cpu_quota_pct(cpu_millicores)}"]
+    )
+    if set_r.returncode != 0:
+        raise RuntimeError(
+            f"prerequisite gap: failed to configure transient slice '{slice_name}': {set_r.stderr.strip()}"
+        )
+    try:
+        probe_code = (
+            "import json, pathlib; "
+            "cg = pathlib.Path('/proc/self/cgroup').read_text().strip().split(':', 2)[2]; "
+            f"s = '/{slice_name}'; "
+            "idx = cg.find(s); "
+            "parent = pathlib.Path('/sys/fs/cgroup' + (cg[:idx+len(s)] if idx != -1 else cg)); "
+            "print(json.dumps({'cgroup': cg, 'cpu_max': (parent / 'cpu.max').read_text().strip()}))"
+        )
+        r = run_cmd(
+            ["systemd-run", "--user", "--scope", f"--slice={slice_name}", "--quiet", "--", sys.executable, "-c", probe_code]
+        )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"prerequisite gap: systemd-run --user --scope --slice={slice_name} failed (rc={r.returncode}): {r.stderr.strip()}"
+            )
+        try:
+            info = json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception as exc:
+            raise RuntimeError(
+                f"prerequisite gap: failed to parse single-slice cgroup probe output ({r.stdout!r}): {exc}"
+            ) from exc
+        return _verify_slice_cpu_max_str(
+            slice_name, str(info.get("cgroup", "")), str(info.get("cpu_max", "")), cpu_millicores
+        )
+    finally:
+        run_cmd(["systemctl", "--user", "stop", slice_name])
+        run_cmd(["systemctl", "--user", "revert", slice_name])
+
+
+def enter_single_aggregate_slice(argv: list[str], cpu_millicores: int) -> int:
+    """Re-exec the entire benchmark inside ONE transient systemd user slice with kernel cpu.max <= cpu_millicores."""
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        raise RuntimeError(
+            "prerequisite gap: 'systemd-run' and 'systemctl' are required to enforce a single aggregate cgroup v2 CPU slice"
+        )
+    bench_run_id = f"mbxbench_{os.getpid()}_{secrets.token_hex(6)}"
+    slice_name = f"mitibox_bench_{os.getpid()}_{secrets.token_hex(4)}.slice"
+    set_r = run_cmd(
+        ["systemctl", "--user", "set-property", "--runtime", slice_name, f"CPUQuota={cpu_quota_pct(cpu_millicores)}"]
+    )
+    if set_r.returncode != 0:
+        raise RuntimeError(
+            f"prerequisite gap: failed to set CPUQuota on aggregate slice '{slice_name}': {set_r.stderr.strip()}"
+        )
+
+    child_env = os.environ.copy()
+    child_env["MITIBOX_BENCH_ACTIVE_SLICE"] = slice_name
+    child_env["MITIBOX_PODMAN_CGROUP_PARENT"] = slice_name
+    child_env["MITIBOX_BENCH_RUN_ID"] = bench_run_id
+
+    child: subprocess.Popen[Any] | None = None
+
+    def forward_signal(signum: int, _frame: Any) -> None:
+        if child is not None and child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except OSError:
+                pass
+
+    prev_sigterm = signal.signal(signal.SIGTERM, forward_signal)
+    prev_sigint = signal.signal(signal.SIGINT, forward_signal)
+    try:
+        cmd = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            f"--slice={slice_name}",
+            "--quiet",
+            "--",
+            sys.executable,
+            str(Path(__file__).resolve()),
+            *argv,
+        ]
+        child = subprocess.Popen(cmd, env=child_env)
+        while True:
+            try:
+                return child.wait()
+            except KeyboardInterrupt:
+                forward_signal(signal.SIGINT, None)
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        run_cmd(["systemctl", "--user", "stop", slice_name])
+        run_cmd(["systemctl", "--user", "revert", slice_name])
 
 
 def sample_host(elapsed_s: float, cpu_affinity: int) -> dict[str, Any]:
@@ -431,47 +551,77 @@ def parse_cargo_timings_html(
             "bin_units": [],
         }
 
-    min_start = min(float(u["start"]) for u in units)
-    bin_units = []
-    non_bin_units = []
-    for u in units:
-        target = str(u.get("target", ""))
-        if '"bin"' in target or target.strip().endswith('"bin"'):
-            bin_units.append(u)
-        else:
-            non_bin_units.append(u)
+    def _parse_num(rec: Any, field: str) -> float:
+        if not isinstance(rec, dict):
+            raise TypeError(f"UNIT_DATA entry is {type(rec).__name__}, expected dict")
+        val = rec[field]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise TypeError(f"UNIT_DATA entry field '{field}' is {type(val).__name__}, expected number")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"UNIT_DATA entry field '{field}' is not finite: {val!r}")
+        if field == "duration" and fval < 0.0:
+            raise ValueError(f"UNIT_DATA entry field 'duration' is negative: {val!r}")
+        return fval
 
-    if bin_units:
-        first_bin_start = min(float(u["start"]) for u in bin_units)
-        last_bin_end = max(float(u["start"]) + float(u["duration"]) for u in bin_units)
-        bin_span = max(0.0, last_bin_end - first_bin_start)
-        if non_bin_units:
-            last_non_bin_end = max(float(u["start"]) + float(u["duration"]) for u in non_bin_units)
-            non_bin_span = max(0.0, last_non_bin_end - min_start)
-            link_tail = max(0.0, last_bin_end - max(first_bin_start, last_non_bin_end))
-        else:
-            non_bin_span = 0.0
-            link_tail = bin_span
-    else:
-        max_end = max(float(u["start"]) + float(u["duration"]) for u in units)
-        non_bin_span = max(0.0, max_end - min_start)
-        bin_span = 0.0
-        link_tail = 0.0
+    try:
+        parsed_units: list[tuple[dict[str, Any], float, float]] = [
+            (u, _parse_num(u, "start"), _parse_num(u, "duration")) for u in units
+        ]
+        min_start = min(start for _, start, _ in parsed_units)
+        bin_units: list[tuple[dict[str, Any], float, float]] = []
+        non_bin_units: list[tuple[dict[str, Any], float, float]] = []
+        for entry in parsed_units:
+            u = entry[0]
+            target = str(u.get("target", ""))
+            if '"bin"' in target or target.strip().endswith('"bin"'):
+                bin_units.append(entry)
+            else:
+                non_bin_units.append(entry)
 
-    bin_summary = [
-        {
-            "name": u.get("name"),
-            "target": str(u.get("target", "")).strip(),
-            "start_s": round(float(u["start"]), 4),
-            "duration_s": round(float(u["duration"]), 4),
-            "sections": u.get("sections"),
+        if bin_units:
+            first_bin_start = min(start for _, start, _ in bin_units)
+            last_bin_end = max(start + dur for _, start, dur in bin_units)
+            bin_span = max(0.0, last_bin_end - first_bin_start)
+            if non_bin_units:
+                last_non_bin_end = max(start + dur for _, start, dur in non_bin_units)
+                non_bin_span = max(0.0, last_non_bin_end - min_start)
+                link_tail = max(0.0, last_bin_end - max(first_bin_start, last_non_bin_end))
+            else:
+                non_bin_span = 0.0
+                link_tail = bin_span
+        else:
+            max_end = max(start + dur for _, start, dur in parsed_units)
+            non_bin_span = max(0.0, max_end - min_start)
+            bin_span = 0.0
+            link_tail = 0.0
+
+        bin_summary = [
+            {
+                "name": u.get("name"),
+                "target": str(u.get("target", "")).strip(),
+                "start_s": round(start, 4),
+                "duration_s": round(dur, 4),
+                "sections": u.get("sections"),
+            }
+            for u, start, dur in bin_units
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        return {
+            "available": False,
+            "error": f"unsupported UNIT_DATA schema: {exc}",
+            "units_compiled": None,
+            "cargo_fingerprint_s": None,
+            "non_bin_compile_s": None,
+            "bin_codegen_and_link_s": None,
+            "link_tail_s": None,
+            "bin_units": [],
         }
-        for u in bin_units
-    ]
+
     return {
         "available": True,
         "error": None,
-        "units_compiled": len(units),
+        "units_compiled": len(parsed_units),
         "cargo_fingerprint_s": round(min_start, 4),
         "non_bin_compile_s": round(non_bin_span, 4),
         "bin_codegen_and_link_s": round(bin_span, 4),
@@ -660,7 +810,14 @@ def resolve_pinned_image(podman_bin: str, explicit: str | None, default_tag: str
     return f"{repo}@{digest}", img_id
 
 
-def probe_image_toolchain(podman_bin: str, image_id: str, guest_cpu_millicores: int) -> dict[str, Any]:
+def probe_image_toolchain(
+    podman_bin: str,
+    image_id: str,
+    cpu_millicores: int,
+    *,
+    cgroup_parent: str | None = None,
+    bench_run_id: str | None = None,
+) -> dict[str, Any]:
     script = """
 set -eu
 wrap="$(/usr/local/bin/mitibox-rustc-wrap --mitibox-self-check)"
@@ -674,20 +831,48 @@ printf "RUSTC_VV_START\\n"
 rustc -Vv
 printf "RUSTC_VV_END\\n"
 """
-    cpu_quota = max(100, min(4000, guest_cpu_millicores)) * 100
-    r = run_cmd(
-        [
-            podman_bin, "run", "--rm", "--pull=never", "--network=none",
-            "--read-only", "--read-only-tmpfs=false",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
-            "--userns=keep-id:uid=1000,gid=1000", "--user=1000:1000",
-            "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
-            "--cpu-period=100000", "--cpu-quota", str(cpu_quota),
-            "--memory", "512m", "--memory-swap", "512m", "--pids-limit", "64",
-            image_id, "/bin/sh", "-c", script,
-        ],
-        check=True,
-    )
+    cpu_quota = max(100, min(4000, cpu_millicores)) * 100
+    probe_name = f"mbx-bench-probe-{bench_run_id or os.getpid()}-{secrets.token_hex(4)}"
+    cmd = [
+        podman_bin, "run",
+        "--name", probe_name,
+        "--label", "mitibox.managed=true",
+        "--label", "mitibox.producer=image_probe",
+    ]
+    if bench_run_id:
+        cmd += ["--label", f"mitibox.bench_run_id={bench_run_id}"]
+    if cgroup_parent:
+        cmd += ["--cgroup-parent", cgroup_parent]
+    cmd += [
+        "--pull=never", "--network=none",
+        "--read-only", "--read-only-tmpfs=false",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
+        "--userns=keep-id:uid=1000,gid=1000", "--user=1000:1000",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+        "--cpu-period=100000", "--cpu-quota", str(cpu_quota),
+        "--memory", "512m", "--memory-swap", "512m", "--pids-limit", "64",
+        image_id, "/bin/sh", "-c", script,
+    ]
+    observed_cgroup_parent: str | None = None
+    try:
+        r = run_cmd(cmd, check=True)
+        if cgroup_parent:
+            insp = run_cmd([podman_bin, "inspect", "--format", "{{.HostConfig.CgroupParent}}", probe_name])
+            if insp.returncode != 0 or insp.stdout.strip() != cgroup_parent:
+                raise RuntimeError(
+                    f"prerequisite gap: Podman did not place probe container inside aggregate slice '{cgroup_parent}' "
+                    f"(observed={insp.stdout.strip()!r}, rc={insp.returncode}, stderr={insp.stderr.strip()!r})"
+                )
+            observed_cgroup_parent = insp.stdout.strip()
+    finally:
+        rm_r = run_cmd([podman_bin, "rm", "-f", probe_name])
+        if rm_r.returncode != 0:
+            chk = run_cmd([podman_bin, "ps", "-a", "--filter", f"name=^{probe_name}$", "--format", "{{.ID}}"])
+            if chk.returncode != 0 or chk.stdout.strip():
+                raise RuntimeError(
+                    f"failed to remove probe container '{probe_name}' (rc={rm_r.returncode}): {rm_r.stderr.strip()}"
+                )
+
     info: dict[str, Any] = {}
     vv_lines: list[str] = []
     in_vv = False
@@ -704,6 +889,8 @@ printf "RUSTC_VV_END\\n"
             k, v = line.split("=", 1)
             info[k.lower()] = v.strip()
     info["rustc_vv"] = "\n".join(vv_lines)
+    if observed_cgroup_parent:
+        info["podman_cgroup_parent"] = observed_cgroup_parent
     return info
 
 
@@ -848,7 +1035,8 @@ def compute_source_tree_sha256(root: Path) -> str:
             if stat.S_ISLNK(st.st_mode):
                 records.append((rel, "L", os.readlink(p)))
             else:
-                records.append((rel, "F", f"{st.st_size}:{sha256_file(p)}"))
+                exec_bit = "1" if (st.st_mode & 0o111) else "0"
+                records.append((rel, "F", f"{exec_bit}:{st.st_size}:{sha256_file(p)}"))
     records.sort()
     h = hashlib.sha256()
     for rel, kind, val in records:
@@ -991,14 +1179,20 @@ def probe_reflink_support(work_dir: Path) -> bool:
         dst.unlink(missing_ok=True)
 
 
+def check_fuse_device_accessible() -> bool:
+    fuse = Path("/dev/fuse")
+    return fuse.exists() and os.access(fuse, os.R_OK | os.W_OK)
+
+
 def probe_host_facts(
     work_dir: Path,
     podman_bin: str,
     quotafs_bin: Path,
     bin_dir: Path,
     *,
-    host_cpu_millicores: int,
+    cpu_millicores: int,
     require_cow: bool,
+    active_slice: str | None = None,
 ) -> dict[str, Any]:
     affinity = len(os.sched_getaffinity(0))
     uname = run_cmd(["uname", "-srmo"], check=True).stdout.strip()
@@ -1031,10 +1225,10 @@ def probe_host_facts(
         raise RuntimeError(
             f"prerequisite gap: rootless Podman is required (detected rootless={rootless_str!r})"
         )
-    if not Path("/dev/fuse").exists() or not os.access("/dev/fuse", os.R_OK | os.W_OK):
+    if not check_fuse_device_accessible():
         raise RuntimeError("prerequisite gap: /dev/fuse is missing or inaccessible for mitibox-quotafs")
 
-    host_cgroup_cap = probe_host_cgroup_cpu_cap(host_cpu_millicores)
+    aggregate_cgroup_cap = probe_single_slice_cgroup_cap(cpu_millicores, active_slice=active_slice)
 
     bins = {}
     for bname in ("mitibox", "mitiboxd", "mitibox-quotafs"):
@@ -1083,7 +1277,7 @@ def probe_host_facts(
             "cgroups_version": cgroups_version,
             "rootless": True,
         },
-        "host_cgroup_cpu_cap": host_cgroup_cap,
+        "aggregate_cgroup_cpu_cap": aggregate_cgroup_cap,
         "fuse_probe_ok": True,
         "cow_capabilities": {
             "reflink": reflink_ok,
@@ -1169,9 +1363,12 @@ class BenchmarkRunner:
         self.podman = resolve_podman_bin(args.podman_bin)
         self.cpu_affinity = len(os.sched_getaffinity(0))
 
-        self.host_cpu_millicores = args.host_cpu_millicores
-        self.guest_cpu_millicores = args.cpu_millicores - args.host_cpu_millicores
-        self.total_cpu_millicores = args.cpu_millicores
+        self.cpu_millicores = args.cpu_millicores
+        self.active_slice = os.environ.get("MITIBOX_BENCH_ACTIVE_SLICE") or None
+        self.bench_run_id = (
+            os.environ.get("MITIBOX_BENCH_RUN_ID")
+            or f"mbxbench_{os.getpid()}_{secrets.token_hex(6)}"
+        )
 
         self.schedule = validate_schedule(
             [m.strip() for m in args.modes.split(",") if m.strip()],
@@ -1197,16 +1394,19 @@ class BenchmarkRunner:
             "kithyard-daemon",
         ]
 
-        # Short /tmp root so Unix sockets stay strictly under Linux SUN_LEN (108 bytes).
-        self.work_dir = Path(tempfile.mkdtemp(prefix="mbx-ky-"))
+        # Short /tmp root tagged with invocation identity so Unix sockets stay strictly under Linux SUN_LEN (108 bytes).
+        self.work_dir = Path(tempfile.mkdtemp(prefix=f"mbx-{self.bench_run_id[-8:]}-"))
         os.chmod(self.work_dir, 0o700)
+        self.tmp_dir = self.work_dir / "tmp"
+        self.tmp_dir.mkdir(mode=0o700)
         self.state_dir = self.work_dir / "s"
         self.state_dir.mkdir(mode=0o700)
         self.sock = self.work_dir / "d.sock"
         self.daemon: subprocess.Popen[Any] | None = None
         self.daemon_log_fh: Any | None = None
 
-        self.cold_name_prefix = f"mbx-bench-cold-{os.getpid()}-"
+        self.cold_name_prefix = f"mbx-bench-cold-{self.bench_run_id}-"
+        self.probe_name_prefix = f"mbx-bench-probe-{self.bench_run_id}-"
         self.preexisting_container_ids: set[str] = self._list_all_container_ids()
         self.created_env_ids: set[str] = set()
         self.active_env_ids: list[str] = []
@@ -1237,11 +1437,63 @@ class BenchmarkRunner:
         self.trials: list[dict[str, Any]] = []
         self.seeds_meta: dict[str, Any] = {}
 
+    def subproc_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["TMPDIR"] = str(self.tmp_dir)
+        env["MITIBOX_BENCH_RUN_ID"] = self.bench_run_id
+        if self.active_slice:
+            env["MITIBOX_PODMAN_CGROUP_PARENT"] = self.active_slice
+        return env
+
+    def _list_all_containers(self, *, check: bool = False) -> list[tuple[str, str, str, dict[str, str]]]:
+        r = run_cmd(
+            [self.podman, "ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Labels}}"],
+            check=check,
+        )
+        if r.returncode != 0:
+            return []
+        rows: list[tuple[str, str, str, dict[str, str]]] = []
+        for line in r.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            cid = parts[0].strip()
+            cname = parts[1].strip() if len(parts) > 1 else ""
+            cstate = parts[2].strip() if len(parts) > 2 else ""
+            labels = parse_podman_labels(parts[3] if len(parts) > 3 else "")
+            rows.append((cid, cname, cstate, labels))
+        return rows
+
     def _list_all_container_ids(self) -> set[str]:
         r = run_cmd([self.podman, "ps", "-a", "--no-trunc", "--format", "{{.ID}}"])
         if r.returncode != 0:
             return set()
         return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+    def _is_invocation_container(self, cid: str, cname: str, cstate: str, labels: dict[str, str]) -> bool:
+        if cid in self.preexisting_container_ids:
+            return False
+        if labels.get("mitibox.bench_run_id") == self.bench_run_id:
+            return True
+        if labels.get("mitibox.producer"):
+            return True
+        env_id = labels.get("mitibox.env_id")
+        if env_id is not None and (env_id in self.created_env_ids or env_id in self.active_env_ids):
+            return True
+        if (
+            cname.startswith(self.cold_name_prefix)
+            or cname.startswith(self.probe_name_prefix)
+            or cname.startswith("mitibox-seed-build-")
+            or cname.startswith("mitibox-seed-cache-")
+            or "mitibox-seed" in cname
+        ):
+            return True
+        # Catch newly spawned active/unlabeled containers (e.g. an interrupted producer)
+        if cstate.lower() in ("running", "created", "paused", "restarting"):
+            return True
+        if env_id is not None:
+            return True
+        return False
 
     def terminate_in_flight_children(self) -> None:
         for p in list(self.active_child_procs):
@@ -1260,41 +1512,24 @@ class BenchmarkRunner:
     def assert_no_leaked_resources(self, *, allowed_stopped_env_ids: set[str] | None = None) -> None:
         """Fail closed if any container or mount created by this invocation leaked."""
         allowed = allowed_stopped_env_ids or set()
-        r = run_cmd(
-            [self.podman, "ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Labels}}"],
-            check=True,
-        )
         leaked_containers: list[str] = []
-        for line in r.stdout.splitlines():
-            if not line.strip():
-                continue
-            parts = line.split("\t")
-            cid = parts[0]
-            cname = parts[1] if len(parts) > 1 else ""
-            cstate = parts[2] if len(parts) > 2 else ""
-            clabels = parts[3] if len(parts) > 3 else ""
+        for cid, cname, cstate, labels in self._list_all_containers(check=True):
             if cid in self.preexisting_container_ids:
                 continue
-            env_match = re.search(r"mitibox\.env_id=([^,\s}\]]+)", clabels)
-            env_id = env_match.group(1) if env_match else None
+            env_id = labels.get("mitibox.env_id")
             if env_id is not None and env_id in allowed:
-                if cstate.lower() == "running":
+                if cstate.lower() in ("running", "created", "paused", "restarting"):
                     leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate}, env={env_id} expected stopped)")
                 continue
-            if (
-                cname.startswith(self.cold_name_prefix)
-                or (env_id is not None and env_id in self.created_env_ids)
-                or cname.startswith("mitibox-seed-build-")
-                or "mitibox-seed" in cname
-            ):
-                leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate})")
-            elif env_id is not None:
-                leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate}, env={env_id})")
+            if self._is_invocation_container(cid, cname, cstate, labels):
+                producer = labels.get("mitibox.producer")
+                extra = f", producer={producer}" if producer else (f", env={env_id}" if env_id else "")
+                leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate}{extra})")
 
         if leaked_containers:
             raise RuntimeError(f"leaked benchmark container(s) detected: {', '.join(leaked_containers)}")
 
-        # Also verify no leaked FUSE/overlay mounts remain under work_dir (except allowed stopped envs have none).
+        # Also verify no leaked FUSE/overlay mounts remain under work_dir.
         mi = run_cmd([self.podman, "unshare", "cat", "/proc/self/mountinfo"], check=True)
         leaked_mounts = [
             ln.strip() for ln in mi.stdout.splitlines() if str(self.work_dir) in ln
@@ -1379,9 +1614,44 @@ class BenchmarkRunner:
                 self.active_env_ids.remove(env_id)
         return errors
 
-    def cleanup(self) -> None:
-        """Fail-closed cleanup of all invocation containers, mounts, daemon, and scratch directory."""
+    def _force_remove_remaining_invocation_containers(self) -> list[str]:
+        """Actively remove any remaining invocation containers (cold, daemon-owned, probes, and BOTH producers)."""
         errors: list[str] = []
+        try:
+            rows = self._list_all_containers(check=True)
+        except Exception as exc:
+            return [f"failed to list containers for invocation cleanup: {exc}"]
+
+        for cid, cname, cstate, labels in rows:
+            if not self._is_invocation_container(cid, cname, cstate, labels):
+                continue
+            target = cid or cname
+            rm_r = run_cmd([self.podman, "rm", "-f", target])
+            if rm_r.returncode != 0:
+                chk = run_cmd([self.podman, "ps", "-a", "--no-trunc", "--filter", f"id={cid}", "--format", "{{.ID}}"])
+                if chk.returncode != 0 or chk.stdout.strip():
+                    errors.append(
+                        f"failed to remove invocation container {cid[:12]} ({cname}, state={cstate}, rc={rm_r.returncode}): {rm_r.stderr.strip()}"
+                    )
+        return errors
+
+    def cleanup(self) -> None:
+        """Fail-closed cleanup of all invocation containers (including producers), mounts, daemon, and scratch directory."""
+        errors: list[str] = []
+
+        self.terminate_in_flight_children()
+        for p in list(self.active_child_procs):
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                    p.wait(timeout=5)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        self.active_child_procs.clear()
 
         for cname in list(self.active_cold_containers):
             errors.extend(self._remove_cold_container_and_mount(cname, None, None, None, None))
@@ -1393,6 +1663,9 @@ class BenchmarkRunner:
                 errors.extend(self._stop_and_delete_env(eid))
         elif self.active_env_ids:
             errors.append(f"daemon socket missing while active environments remained: {self.active_env_ids}")
+
+        # Actively force-remove any remaining producer (compiler_cache / warm_seed), probe, or orphaned containers.
+        errors.extend(self._force_remove_remaining_invocation_containers())
 
         if self.daemon is not None:
             if self.daemon.poll() is None:
@@ -1406,6 +1679,20 @@ class BenchmarkRunner:
         if self.daemon_log_fh is not None:
             self.daemon_log_fh.close()
             self.daemon_log_fh = None
+
+        # Attempt to unmount any leftover FUSE/overlay mount under work_dir (e.g. interrupted warm-seed producer).
+        mi = run_cmd([self.podman, "unshare", "cat", "/proc/self/mountinfo"])
+        if mi.returncode == 0:
+            mountpoints: list[str] = []
+            for ln in mi.stdout.splitlines():
+                if str(self.work_dir) in ln:
+                    flds = ln.split()
+                    if len(flds) >= 5:
+                        mountpoints.append(flds[4])
+            for mp in sorted(set(mountpoints), key=len, reverse=True):
+                um = run_cmd([self.podman, "unshare", "fusermount3", "-u", mp])
+                if um.returncode != 0:
+                    run_cmd([self.podman, "unshare", "umount", "-l", mp])
 
         try:
             self.assert_no_leaked_resources()
@@ -1438,14 +1725,18 @@ class BenchmarkRunner:
             "--rust-cache-max-mib", str(self.args.cache_max_mib),
             "--rust-cache-project-max-mib", str(self.args.cache_max_mib),
             "--max-running-envs", "1",
-            "--max-total-cpu-millicores", str(self.guest_cpu_millicores),
+            "--max-total-cpu-millicores", str(self.cpu_millicores),
             "--max-total-memory-mib", str(self.args.memory_mib + 2048),
             "--max-total-pids", str(self.args.pids_max),
             "--max-total-writable-disk-mib", str(self.args.writable_disk_mib * 2),
             "--quotafs-bin", str(self.quotafs),
         ]
-        capped_cmd = wrap_host_cgroup_cap(daemon_cmd, cpu_millicores=self.host_cpu_millicores)
-        self.daemon = subprocess.Popen(capped_cmd, stdout=self.daemon_log_fh, stderr=subprocess.STDOUT)
+        self.daemon = subprocess.Popen(
+            daemon_cmd,
+            env=self.subproc_env(),
+            stdout=self.daemon_log_fh,
+            stderr=subprocess.STDOUT,
+        )
         for _ in range(150):
             if self.sock.exists():
                 r = run_cmd([str(self.mitibox), "--socket", str(self.sock), "--json", "status"])
@@ -1593,7 +1884,7 @@ class BenchmarkRunner:
         os.chmod(dot_cargo, 0o500)
 
         split = writable_budget_split(self.args.writable_disk_mib)
-        cpu_quota = self.guest_cpu_millicores * 100
+        cpu_quota = self.cpu_millicores * 100
         qproc: subprocess.Popen[str] | None = None
         qpid: int | None = None
         teardown_errors: list[str] = []
@@ -1601,19 +1892,17 @@ class BenchmarkRunner:
         t_setup0 = time.monotonic()
         try:
             shutil.copytree(src_dir, backing / "project", symlinks=True)
-            qcmd = wrap_host_cgroup_cap(
-                [
-                    self.podman, "unshare", str(self.quotafs),
-                    "--backing", str(backing),
-                    "--mountpoint", str(mnt),
-                    "--budget-bytes", str(split["persistent_bytes"]),
-                    "--persist",
-                    "--pid-file", str(pid_file),
-                ],
-                cpu_millicores=self.host_cpu_millicores,
-            )
+            qcmd = [
+                self.podman, "unshare", str(self.quotafs),
+                "--backing", str(backing),
+                "--mountpoint", str(mnt),
+                "--budget-bytes", str(split["persistent_bytes"]),
+                "--persist",
+                "--pid-file", str(pid_file),
+            ]
             qproc = subprocess.Popen(
                 qcmd,
+                env=self.subproc_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1632,6 +1921,13 @@ class BenchmarkRunner:
             create_cmd = [
                 self.podman, "create",
                 "--name", cname,
+                "--label", "mitibox.managed=true",
+                "--label", "mitibox.producer=cold_private",
+                "--label", f"mitibox.bench_run_id={self.bench_run_id}",
+            ]
+            if self.active_slice:
+                create_cmd += ["--cgroup-parent", self.active_slice]
+            create_cmd += [
                 "--pull=never",
                 "--network=none",
                 "--pid=private",
@@ -1783,7 +2079,7 @@ class BenchmarkRunner:
             "--project", PROJECT_ID,
             "--trust-boundary", TRUST_BOUNDARY,
             "--rust-bundle", self.bundle_id,
-            "--cpu-millicores", str(self.guest_cpu_millicores),
+            "--cpu-millicores", str(self.cpu_millicores),
             "--memory-mib", str(self.args.memory_mib),
             "--pids-max", str(self.args.pids_max),
             "--writable-disk-mib", str(self.args.writable_disk_mib),
@@ -1939,7 +2235,7 @@ class BenchmarkRunner:
             "--project", PROJECT_ID,
             "--trust-boundary", TRUST_BOUNDARY,
             "--rust-bundle", self.bundle_id,
-            "--cpu-millicores", str(self.guest_cpu_millicores),
+            "--cpu-millicores", str(self.cpu_millicores),
             "--memory-mib", str(self.args.memory_mib),
             "--pids-max", str(self.args.pids_max),
             "--writable-disk-mib", str(self.args.writable_disk_mib),
@@ -2081,17 +2377,15 @@ class BenchmarkRunner:
 
         cc_before = json.loads(
             run_cmd(
-                wrap_host_cgroup_cap(
-                    [
-                        str(self.mitibox), "--json", "rust", "cache-stats",
-                        "--project", PROJECT_ID,
-                        "--trust-boundary", TRUST_BOUNDARY,
-                        "--image", self.rust_image,
-                        "--state-dir", str(self.state_dir),
-                        "--podman-bin", self.podman,
-                    ],
-                    cpu_millicores=self.host_cpu_millicores,
-                ),
+                [
+                    str(self.mitibox), "--json", "rust", "cache-stats",
+                    "--project", PROJECT_ID,
+                    "--trust-boundary", TRUST_BOUNDARY,
+                    "--image", self.rust_image,
+                    "--state-dir", str(self.state_dir),
+                    "--podman-bin", self.podman,
+                ],
+                env=self.subproc_env(),
                 check=True,
             ).stdout
         )
@@ -2109,7 +2403,7 @@ class BenchmarkRunner:
                 "--rust-warm-seed", self.seed_id,
                 "--rust-warm-seed-mode", "require",
                 "--rust-base-rev", self.kithyard_rev,
-                "--cpu-millicores", str(self.guest_cpu_millicores),
+                "--cpu-millicores", str(self.cpu_millicores),
                 "--memory-mib", str(self.args.memory_mib),
                 "--pids-max", str(self.args.pids_max),
                 "--writable-disk-mib", str(self.args.writable_disk_mib),
@@ -2171,35 +2465,31 @@ class BenchmarkRunner:
 
         # 4. Verify shared warm seed integrity & shared compiler cache immutability
         seed_verify_r = run_cmd(
-            wrap_host_cgroup_cap(
-                [
-                    str(self.mitibox), "--json", "rust", "seed", "verify",
-                    "--seed", self.seed_id,
-                    "--project", PROJECT_ID,
-                    "--trust-boundary", TRUST_BOUNDARY,
-                    "--image", self.rust_image,
-                    "--dep-bundle", self.bundle_id,
-                    "--source", str(self.export_base),
-                    "--state-dir", str(self.state_dir),
-                    "--podman-bin", self.podman,
-                ],
-                cpu_millicores=self.host_cpu_millicores,
-            ),
+            [
+                str(self.mitibox), "--json", "rust", "seed", "verify",
+                "--seed", self.seed_id,
+                "--project", PROJECT_ID,
+                "--trust-boundary", TRUST_BOUNDARY,
+                "--image", self.rust_image,
+                "--dep-bundle", self.bundle_id,
+                "--source", str(self.export_base),
+                "--state-dir", str(self.state_dir),
+                "--podman-bin", self.podman,
+            ],
+            env=self.subproc_env(),
             check=True,
         )
         cc_after = json.loads(
             run_cmd(
-                wrap_host_cgroup_cap(
-                    [
-                        str(self.mitibox), "--json", "rust", "cache-stats",
-                        "--project", PROJECT_ID,
-                        "--trust-boundary", TRUST_BOUNDARY,
-                        "--image", self.rust_image,
-                        "--state-dir", str(self.state_dir),
-                        "--podman-bin", self.podman,
-                    ],
-                    cpu_millicores=self.host_cpu_millicores,
-                ),
+                [
+                    str(self.mitibox), "--json", "rust", "cache-stats",
+                    "--project", PROJECT_ID,
+                    "--trust-boundary", TRUST_BOUNDARY,
+                    "--image", self.rust_image,
+                    "--state-dir", str(self.state_dir),
+                    "--podman-bin", self.podman,
+                ],
+                env=self.subproc_env(),
                 check=True,
             ).stdout
         )
@@ -2240,14 +2530,15 @@ class BenchmarkRunner:
         }
 
     def run(self) -> int:
-        # Step 1: Preflight & enforced prerequisites check
+        # Step 1: Preflight & enforced prerequisites check (already executing inside the single aggregate slice)
         host_facts = probe_host_facts(
             self.work_dir,
             self.podman,
             self.quotafs,
             self.bin_dir,
-            host_cpu_millicores=self.host_cpu_millicores,
+            cpu_millicores=self.cpu_millicores,
             require_cow=self.schedule["needs_ws"],
+            active_slice=self.active_slice,
         )
         self.rust_image, self.rust_image_id = resolve_pinned_image(
             self.podman, self.args.rust_image, "localhost/mitibox-rust-shell:v1"
@@ -2256,7 +2547,11 @@ class BenchmarkRunner:
             self.podman, self.args.node_image, "localhost/mitibox-node-shell:v1"
         )
         self.toolchain_info = probe_image_toolchain(
-            self.podman, self.rust_image_id, self.guest_cpu_millicores
+            self.podman,
+            self.rust_image_id,
+            self.cpu_millicores,
+            cgroup_parent=self.active_slice,
+            bench_run_id=self.bench_run_id,
         )
         self.host_cargo_bin = find_matching_host_cargo(
             self.toolchain_info["cargo"], Path(self.args.cargo_bin) if self.args.cargo_bin else None
@@ -2310,9 +2605,10 @@ class BenchmarkRunner:
             },
             "caps": {
                 "max_running_envs": 1,
-                "total_cpu_millicores": self.total_cpu_millicores,
-                "host_cpu_millicores": self.host_cpu_millicores,
-                "guest_cpu_millicores": self.guest_cpu_millicores,
+                "aggregate_slice_cpu_millicores": self.cpu_millicores,
+                "container_cpu_millicores": self.cpu_millicores,
+                "cgroup_slice": self.active_slice,
+                "bench_run_id": self.bench_run_id,
                 "memory_mib": self.args.memory_mib,
                 "pids_max": self.args.pids_max,
                 "writable_disk_mib": self.args.writable_disk_mib,
@@ -2347,23 +2643,21 @@ class BenchmarkRunner:
 
         if needs_bundle:
             self.start_daemon()
-            print("[bench] Seed 1/3: Preparing immutable Rust dependency bundle (cgroup-capped)...", flush=True)
+            print("[bench] Seed 1/3: Preparing immutable Rust dependency bundle (inside aggregate slice)...", flush=True)
             t0 = time.monotonic()
             r = run_cmd(
-                wrap_host_cgroup_cap(
-                    [
-                        str(self.mitibox), "--json", "rust", "prepare",
-                        "--source", str(self.export_base),
-                        "--project", PROJECT_ID,
-                        "--trust-boundary", TRUST_BOUNDARY,
-                        "--image", self.rust_image,
-                        "--state-dir", str(self.state_dir),
-                        "--local-registry", str(self.local_registry),
-                        "--cargo-bin", str(self.host_cargo_bin),
-                        "--podman-bin", self.podman,
-                    ],
-                    cpu_millicores=self.total_cpu_millicores,
-                ),
+                [
+                    str(self.mitibox), "--json", "rust", "prepare",
+                    "--source", str(self.export_base),
+                    "--project", PROJECT_ID,
+                    "--trust-boundary", TRUST_BOUNDARY,
+                    "--image", self.rust_image,
+                    "--state-dir", str(self.state_dir),
+                    "--local-registry", str(self.local_registry),
+                    "--cargo-bin", str(self.host_cargo_bin),
+                    "--podman-bin", self.podman,
+                ],
+                env=self.subproc_env(),
                 check=True,
             )
             prep_s = time.monotonic() - t0
@@ -2386,26 +2680,24 @@ class BenchmarkRunner:
 
         if needs_cc:
             assert self.bundle_id is not None
-            print("[bench] Seed 2/3: Seeding host-mediated compiler cache (host+guest capped <= total CPU)...", flush=True)
+            print("[bench] Seed 2/3: Seeding host-mediated compiler cache (inside aggregate slice)...", flush=True)
             t0 = time.monotonic()
             r = run_cmd(
-                wrap_host_cgroup_cap(
-                    [
-                        str(self.mitibox), "--json", "rust", "seed-cache",
-                        "--source", str(self.export_base),
-                        "--project", PROJECT_ID,
-                        "--trust-boundary", TRUST_BOUNDARY,
-                        "--rust-bundle", self.bundle_id,
-                        "--image", self.rust_image,
-                        "--state-dir", str(self.state_dir),
-                        "--podman-bin", self.podman,
-                        "--cpu-millicores", str(self.guest_cpu_millicores),
-                        "--memory-mib", str(self.args.memory_mib),
-                        "--pids-max", str(self.args.pids_max),
-                        "--", *self.cargo_args,
-                    ],
-                    cpu_millicores=self.host_cpu_millicores,
-                ),
+                [
+                    str(self.mitibox), "--json", "rust", "seed-cache",
+                    "--source", str(self.export_base),
+                    "--project", PROJECT_ID,
+                    "--trust-boundary", TRUST_BOUNDARY,
+                    "--rust-bundle", self.bundle_id,
+                    "--image", self.rust_image,
+                    "--state-dir", str(self.state_dir),
+                    "--podman-bin", self.podman,
+                    "--cpu-millicores", str(self.cpu_millicores),
+                    "--memory-mib", str(self.args.memory_mib),
+                    "--pids-max", str(self.args.pids_max),
+                    "--", *self.cargo_args,
+                ],
+                env=self.subproc_env(),
                 check=True,
             )
             cc_seed_s = time.monotonic() - t0
@@ -2423,29 +2715,27 @@ class BenchmarkRunner:
 
         if needs_ws:
             assert self.bundle_id is not None
-            print("[bench] Seed 3/3: Building trusted warm CoW Cargo seed (host+guest capped <= total CPU)...", flush=True)
+            print("[bench] Seed 3/3: Building trusted warm CoW Cargo seed (inside aggregate slice)...", flush=True)
             t0 = time.monotonic()
             r = run_cmd(
-                wrap_host_cgroup_cap(
-                    [
-                        str(self.mitibox), "--json", "rust", "seed", "build",
-                        "--source", str(self.export_base),
-                        "--project", PROJECT_ID,
-                        "--trust-boundary", TRUST_BOUNDARY,
-                        "--dep-bundle", self.bundle_id,
-                        "--image", self.rust_image,
-                        "--base-rev", self.kithyard_rev,
-                        "--cpu-millicores", str(self.guest_cpu_millicores),
-                        "--memory-mib", str(self.args.memory_mib),
-                        "--pids-max", str(self.args.pids_max),
-                        "--writable-disk-mib", str(self.args.writable_disk_mib),
-                        "--state-dir", str(self.state_dir),
-                        "--podman-bin", self.podman,
-                        "--quotafs-bin", str(self.quotafs),
-                        "--", *self.cargo_args,
-                    ],
-                    cpu_millicores=self.host_cpu_millicores,
-                ),
+                [
+                    str(self.mitibox), "--json", "rust", "seed", "build",
+                    "--source", str(self.export_base),
+                    "--project", PROJECT_ID,
+                    "--trust-boundary", TRUST_BOUNDARY,
+                    "--dep-bundle", self.bundle_id,
+                    "--image", self.rust_image,
+                    "--base-rev", self.kithyard_rev,
+                    "--cpu-millicores", str(self.cpu_millicores),
+                    "--memory-mib", str(self.args.memory_mib),
+                    "--pids-max", str(self.args.pids_max),
+                    "--writable-disk-mib", str(self.args.writable_disk_mib),
+                    "--state-dir", str(self.state_dir),
+                    "--podman-bin", self.podman,
+                    "--quotafs-bin", str(self.quotafs),
+                    "--", *self.cargo_args,
+                ],
+                env=self.subproc_env(),
                 check=True,
             )
             ws_seed_s = time.monotonic() - t0
@@ -2761,7 +3051,7 @@ def render_summary_md(summary: dict[str, Any]) -> str:
         f"- **Cargo.lock SHA-256:** `{s['kithyard']['cargo_lock_sha256']}` ({s['kithyard']['locked_registry_crates']} locked registry crates)",
         f"- **Rust image:** `{s['images']['rust_image']}` (`{s['toolchain']['toolchain']}`, `{s['toolchain']['cargo']}`)",
         f"- **Host:** `{s['host']['uname']}` · `{s['host']['cpu_model']}` ({s['host']['host_logical_cpus']} logical CPUs) · FS=`{s['host']['backing_filesystem']}` · CoW=`{cow.get('selected')}`",
-        f"- **Caps:** max_running_envs={caps['max_running_envs']}, total_cpu={caps.get('total_cpu_millicores', caps.get('cpu_millicores'))}m (host={caps.get('host_cpu_millicores', 'n/a')}m + guest={caps.get('guest_cpu_millicores', caps.get('cpu_millicores'))}m), mem={caps['memory_mib']} MiB, pids={caps['pids_max']}, writable_disk={caps['writable_disk_mib']} MiB, jobs={s['workload']['jobs']}",
+        f"- **Caps:** max_running_envs={caps['max_running_envs']}, aggregate_slice_cpu={caps.get('aggregate_slice_cpu_millicores', caps.get('cpu_millicores'))}m (slice=`{caps.get('cgroup_slice')}`), container_cpu={caps.get('container_cpu_millicores', caps.get('cpu_millicores'))}m, mem={caps['memory_mib']} MiB, pids={caps['pids_max']}, writable_disk={caps['writable_disk_mib']} MiB, jobs={s['workload']['jobs']}",
         f"- **Command:** `cargo {' '.join(s['workload']['cargo_args'])}` (profile=`{s['workload']['profile']}`)",
         "",
         "## One-Time Seeds",
@@ -2877,13 +3167,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--rust-image", help="Digest-pinned rust-shell image (<repo>@sha256:<64 hex>); defaults to local localhost/mitibox-rust-shell:v1 digest.")
     p.add_argument("--node-image", help="Digest-pinned node-shell image (<repo>@sha256:<64 hex>); defaults to local localhost/mitibox-node-shell:v1 digest.")
     p.add_argument("--cargo-bin", help="Direct host cargo binary matching the pinned rust-shell image version (auto-discovered from rustup toolchains if omitted).")
-    p.add_argument("--cpu-millicores", type=int, default=4000, help="Total combined host+guest CPU ceiling in millicores (hard max 4000 = 4 CPUs).")
-    p.add_argument("--host-cpu-millicores", type=int, default=None, help="Host cgroup v2 CPU cap in millicores for daemon/mediator/quotafs (default min(1000, cpu_millicores//2); guest receives the remainder).")
+    p.add_argument("--cpu-millicores", type=int, default=4000, help="Single aggregate cgroup v2 CPU ceiling in millicores across driver, daemon, producers, and containers (hard max 4000 = 4 CPUs).")
     p.add_argument("--memory-mib", type=int, default=6144, help="Per-container memory cap in MiB (default 6144).")
     p.add_argument("--pids-max", type=int, default=512, help="Per-container PID ceiling (default 512).")
     p.add_argument("--writable-disk-mib", type=int, default=24576, help="Per-container writable disk cap in MiB (default 24576; fresh Kithyard dev build uses ~10 GiB and retained warm-private invalidation accumulates ~16 GiB).")
     p.add_argument("--cache-max-mib", type=int, default=32768, help="Disposable daemon global & per-project Rust cache ceiling in MiB (default 32768).")
-    p.add_argument("--jobs", type=int, default=None, help="Cargo -j parallelism (defaults to floor(guest_cpu_millicores/1000), hard-capped to that ceiling).")
+    p.add_argument("--jobs", type=int, default=None, help="Cargo -j parallelism (defaults to floor(cpu_millicores/1000), hard-capped to that ceiling).")
     p.add_argument("--trials", type=int, default=3, help="Matched trials per mode for the primary edit-a comparison (default 3).")
     p.add_argument("--control-trials", type=int, default=2, help="Matched trials for unchanged controls (default 2).")
     p.add_argument("--invalidating-trials", type=int, default=1, help="Matched trials for the invalidating RUSTFLAGS change (default 1).")
@@ -2893,21 +3182,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = p.parse_args(argv)
 
     if not (200 <= args.cpu_millicores <= 4000):
-        p.error("--cpu-millicores must be in 200..=4000 (benchmark enforces at most 4 CPUs total)")
-    if args.host_cpu_millicores is None:
-        args.host_cpu_millicores = min(1000, args.cpu_millicores // 2)
-    guest_cpu = args.cpu_millicores - args.host_cpu_millicores
-    if args.host_cpu_millicores < 100 or guest_cpu < 100:
-        p.error(
-            f"--host-cpu-millicores ({args.host_cpu_millicores}) and remaining guest CPU ({guest_cpu}) must each be >= 100"
-        )
-    max_jobs = max(1, guest_cpu // 1000)
+        p.error("--cpu-millicores must be in 200..=4000 (benchmark enforces at most 4 CPUs aggregate)")
+    max_jobs = max(1, args.cpu_millicores // 1000)
     if args.jobs is None:
         args.jobs = max_jobs
     if not (1 <= args.jobs <= max_jobs):
         p.error(
-            f"--jobs ({args.jobs}) must be in 1..={max_jobs} for guest CPU cap {guest_cpu}m "
-            f"(total {args.cpu_millicores}m = host {args.host_cpu_millicores}m + guest {guest_cpu}m)"
+            f"--jobs ({args.jobs}) must be in 1..={max_jobs} for aggregate CPU cap {args.cpu_millicores}m"
         )
     if not args.check_prereqs and not args.output_dir:
         p.error("--output-dir is required unless --check-prereqs is set")
@@ -2928,7 +3209,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+    raw_argv = sys.argv[1:] if argv is None else argv
+    args = parse_args(raw_argv)
+
+    # Enter ONE single transient systemd user slice before doing any export copy, hashing, daemon startup, or Podman work.
+    if not os.environ.get("MITIBOX_BENCH_ACTIVE_SLICE"):
+        try:
+            return enter_single_aggregate_slice(raw_argv, args.cpu_millicores)
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
     runner = BenchmarkRunner(args)
 
     def handle_signal(signum: int, _frame: Any) -> None:

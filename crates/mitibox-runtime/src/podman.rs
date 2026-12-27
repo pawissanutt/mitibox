@@ -642,6 +642,107 @@ pub fn build_podman_create_args(
     )
 }
 
+/// Validate an optional systemd slice name passed via `MITIBOX_PODMAN_CGROUP_PARENT`.
+fn validate_cgroup_parent_slice(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw.ends_with(".slice")
+        || raw.starts_with('-')
+        || raw.starts_with('.')
+        || raw.contains("..")
+    {
+        return None;
+    }
+    if raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// Validate an optional invocation identifier passed via `MITIBOX_BENCH_RUN_ID`.
+fn validate_bench_run_id(raw: &str) -> Option<String> {
+    if !(8..=64).contains(&raw.len()) {
+        return None;
+    }
+    if raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// Optional opt-in Podman args used by benchmark harnesses to place every container inside one
+/// shared aggregate cgroup v2 slice and tag it with an invocation-specific ownership label.
+/// Returns an empty vector whenever the opt-in environment variables are unset.
+pub(crate) fn extra_bench_podman_args() -> Vec<String> {
+    let mut extra = Vec::new();
+    if let Ok(raw_slice) = std::env::var("MITIBOX_PODMAN_CGROUP_PARENT") {
+        if let Some(slice) = validate_cgroup_parent_slice(raw_slice.trim()) {
+            extra.push("--cgroup-parent".to_string());
+            extra.push(slice);
+        }
+    }
+    if let Ok(raw_id) = std::env::var("MITIBOX_BENCH_RUN_ID") {
+        if let Some(run_id) = validate_bench_run_id(raw_id.trim()) {
+            extra.push("--label".to_string());
+            extra.push(format!("mitibox.bench_run_id={run_id}"));
+        }
+    }
+    extra
+}
+
+/// Force-remove a named Podman container and fail closed if removal fails while the container
+/// still exists in Podman storage.
+pub(crate) fn force_remove_container_checked(
+    podman_bin: &Path,
+    container_name: &str,
+) -> Result<(), ApiError> {
+    let rm_out = Command::new(podman_bin)
+        .args(["rm", "-f", container_name])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::RuntimeUnavailable,
+                format!("failed to invoke podman rm -f for '{container_name}': {e}"),
+            )
+        })?;
+    if rm_out.status.success() {
+        return Ok(());
+    }
+    let chk = Command::new(podman_bin)
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("name=^{container_name}$"),
+            "--format",
+            "{{.ID}}",
+        ])
+        .stdin(Stdio::null())
+        .output();
+    if let Ok(chk_out) = chk {
+        if chk_out.status.success() && String::from_utf8_lossy(&chk_out.stdout).trim().is_empty() {
+            return Ok(());
+        }
+    }
+    Err(ApiError::new(
+        ErrorCode::RuntimeUnavailable,
+        format!(
+            "failed to remove container '{container_name}' (status={}): {}",
+            rm_out.status,
+            String::from_utf8_lossy(&rm_out.stderr).trim()
+        ),
+    ))
+}
+
 /// Build hardened `podman create` args, optionally mounting immutable offline Rust dependencies
 /// and `/.cargo/config.toml` read-only with private writable `CARGO_HOME` and `CARGO_TARGET_DIR`.
 pub fn build_podman_create_args_with_rust(
@@ -674,6 +775,9 @@ pub fn build_podman_create_args_with_rust(
         format!("mitibox.ownership_token={}", ownership.ownership_token),
         "--label".to_string(),
         format!("mitibox.owner_uid={}", ownership.owner_uid),
+    ];
+    args.extend(extra_bench_podman_args());
+    args.extend([
         "--network=none".to_string(),
         "--pid=private".to_string(),
         "--ipc=private".to_string(),
@@ -717,7 +821,7 @@ pub fn build_podman_create_args_with_rust(
             "type=bind,src={},dst={CONTAINER_DATA_DIR},rw=true",
             data_mnt.display()
         ),
-    ];
+    ]);
 
     if let Some(rust) = rust_mounts {
         args.push("--mount".to_string());
@@ -4221,5 +4325,45 @@ mod tests {
         ]);
         let insp = parse_podman_inspect_json(&serde_json::to_vec(&inspect_json).unwrap()).unwrap();
         assert_eq!(insp, parsed[0]);
+    }
+
+    #[test]
+    fn bench_podman_env_validators_and_checked_rm_fail_closed() {
+        assert_eq!(
+            validate_cgroup_parent_slice("mitibox_bench_1234_abcd.slice").as_deref(),
+            Some("mitibox_bench_1234_abcd.slice")
+        );
+        assert!(validate_cgroup_parent_slice("../bad.slice").is_none());
+        assert!(validate_cgroup_parent_slice("-bad.slice").is_none());
+        assert!(validate_cgroup_parent_slice("not-a-slice").is_none());
+        assert_eq!(
+            validate_bench_run_id("mbxbench_1234_abcdef").as_deref(),
+            Some("mbxbench_1234_abcdef")
+        );
+        assert!(validate_bench_run_id("short").is_none());
+        assert!(validate_bench_run_id("bad id with spaces").is_none());
+
+        // Mock podman returning rc=125 on `rm -f` while `ps -a` still lists the container.
+        let td = std::env::temp_dir().join(format!(
+            "mitibox-checked-rm-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&td).unwrap();
+        let fake_podman = td.join("fake-podman");
+        fs::write(
+            &fake_podman,
+            "#!/bin/sh\nif [ \"$1\" = \"rm\" ]; then echo 'rm denied' >&2; exit 125; fi\necho 'deadbeef'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_podman, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = force_remove_container_checked(&fake_podman, "mitibox-seed-build-1")
+            .expect_err("failed rm while container still exists must fail closed");
+        assert!(err.message.contains("mitibox-seed-build-1"));
+        let _ = fs::remove_dir_all(&td);
     }
 }

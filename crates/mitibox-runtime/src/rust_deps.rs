@@ -771,23 +771,34 @@ rustup target list --installed | while IFS= read -r t; do
   [ -n "$t" ] && printf "TARGET=%s\n" "$t"
 done
 "#;
+    let mut probe_args: Vec<String> = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "--pull=never".to_string(),
+        "--network=none".to_string(),
+        "--read-only".to_string(),
+        "--read-only-tmpfs=false".to_string(),
+        "--tmpfs".to_string(),
+        "/tmp:rw,nosuid,nodev,size=16m".to_string(),
+        "--userns=keep-id:uid=1000,gid=1000".to_string(),
+        "--user=1000:1000".to_string(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges:true".to_string(),
+        "--cpu-period=100000".to_string(),
+        "--cpu-quota=100000".to_string(),
+        "--memory=256m".to_string(),
+        "--memory-swap=256m".to_string(),
+        "--pids-limit=32".to_string(),
+    ];
+    probe_args.extend(crate::podman::extra_bench_podman_args());
+    probe_args.extend([
+        image_id.to_string(),
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ]);
     let out = Command::new(podman_bin)
-        .args([
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network=none",
-            "--read-only",
-            "--read-only-tmpfs=false",
-            "--tmpfs",
-            "/tmp:rw,nosuid,nodev,size=16m",
-            "--userns=keep-id:uid=1000,gid=1000",
-            "--user=1000:1000",
-            image_id,
-            "/bin/sh",
-            "-c",
-            script,
-        ])
+        .args(&probe_args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| {

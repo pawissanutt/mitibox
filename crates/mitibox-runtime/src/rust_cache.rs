@@ -1776,19 +1776,30 @@ pub fn probe_rust_image_compiler_wrapper(
     podman_bin: &Path,
     image_id: &str,
 ) -> Result<(), ApiError> {
+    let mut probe_args: Vec<String> = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "--pull=never".to_string(),
+        "--network=none".to_string(),
+        "--read-only".to_string(),
+        "--userns=keep-id:uid=1000,gid=1000".to_string(),
+        "--user=1000:1000".to_string(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges:true".to_string(),
+        "--cpu-period=100000".to_string(),
+        "--cpu-quota=100000".to_string(),
+        "--memory=256m".to_string(),
+        "--memory-swap=256m".to_string(),
+        "--pids-limit=32".to_string(),
+    ];
+    probe_args.extend(crate::podman::extra_bench_podman_args());
+    probe_args.extend([
+        image_id.to_string(),
+        CONTAINER_RUSTC_WRAPPER_PATH.to_string(),
+        "--mitibox-self-check".to_string(),
+    ]);
     let out = Command::new(podman_bin)
-        .args([
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network=none",
-            "--read-only",
-            "--userns=keep-id:uid=1000,gid=1000",
-            "--user=1000:1000",
-            image_id,
-            CONTAINER_RUSTC_WRAPPER_PATH,
-            "--mitibox-self-check",
-        ])
+        .args(&probe_args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| {
@@ -1946,90 +1957,133 @@ pub fn seed_rust_compiler_cache_in_podman(
         req.cargo_args.clone()
     };
 
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let container_name = format!("mitibox-seed-cache-{pid}-{nanos}");
+
+    struct SeedContainerGuard {
+        podman_bin: PathBuf,
+        container_name: Option<String>,
+    }
+    impl Drop for SeedContainerGuard {
+        fn drop(&mut self) {
+            if let Some(ref name) = self.container_name {
+                let _ = Command::new(&self.podman_bin)
+                    .args(["rm", "-f", name])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    let mut container_guard = SeedContainerGuard {
+        podman_bin: req.podman_bin.clone(),
+        container_name: Some(container_name.clone()),
+    };
+
     let start = Instant::now();
     let mut cmd = Command::new(&req.podman_bin);
-    cmd.args([
-        "run",
-        "--rm",
-        "--pull=never",
-        "--network=none",
-        "--pid=private",
-        "--ipc=private",
-        "--uts=private",
-        "--hostname=mitibox-seed",
-        "--init",
-        "--userns=keep-id:uid=1000,gid=1000",
-        "--user=1000:1000",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        "--read-only",
-        "--read-only-tmpfs=false",
-        "--tmpfs",
-        "/tmp:rw,nosuid,nodev,mode=1777,size=64m",
-        "--cpu-period=100000",
-        "--cpu-quota",
-        &cpu_quota.to_string(),
-        "--memory",
-        &format!("{mem_mib}m"),
-        "--memory-swap",
-        &format!("{mem_mib}m"),
-        "--pids-limit",
-        &pids.to_string(),
-        "--mount",
-        &format!("type=bind,src={},dst={CONTAINER_RUST_WORKSPACE_DIR},rw=true", project_dir.display()),
-        "--mount",
-        &format!("type=bind,src={},dst=/home/mitibox,rw=true", home_dir.display()),
-        "--mount",
-        &format!("type=bind,src={},dst=/data,rw=true", data_dir.display()),
-        "--mount",
-        &format!(
+    let mut run_args: Vec<String> = vec![
+        "run".to_string(),
+        "--name".to_string(),
+        container_name.clone(),
+        "--label".to_string(),
+        "mitibox.managed=true".to_string(),
+        "--label".to_string(),
+        "mitibox.producer=compiler_cache".to_string(),
+        "--label".to_string(),
+        format!("mitibox.project_id={}", req.project_id),
+    ];
+    run_args.extend(crate::podman::extra_bench_podman_args());
+    run_args.extend([
+        "--pull=never".to_string(),
+        "--network=none".to_string(),
+        "--pid=private".to_string(),
+        "--ipc=private".to_string(),
+        "--uts=private".to_string(),
+        "--hostname=mitibox-seed".to_string(),
+        "--init".to_string(),
+        "--userns=keep-id:uid=1000,gid=1000".to_string(),
+        "--user=1000:1000".to_string(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges:true".to_string(),
+        "--read-only".to_string(),
+        "--read-only-tmpfs=false".to_string(),
+        "--tmpfs".to_string(),
+        "/tmp:rw,nosuid,nodev,mode=1777,size=64m".to_string(),
+        "--cpu-period=100000".to_string(),
+        "--cpu-quota".to_string(),
+        cpu_quota.to_string(),
+        "--memory".to_string(),
+        format!("{mem_mib}m"),
+        "--memory-swap".to_string(),
+        format!("{mem_mib}m"),
+        "--pids-limit".to_string(),
+        pids.to_string(),
+        "--mount".to_string(),
+        format!(
+            "type=bind,src={},dst={CONTAINER_RUST_WORKSPACE_DIR},rw=true",
+            project_dir.display()
+        ),
+        "--mount".to_string(),
+        format!("type=bind,src={},dst=/home/mitibox,rw=true", home_dir.display()),
+        "--mount".to_string(),
+        format!("type=bind,src={},dst=/data,rw=true", data_dir.display()),
+        "--mount".to_string(),
+        format!(
             "type=bind,src={},dst={CONTAINER_RUST_DEPS_DIR},ro=true",
             verified_bundle.readonly_dir.display()
         ),
-        "--mount",
-        &format!(
+        "--mount".to_string(),
+        format!(
             "type=bind,src={},dst={CONTAINER_RUST_CARGO_CONFIG_DIR},ro=true",
             verified_bundle.dot_cargo_dir.display()
         ),
-        "--mount",
-        &format!(
+        "--mount".to_string(),
+        format!(
             "type=bind,src={},dst={CONTAINER_RUST_CACHE_DIR},ro=true",
             sock_dir.display()
         ),
-        &format!("--workdir={CONTAINER_RUST_WORKSPACE_DIR}"),
-        "-e",
-        "HOME=/home/mitibox",
-        "-e",
-        "USER=mitibox",
-        "-e",
-        "LOGNAME=mitibox",
-        "-e",
-        "TMPDIR=/tmp",
-        "-e",
-        "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "-e",
-        &format!("RUSTUP_HOME={CONTAINER_RUSTUP_HOME}"),
-        "-e",
-        &format!("RUSTUP_TOOLCHAIN={}", verified_bundle.manifest.toolchain.toolchain),
-        "-e",
-        &format!("CARGO_HOME={CONTAINER_RUST_CARGO_HOME}"),
-        "-e",
-        &format!("CARGO_TARGET_DIR={CONTAINER_RUST_TARGET_DIR}"),
-        "-e",
-        "CARGO_NET_OFFLINE=true",
-        "-e",
-        "CARGO_INCREMENTAL=0",
-        "-e",
-        &format!("RUSTC_WRAPPER={CONTAINER_RUSTC_WRAPPER_PATH}"),
-        "-e",
-        &format!("MITIBOX_RUST_CACHE_SOCK={CONTAINER_RUST_CACHE_SOCK}"),
-        "-e",
-        "MITIBOX_RUST_CACHE_ROLE=producer",
-        &req.resolved_image_id,
-        "cargo",
-    ])
-    .args(&cargo_args)
-    .stdin(Stdio::null());
+        format!("--workdir={CONTAINER_RUST_WORKSPACE_DIR}"),
+        "-e".to_string(),
+        "HOME=/home/mitibox".to_string(),
+        "-e".to_string(),
+        "USER=mitibox".to_string(),
+        "-e".to_string(),
+        "LOGNAME=mitibox".to_string(),
+        "-e".to_string(),
+        "TMPDIR=/tmp".to_string(),
+        "-e".to_string(),
+        "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            .to_string(),
+        "-e".to_string(),
+        format!("RUSTUP_HOME={CONTAINER_RUSTUP_HOME}"),
+        "-e".to_string(),
+        format!("RUSTUP_TOOLCHAIN={}", verified_bundle.manifest.toolchain.toolchain),
+        "-e".to_string(),
+        format!("CARGO_HOME={CONTAINER_RUST_CARGO_HOME}"),
+        "-e".to_string(),
+        format!("CARGO_TARGET_DIR={CONTAINER_RUST_TARGET_DIR}"),
+        "-e".to_string(),
+        "CARGO_NET_OFFLINE=true".to_string(),
+        "-e".to_string(),
+        "CARGO_INCREMENTAL=0".to_string(),
+        "-e".to_string(),
+        format!("RUSTC_WRAPPER={CONTAINER_RUSTC_WRAPPER_PATH}"),
+        "-e".to_string(),
+        format!("MITIBOX_RUST_CACHE_SOCK={CONTAINER_RUST_CACHE_SOCK}"),
+        "-e".to_string(),
+        "MITIBOX_RUST_CACHE_ROLE=producer".to_string(),
+        req.resolved_image_id.clone(),
+        "cargo".to_string(),
+    ]);
+    cmd.args(&run_args)
+        .args(&cargo_args)
+        .stdin(Stdio::null());
 
     let out = cmd.output().map_err(|e| {
         mediator.shutdown();
@@ -2042,16 +2096,26 @@ pub fn seed_rust_compiler_cache_in_podman(
     let compiler_report = mediator.report();
     mediator.shutdown();
 
+    let rm_res = crate::podman::force_remove_container_checked(&req.podman_bin, &container_name);
+    if rm_res.is_ok() {
+        container_guard.container_name = None;
+    }
+
     if !out.status.success() {
+        let rm_note = match rm_res {
+            Ok(()) => String::new(),
+            Err(rm_err) => format!("; container cleanup also failed: {}", rm_err.message),
+        };
         return Err(ApiError::new(
             ErrorCode::RuntimeUnavailable,
             format!(
-                "trusted compiler cache seed build failed (status={}): {}",
+                "trusted compiler cache seed build failed (status={}): {}{rm_note}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         ));
     }
+    rm_res?;
 
     let stats = backend.namespace_stats(&scope)?;
     Ok(SeedRustCacheReport {

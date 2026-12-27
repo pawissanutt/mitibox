@@ -36,57 +36,87 @@ def make_minimal_export(root: Path) -> None:
 
 
 class BenchHarnessTests(unittest.TestCase):
-    # --- 1. Host + guest CPU capping & image probe caps ---
-    def test_host_cgroup_wrapper_and_cpu_split(self) -> None:
-        wrapped = bench.wrap_host_cgroup_cap(["mitibox", "status"], cpu_millicores=1000, memory_mib=512, pids_max=64)
-        self.assertEqual(
-            wrapped[:10],
-            ["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUQuota=100%", "-p", "MemoryMax=512M", "-p", "TasksMax=64"],
-        )
-        self.assertEqual(wrapped[-3:], ["--", "mitibox", "status"])
-
+    # --- 1. Single aggregate cgroup v2 slice & image probe caps ---
+    def test_single_slice_cpu_verification_and_args_caps(self) -> None:
         args = bench.parse_args(["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--cpu-millicores", "4000"])
-        self.assertEqual(args.host_cpu_millicores, 1000)
-        self.assertEqual(args.cpu_millicores - args.host_cpu_millicores, 3000)
-        self.assertEqual(args.jobs, 3)
+        self.assertEqual(args.cpu_millicores, 4000)
+        self.assertEqual(args.jobs, 4)
 
         with self.assertRaises(SystemExit):
             bench.parse_args(["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--cpu-millicores", "5000"])
         with self.assertRaises(SystemExit):
-            bench.parse_args(["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--cpu-millicores", "4000", "--jobs", "4"])
+            bench.parse_args(["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--cpu-millicores", "3000", "--jobs", "4"])
 
-    def test_probe_host_cgroup_rejects_uncapped_cpu_max(self) -> None:
-        fake = subprocess.CompletedProcess(
-            ["systemd-run"], 0, stdout=json.dumps({"cgroup": "/x", "cpu_max": "max 100000"}) + "\n", stderr=""
+        ok = bench._verify_slice_cpu_max_str(
+            "mitibox_bench_1_abcd.slice",
+            "/user.slice/user-1000.slice/user@1000.service/mitibox_bench_1_abcd.slice/run-p1.scope",
+            "400000 100000",
+            4000,
         )
-        with mock.patch.object(bench.shutil, "which", return_value="/usr/bin/systemd-run"), mock.patch.object(
-            bench, "run_cmd", return_value=fake
-        ):
-            with self.assertRaisesRegex(RuntimeError, "did not apply kernel cpu.max"):
-                bench.probe_host_cgroup_cpu_cap(1000)
+        self.assertTrue(ok["enforced"])
+        self.assertEqual(ok["effective_millicores"], 4000)
 
-    def test_probe_image_toolchain_passes_cpu_memory_pid_caps(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "not inside aggregate slice"):
+            bench._verify_slice_cpu_max_str(
+                "mitibox_bench_1_abcd.slice",
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1.scope",
+                "400000 100000",
+                4000,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "did not apply kernel cpu.max"):
+            bench._verify_slice_cpu_max_str(
+                "mitibox_bench_1_abcd.slice",
+                "/user.slice/user-1000.slice/user@1000.service/mitibox_bench_1_abcd.slice/run-p1.scope",
+                "max 100000",
+                4000,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "exceeds requested cap"):
+            bench._verify_slice_cpu_max_str(
+                "mitibox_bench_1_abcd.slice",
+                "/user.slice/user-1000.slice/user@1000.service/mitibox_bench_1_abcd.slice/run-p1.scope",
+                "500000 100000",
+                4000,
+            )
+
+    def test_probe_image_toolchain_passes_slice_label_caps_and_cleans_up(self) -> None:
         captured: list[list[str]] = []
 
         def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
             captured.append(cmd)
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout="WRAP=mitibox-rustc-wrap v1\nCARGO=cargo 1.100.1\nTOOLCHAIN=1.100.1\nTARGETS=x86_64\nCC=cc\nOPENSSL=3.5\nRUSTC_VV_START\nrustc 1.100.1\nRUSTC_VV_END\n",
-                stderr="",
-            )
+            if cmd[1] == "run":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="WRAP=mitibox-rustc-wrap v1\nCARGO=cargo 1.100.1\nTOOLCHAIN=1.100.1\nTARGETS=x86_64\nCC=cc\nOPENSSL=3.5\nRUSTC_VV_START\nrustc 1.100.1\nRUSTC_VV_END\n",
+                    stderr="",
+                )
+            if cmd[1] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, stdout="mitibox_bench_1_abcd.slice\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.object(bench, "run_cmd", side_effect=fake_run):
-            info = bench.probe_image_toolchain("/custom/podman", "img123", 3000)
+            info = bench.probe_image_toolchain(
+                "/custom/podman",
+                "img123",
+                3000,
+                cgroup_parent="mitibox_bench_1_abcd.slice",
+                bench_run_id="mbxbench_1_abcdef123456",
+            )
         self.assertEqual(info["cargo"], "cargo 1.100.1")
-        cmd = captured[0]
-        self.assertEqual(cmd[0], "/custom/podman")
-        self.assertIn("--cpu-period=100000", cmd)
-        self.assertIn("--cpu-quota", cmd)
-        self.assertEqual(cmd[cmd.index("--cpu-quota") + 1], "300000")
-        self.assertIn("--memory", cmd)
-        self.assertIn("--pids-limit", cmd)
+        self.assertEqual(info["podman_cgroup_parent"], "mitibox_bench_1_abcd.slice")
+        run_cmd_args = captured[0]
+        self.assertEqual(run_cmd_args[0], "/custom/podman")
+        self.assertIn("--cgroup-parent", run_cmd_args)
+        self.assertEqual(run_cmd_args[run_cmd_args.index("--cgroup-parent") + 1], "mitibox_bench_1_abcd.slice")
+        self.assertIn("mitibox.bench_run_id=mbxbench_1_abcdef123456", run_cmd_args)
+        self.assertIn("--cpu-period=100000", run_cmd_args)
+        self.assertEqual(run_cmd_args[run_cmd_args.index("--cpu-quota") + 1], "300000")
+        self.assertIn("--memory", run_cmd_args)
+        self.assertIn("--pids-limit", run_cmd_args)
+        # Explicit fail-closed rm -f on the named probe container must run
+        self.assertTrue(any(c[1:3] == ["rm", "-f"] for c in captured))
 
     # --- 2. Fail-closed teardown & leak detection ---
     def test_cleanup_fails_closed_when_podman_rm_returns_125(self) -> None:
@@ -119,7 +149,41 @@ class BenchHarnessTests(unittest.TestCase):
             finally:
                 bench.remove_readonly_tree(runner.work_dir)
 
-    def test_leak_check_catches_cold_daemon_producer_and_mounts(self) -> None:
+    def test_cleanup_actively_removes_both_producers_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_podman = Path(td) / "podman"
+            fake_podman.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_podman.chmod(0o755)
+            args = bench.parse_args(
+                ["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--podman-bin", str(fake_podman)]
+            )
+            runner = bench.BenchmarkRunner(args)
+            try:
+                remaining = {
+                    "cid_cc": f"cid_cc\tmitibox-seed-cache-1-2\trunning\tmitibox.producer=compiler_cache,mitibox.bench_run_id={runner.bench_run_id}",
+                    "cid_ws": f"cid_ws\tmitibox-seed-build-1-3\trunning\tmitibox.producer=warm_seed,mitibox.bench_run_id={runner.bench_run_id}",
+                }
+                removed: list[str] = []
+
+                def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1:3] == ["ps", "-a"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(remaining.values()) + ("\n" if remaining else ""), stderr="")
+                    if cmd[1:3] == ["rm", "-f"]:
+                        target = cmd[3]
+                        removed.append(target)
+                        remaining.pop(target, None)
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if cmd[1:3] == ["unshare", "cat"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with mock.patch.object(bench, "run_cmd", side_effect=fake_run):
+                    runner.cleanup()
+                self.assertEqual(set(removed), {"cid_cc", "cid_ws"})
+            finally:
+                bench.remove_readonly_tree(runner.work_dir)
+
+    def test_leak_check_catches_cold_daemon_producers_random_running_and_mounts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_podman = Path(td) / "podman"
             fake_podman.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -141,36 +205,32 @@ class BenchHarnessTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "leaked benchmark container"):
                         runner.assert_no_leaked_resources()
 
-                # Case B: leaked producer container
-                with mock.patch.object(
-                    bench,
-                    "run_cmd",
-                    side_effect=[
-                        subprocess.CompletedProcess([], 0, stdout="id2\tmitibox-seed-build-99-1\trunning\t\n", stderr=""),
-                    ],
+                # Case B: leaked warm-seed and compiler-cache producer containers
+                for row in (
+                    "id2\tmitibox-seed-build-99-1\trunning\tmitibox.producer=warm_seed\n",
+                    "id2b\tmitibox-seed-cache-99-2\texited\tmitibox.producer=compiler_cache\n",
+                    # Case B2: newly spawned randomly named running producer without labels
+                    "id2c\tfriendly_curie\trunning\t\n",
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "leaked benchmark container"):
-                        runner.assert_no_leaked_resources()
+                    with mock.patch.object(
+                        bench,
+                        "run_cmd",
+                        side_effect=[subprocess.CompletedProcess([], 0, stdout=row, stderr="")],
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "leaked benchmark container"):
+                            runner.assert_no_leaked_resources()
 
-                # Case C: leaked daemon-owned container
-                with mock.patch.object(
-                    bench,
-                    "run_cmd",
-                    side_effect=[
-                        subprocess.CompletedProcess([], 0, stdout="id3\tmbx-c\texited\tmap[mitibox.env_id:env_abc]\n", stderr=""),
-                    ],
-                ):
-                    # Also test comma-delimited label format
-                    pass
-                with mock.patch.object(
-                    bench,
-                    "run_cmd",
-                    side_effect=[
-                        subprocess.CompletedProcess([], 0, stdout="id3\tmbx-c\trunning\tmitibox.env_id=env_abc\n", stderr=""),
-                    ],
-                ):
-                    with self.assertRaisesRegex(RuntimeError, "leaked benchmark container"):
-                        runner.assert_no_leaked_resources()
+                # Case C: leaked daemon-owned container (both Go map[...] and k=v formats)
+                for lbl in ("map[mitibox.env_id:env_abc]", "mitibox.env_id=env_abc"):
+                    with mock.patch.object(
+                        bench,
+                        "run_cmd",
+                        side_effect=[
+                            subprocess.CompletedProcess([], 0, stdout=f"id3\tmbx-c\texited\t{lbl}\n", stderr=""),
+                        ],
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "leaked benchmark container"):
+                            runner.assert_no_leaked_resources()
 
                 # Case D: leaked mount under work_dir
                 with mock.patch.object(
@@ -240,9 +300,16 @@ class BenchHarnessTests(unittest.TestCase):
             self.assertEqual(rev1, f"dir-tree:{meta1['source_tree_sha256']}")
 
             # Mutating a source file must change the directory revision identity
-            (src / "extra.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+            helper = src / "helper.sh"
+            helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            helper.chmod(0o644)
             rev2, _ = bench.export_kithyard_source(args, tdp / "out2")
             self.assertNotEqual(rev1, rev2)
+
+            # Toggling executable mode (0644 -> 0755) must ALSO change the directory revision identity
+            helper.chmod(0o755)
+            rev3, _ = bench.export_kithyard_source(args, tdp / "out3")
+            self.assertNotEqual(rev2, rev3)
 
     def test_validate_local_registry_rejects_empty_index_and_bad_checksum(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -293,7 +360,7 @@ class BenchHarnessTests(unittest.TestCase):
 
             with mock.patch.object(bench, "run_cmd", side_effect=fake_run_cgroupv1):
                 with self.assertRaisesRegex(RuntimeError, "cgroup v2"):
-                    bench.probe_host_facts(tdp, "/usr/bin/podman", tdp / "mitibox-quotafs", tdp, host_cpu_millicores=1000, require_cow=True)
+                    bench.probe_host_facts(tdp, "/usr/bin/podman", tdp / "mitibox-quotafs", tdp, cpu_millicores=4000, require_cow=True)
 
             def fake_run_no_cow(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
                 if cmd[0] == "uname":
@@ -306,11 +373,21 @@ class BenchHarnessTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no userxattr")
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
+            # Missing /dev/fuse must fail closed
             with mock.patch.object(bench, "run_cmd", side_effect=fake_run_no_cow), mock.patch.object(
-                bench, "probe_host_cgroup_cpu_cap", return_value={"enforced": True}
+                bench, "check_fuse_device_accessible", return_value=False
+            ):
+                with self.assertRaisesRegex(RuntimeError, "/dev/fuse"):
+                    bench.probe_host_facts(tdp, "/usr/bin/podman", tdp / "mitibox-quotafs", tdp, cpu_millicores=4000, require_cow=True)
+
+            # With /dev/fuse mocked accessible, missing CoW backend must fail closed even on hosts without /dev/fuse
+            with mock.patch.object(bench, "run_cmd", side_effect=fake_run_no_cow), mock.patch.object(
+                bench, "check_fuse_device_accessible", return_value=True
+            ), mock.patch.object(
+                bench, "probe_single_slice_cgroup_cap", return_value={"enforced": True}
             ), mock.patch.object(bench, "probe_reflink_support", return_value=False):
                 with self.assertRaisesRegex(RuntimeError, "no usable|CoW modes require"):
-                    bench.probe_host_facts(tdp, "/usr/bin/podman", tdp / "mitibox-quotafs", tdp, host_cpu_millicores=1000, require_cow=True)
+                    bench.probe_host_facts(tdp, "/usr/bin/podman", tdp / "mitibox-quotafs", tdp, cpu_millicores=4000, require_cow=True)
 
     # --- 5. Unverified builds must NOT be reported as verified ---
     def test_summary_never_marks_none_matches_clean_reference_as_verified(self) -> None:
@@ -364,6 +441,19 @@ class BenchHarnessTests(unittest.TestCase):
         self.assertEqual(noop["units_compiled"], 0)
         self.assertEqual(noop["cargo_fingerprint_s"], 10.5)
 
+        # Unsupported UNIT_DATA schemas must degrade cleanly to available=False instead of raising KeyError/TypeError
+        for bad_html in (
+            "<script>const UNIT_DATA = [{}];</script>",
+            '<script>const UNIT_DATA = [{"start": true, "duration": 1.0}];</script>',
+            '<script>const UNIT_DATA = [{"start": 0.1, "duration": -2.0}];</script>',
+            "<script>const UNIT_DATA = [123];</script>",
+        ):
+            bad = bench.parse_cargo_timings_html(bad_html, 25.0)
+            self.assertFalse(bad["available"])
+            self.assertIsNone(bad["units_compiled"])
+            self.assertIsNone(bad["cargo_fingerprint_s"])
+            self.assertIn("unsupported UNIT_DATA schema", bad["error"])
+
     # --- 7. Reflink shared extents must NOT be double-counted ---
     def test_reflink_private_allocation_is_not_summed_with_seed_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -409,10 +499,11 @@ class BenchHarnessTests(unittest.TestCase):
                 ["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--podman-bin", str(fake_podman)]
             )
             runner = bench.BenchmarkRunner(args)
+            runner.active_slice = "mitibox_bench_99_abcd.slice"
             try:
                 runner.node_image = "localhost/n@sha256:" + ("0" * 64)
                 runner.rust_image = "localhost/r@sha256:" + ("1" * 64)
-                captured_popen: list[list[str]] = []
+                captured_popen: list[tuple[list[str], dict[str, str] | None]] = []
 
                 class FakeProc:
                     def poll(self) -> None:
@@ -424,8 +515,8 @@ class BenchHarnessTests(unittest.TestCase):
                     def wait(self, timeout: float = 0) -> int:
                         return 0
 
-                def fake_popen(cmd: list[str], **_kw: object) -> FakeProc:
-                    captured_popen.append(cmd)
+                def fake_popen(cmd: list[str], **kw: object) -> FakeProc:
+                    captured_popen.append((cmd, kw.get("env")))  # type: ignore[arg-type]
                     runner.sock.write_text("", encoding="utf-8")
                     return FakeProc()
 
@@ -433,10 +524,15 @@ class BenchHarnessTests(unittest.TestCase):
                     bench, "run_cmd", return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
                 ):
                     runner.start_daemon()
-                daemon_cmd = captured_popen[0]
+                daemon_cmd, daemon_env = captured_popen[0]
                 self.assertIn("--podman-bin", daemon_cmd)
                 self.assertEqual(daemon_cmd[daemon_cmd.index("--podman-bin") + 1], str(fake_podman.resolve()))
-                self.assertEqual(daemon_cmd[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+                # Daemon must inherit the single parent slice rather than spawning a separate systemd-run scope
+                self.assertNotEqual(daemon_cmd[0], "systemd-run")
+                assert daemon_env is not None
+                self.assertEqual(daemon_env["MITIBOX_PODMAN_CGROUP_PARENT"], "mitibox_bench_99_abcd.slice")
+                self.assertEqual(daemon_env["MITIBOX_BENCH_RUN_ID"], runner.bench_run_id)
+                self.assertEqual(daemon_env["TMPDIR"], str(runner.tmp_dir))
             finally:
                 bench.remove_readonly_tree(runner.work_dir)
 

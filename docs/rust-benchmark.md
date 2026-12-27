@@ -10,19 +10,33 @@ This benchmark is strictly opt-in and read-only with respect to Kithyard:
   cache. Directory/tarball exports are validated before editing to reject escaping symlinks,
   absolute symlinks, special files, and symlinked or hardlinked edit targets.
 - **Never changes MitiBox defaults**, automatic placement, or cache opt-in behavior.
-- **Caps BOTH host-side and guest-side benchmark load in kernel cgroup v2 (`<= 4` CPUs total):**
-  - Every host-side harness process (`mitiboxd`, `mitibox-quotafs`, `mitibox rust prepare`,
-    `mitibox rust seed-cache` host mediator, `mitibox rust seed build` sealing) runs inside a
-    verified `systemd-run --user --scope -p CPUQuota=...%` cgroup v2 cap (probed against
-    `/sys/fs/cgroup/.../cpu.max` at preflight).
-  - Every guest container (including the short image toolchain probe, `cold-private`, seed
-    containers, and MitiBox environments) runs inside one capped rootless Podman container
-    (`--max-running-envs 1`, `--network=none`, `--read-only`, `--cap-drop=ALL`, `mitibox-quotafs`).
-  - Default total ceiling is `4000m` (`4` CPUs): `host_cpu_millicores = 1000m` (`1` CPU) +
-    `guest_cpu_millicores = 3000m` (`3` CPUs, `-j 3`), so `host + guest <= 4000m` holds even when
-    host mediator/FUSE and guest Cargo execute concurrently.
-- **Fail-closed teardown:** every trial and final cleanup verifies removal of invocation containers
-  (cold, daemon-owned, and producer) and FUSE/overlay mounts before proceeding or exiting `0`.
+- **Enforces ONE single aggregate kernel cgroup v2 CPU ceiling (`<= 4` CPUs total) plus single-container
+  isolation for all Rust compilations:**
+  - Before copying or hashing any export, starting `mitiboxd`, or running Podman, the harness
+    re-executes itself inside **one** flat transient systemd user slice
+    (`mitibox_bench_<pid>_<rand>.slice`) configured with `CPUQuota=<cpu_millicores/10>%` and
+    verifies `/sys/fs/cgroup/.../<slice>/cpu.max <= 400000 100000` at preflight.
+  - All Rust compilation workloads run inside **one** capped rootless Podman container at a time
+    (`--max-running-envs 1`, `--network=none`, `--read-only`, `--cap-drop=ALL`,
+    `--cpu-period=100000 --cpu-quota <= 400000`, `mitibox-quotafs`), placed inside that exact same
+    parent slice via `--cgroup-parent=<slice>` (verified via `podman inspect` at preflight). Both
+    Rust CLI image probes (`rust_deps.rs`, `rust_cache.rs`) and the harness probe are also capped
+    (`--cpu-quota`, `--memory`, `--pids-limit`) and placed in the same slice.
+  - MitiBox's trusted host control plane (`mitiboxd`, `mitibox-quotafs`, `mitibox rust prepare`
+    offline `cargo vendor`, `mitibox rust seed-cache` host mediator, `mitibox rust seed build`
+    sealing, and the driver's export copy/hashing) runs outside the untrusted guest container by
+    MitiBox's trust-boundary design (nesting rootless Podman/FUSE inside an unprivileged container
+    would require loosening isolation), and executes inside the **same single parent cgroup v2
+    slice** rather than separate overlapping scopes, so driver + control plane + Podman containers
+    cannot exceed the single aggregate `<= 4`-CPU kernel ceiling.
+- **Invocation-specific identity & fail-closed teardown:** every container created by a run (cold,
+  daemon-owned, image probes, `compiler_cache` producer, and `warm_seed` producer) carries an
+  invocation label `mitibox.bench_run_id=<id>` and keeps temporary scratch under the run's private
+  `work_dir/tmp` (`TMPDIR`). Both Rust producers (`rust_cache.rs` and `rust_warm_seed.rs`) and the
+  harness fail closed on container removal errors; `cleanup()` actively force-removes any remaining
+  invocation containers (including interrupted producers) and FUSE/overlay mounts, and
+  `assert_no_leaked_resources()` catches any leftover invocation container or newly spawned active
+  container before proceeding or exiting `0`.
 - **Kithyard is a workload reference only**, not a MitiBox build or runtime dependency.
 
 ---
@@ -45,16 +59,17 @@ pass when a prerequisite is missing):
    systemd-run --user --scope -p CPUQuota=400% -- ./profiles/node-shell/build-local-profile.sh
    systemd-run --user --scope -p CPUQuota=400% -- ./profiles/rust-shell/build-local-profile.sh
    ```
-3. **Rootless Podman + cgroup v2 + `/dev/fuse` + user `systemd-run` cgroup v2 CPU delegation**
-   (all four are probed and enforced by `--check-prereqs`; CoW modes additionally enforce that
-   either `reflink` or `kernel_overlay` succeeds on the backing filesystem).
+3. **Rootless Podman + cgroup v2 + `/dev/fuse` + user `systemd-run`/`systemctl` transient slice
+   delegation** (all four are probed and enforced by `--check-prereqs`; CoW modes additionally
+   enforce that either `reflink` or `kernel_overlay` succeeds on the backing filesystem).
 4. **Host `cargo` binary matching the pinned `rust-shell` image version** (used strictly by
-   `mitibox rust prepare` inside the host cgroup cap). The harness auto-discovers matching
-   toolchains under `$RUSTUP_HOME/toolchains/` or accepts `--cargo-bin`.
+   `mitibox rust prepare` inside the single aggregate cgroup slice). The harness auto-discovers
+   matching toolchains under `$RUSTUP_HOME/toolchains/` or accepts `--cargo-bin`.
 5. **Pinned Kithyard source export**:
    - `--kithyard-repo <path> --kithyard-rev <sha>` (read-only via `git archive`), OR
    - `--kithyard-export <dir-or-tar>` (records a deterministic content-addressed full-tree SHA-256
-     `dir-tree:<sha256>` / `tar:<archive_sha256>:<tree_sha256>` alongside `Cargo.lock` SHA-256).
+     including executable mode bits, `dir-tree:<sha256>` / `tar:<archive_sha256>:<tree_sha256>`,
+     alongside `Cargo.lock` SHA-256).
 6. **Complete offline Cargo registry inputs**: either a pre-staged `--local-registry <dir>` (every
    locked `.crate` SHA-256 and `index/` entry is validated against `Cargo.lock` at preflight), or
    read-only staging from a locally populated Cargo cache (`--stage-local-registry-from ~/.cargo`).
@@ -74,7 +89,7 @@ python3 scripts/bench-kithyard-rust.py \
 Run the fast zero-load harness regression suite:
 
 ```bash
-python3 -m unittest scripts/test_bench_kithyard_rust.py -v
+python3 -B -m unittest scripts/test_bench_kithyard_rust.py -v
 ```
 
 ---
@@ -143,12 +158,11 @@ python3 scripts/bench-kithyard-rust.py \
   --kithyard-rev <40-hex-commit-sha> \
   --output-dir ./bench-results/kithyard-run-1 \
   --cpu-millicores 4000 \
-  --host-cpu-millicores 1000 \
   --memory-mib 6144 \
   --pids-max 512 \
   --writable-disk-mib 24576 \
   --cache-max-mib 32768 \
-  --jobs 3 \
+  --jobs 4 \
   --trials 3 \
   --control-trials 1 \
   --invalidating-trials 1
@@ -166,9 +180,9 @@ The new `--output-dir` contains:
 - `trials.jsonl`: individual per-trial observations with separated `create_s`, `start_s`, `setup_s`,
   `restore_s`, `build_s`, Cargo `--timings` (`available`, `cargo_fingerprint_s`,
   `non_bin_compile_s`, `bin_codegen_and_link_s`, `link_tail_s`, `units_compiled` — explicitly
-  `available: false` with `null` fields if unreadable/unparseable rather than fabricating a 0-unit
-  no-op), `verify_s`, `teardown_s`, `fresh_task_e2e_s`, disk accounting, reuse diagnostics, and
-  2-second host `load_per_cpu` samples.
+  `available: false` with `null` fields if unreadable, unparseable, or an unsupported `UNIT_DATA`
+  schema rather than aborting or fabricating a 0-unit no-op), `verify_s`, `teardown_s`,
+  `fresh_task_e2e_s`, disk accounting, reuse diagnostics, and 2-second host `load_per_cpu` samples.
 - `independence.json`: two-candidate `edit-a` vs `edit-b` verification evidence.
 - `summary.json` & `summary.md`: medians, spreads, verification counts, warm-vs-cold distance
   metrics, and physical storage comparisons.
