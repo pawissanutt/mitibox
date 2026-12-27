@@ -55,6 +55,10 @@ struct Cli {
     #[arg(long, env = "MITIBOX_QUOTAFS_BIN")]
     quotafs_bin: Option<PathBuf>,
 
+    /// Path to the podman binary for rootless Podman mode.
+    #[arg(long, env = "MITIBOX_PODMAN_BIN", default_value = "podman")]
+    podman_bin: PathBuf,
+
     /// Opt-in digest-pinned offline Rust profile image (<repo>@sha256:<64 hex>).
     #[arg(long, env = "MITIBOX_RUST_IMAGE")]
     rust_image: Option<String>,
@@ -185,6 +189,7 @@ async fn main() -> ExitCode {
             },
         };
         let mut cfg = PodmanRuntimeConfig::new(&state_dir, pinned_image);
+        cfg.podman_bin = cli.podman_bin;
         cfg.quotafs_bin = cli.quotafs_bin;
         let mut cache_budgets = RustCacheBudgetConfig::default();
         if let Some(mib) = cli.rust_cache_max_mib {
