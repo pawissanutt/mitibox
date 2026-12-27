@@ -12,6 +12,7 @@ MitiBox is a standalone local Linux development environment service, Rust client
 - [`docs/rust-compiler-cache.md`](docs/rust-compiler-cache.md): Opt-in host-mediated read-only Rust compiler result cache (`mediated_rustc_v1`), `mbx` evaluation, trust/HMAC boundary, and test results.
 - [`docs/rust-warm-seeds.md`](docs/rust-warm-seeds.md): Opt-in versioned immutable trusted warm Cargo seeds, rootless CoW proof (`FICLONE` vs kernel `overlayfs` + overlay-aware `mitibox-quotafs`), validation matrix, and measured disk/compile results.
 - [`docs/rust-cache-storage.md`](docs/rust-cache-storage.md): Opt-in bounded Rust cache governance across dependency, compiler, and warm-seed stores (shared-block accounting, global/per-project budgets, reservations, active pin protection, disabling, and recovery).
+- [`docs/rust-benchmark.md`](docs/rust-benchmark.md): Reproducible opt-in Rust build benchmark harness and guide comparing cold, dependency-only, compiler-cache, copy-on-write warm-seed, combined, and warm-private builds on a pinned disposable Kithyard source export.
 - [`profiles/node-shell/`](profiles/node-shell/): Reproducible shell + Node web OCI profile (`Containerfile` template and offline `build-local-profile.sh`).
 - [`profiles/rust-shell/`](profiles/rust-shell/): Opt-in reproducible offline Rust OCI profile (`Containerfile` and digest-pinned `build-local-profile.sh`).
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.

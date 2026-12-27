@@ -1311,16 +1311,10 @@ fn walk_crate_dir_for_audit(
                 format!("forbidden git/credential entry '{rel_str}' found in vendored crate"),
             ));
         }
-        if (name_str == "credentials" || name_str == "credentials.toml")
-            || (name_str == "config" || name_str == "config.toml")
-                && rel_path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .is_some_and(|n| n == ".cargo")
-        {
+        if name_str == "credentials" || name_str == "credentials.toml" {
             return Err(ApiError::new(
                 ErrorCode::Conflict,
-                format!("forbidden Cargo config/credential file '{rel_str}' found in vendored crate"),
+                format!("forbidden Cargo credential file '{rel_str}' found in vendored crate"),
             ));
         }
 
@@ -3106,5 +3100,37 @@ source = "git+file:///tmp/repo#deadbeef"
         assert_eq!(second.hits, 0);
         assert_eq!(second.compiled_fresh, 0);
         assert_eq!(second.target_fresh, 3);
+    }
+
+    #[test]
+    fn vendored_crate_audit_allows_upstream_cargo_config_but_rejects_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path().join("blake3-1.8.9");
+        fs::create_dir_all(crate_dir.join(".cargo")).unwrap();
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(
+            crate_dir.join(".cargo/config.toml"),
+            "[alias]\nx = \"check\"\n",
+        )
+        .unwrap();
+
+        let mut files = BTreeMap::new();
+        walk_crate_dir_for_audit(&crate_dir, &crate_dir, &mut files).expect(
+            "upstream vendored crates shipping .cargo/config.toml must be accepted when checksummed",
+        );
+        assert!(files.contains_key(".cargo/config.toml"));
+        assert!(files.contains_key("src/lib.rs"));
+
+        fs::write(
+            crate_dir.join(".cargo/credentials.toml"),
+            "[registry]\ntoken = \"secret\"\n",
+        )
+        .unwrap();
+        let mut bad_files = BTreeMap::new();
+        let err = walk_crate_dir_for_audit(&crate_dir, &crate_dir, &mut bad_files)
+            .expect_err("credentials.toml inside vendored crate must still be rejected");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains("credential"));
     }
 }

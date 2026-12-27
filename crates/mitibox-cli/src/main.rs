@@ -100,7 +100,7 @@ enum Command {
     /// Trusted host-side preparation and verification for immutable offline Rust dependencies.
     Rust {
         #[command(subcommand)]
-        action: RustAction,
+        action: Box<RustAction>,
     },
     /// Inspect bounded Rust cache storage, limits, reuse, active pins, and run safe cleanup.
     Cache {
@@ -258,6 +258,9 @@ enum RustSeedAction {
         podman_bin: PathBuf,
         #[arg(long, env = "MITIBOX_QUOTAFS_BIN")]
         quotafs_bin: Option<PathBuf>,
+        /// Cargo subcommand args executed inside the seed container (default: `build --offline --locked`).
+        #[arg(last = true)]
+        cargo_args: Vec<String>,
     },
     /// List published immutable warm Cargo seeds.
     List {
@@ -559,6 +562,9 @@ struct EnvCreateArgs {
     /// Optional build environment `KEY=VALUE` verified against the warm seed (repeatable).
     #[arg(long = "rust-build-env")]
     rust_build_env: Vec<String>,
+    /// Optional Cargo args verified against the warm seed (repeatable, matching `rust seed build -- ...`).
+    #[arg(long = "rust-cargo-arg", allow_hyphen_values = true)]
+    rust_cargo_args: Vec<String>,
     /// Require a specific copy-on-write mechanism (`reflink` or `kernel-overlay`).
     #[arg(long, value_enum)]
     rust_require_cow: Option<CowMechanismArg>,
@@ -736,7 +742,7 @@ fn resolve_local_image_id(podman_bin: &std::path::Path, image: &PinnedImageRef) 
 
 async fn run(cli: Cli) -> Result<i32, String> {
     if let Command::Rust { action } = cli.command {
-        return run_rust_local_command(action, cli.json).map(|()| 0);
+        return run_rust_local_command(*action, cli.json).map(|()| 0);
     }
     if let Command::Cache { ref action } = cli.command {
         let is_offline = match action {
@@ -1019,6 +1025,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     rust_no_default_features,
                     rust_flags,
                     rust_build_env,
+                    rust_cargo_args,
                     rust_require_cow,
                     services,
                     cpu_millicores,
@@ -1143,7 +1150,8 @@ async fn run(cli: Cli) -> Result<i32, String> {
                                     || rust_all_features
                                     || rust_no_default_features
                                     || rust_flags.is_some()
-                                    || !rust_build_env.is_empty();
+                                    || !rust_build_env.is_empty()
+                                    || !rust_cargo_args.is_empty();
                                 let build_settings = if has_settings {
                                     let target = rust_target.clone().ok_or_else(|| {
                                         "--rust-target is required when specifying warm-seed build settings flags"
@@ -1159,6 +1167,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                                     settings.no_default_features = rust_no_default_features;
                                     settings.rustflags = rust_flags;
                                     settings.build_env = parse_build_env_pairs(&rust_build_env)?;
+                                    settings.cargo_args = rust_cargo_args;
                                     settings.validate().map_err(|e| e.to_string())?;
                                     Some(settings)
                                 } else {
@@ -1684,6 +1693,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                 state_dir,
                 podman_bin,
                 quotafs_bin,
+                cargo_args,
             } => {
                 let state_dir = match state_dir {
                     Some(p) => p,
@@ -1709,6 +1719,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                 build_settings.no_default_features = no_default_features;
                 build_settings.rustflags = rustflags;
                 build_settings.build_env = parse_build_env_pairs(&build_env)?;
+                build_settings.cargo_args = cargo_args;
                 let policy = RustDependencyPolicy::with_allowed_projects(
                     boundary.clone(),
                     [project_id.clone()],
