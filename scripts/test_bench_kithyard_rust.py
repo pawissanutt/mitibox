@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -36,7 +38,32 @@ def make_minimal_export(root: Path) -> None:
 
 
 class BenchHarnessTests(unittest.TestCase):
-    # --- 1. Single aggregate cgroup v2 slice & image probe caps ---
+    # --- 1. Single-capped-container isolation enforcement & CPU/jobs caps ---
+    def test_main_stops_and_reports_isolation_gap_without_running_host_load(self) -> None:
+        with mock.patch.object(bench, "run_cmd", side_effect=AssertionError("must not invoke host subprocesses")), mock.patch.object(
+            bench.subprocess, "Popen", side_effect=AssertionError("must not spawn host subprocesses")
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc_prereq = bench.main(["--kithyard-repo", "/tmp/repo", "--check-prereqs"])
+            self.assertEqual(rc_prereq, 2)
+            doc = json.loads(out.getvalue())
+            self.assertFalse(doc["prerequisites_ok"])
+            self.assertFalse(doc["single_container_isolation_available"])
+            self.assertEqual(doc["reason"], "single_capped_container_isolation_unavailable")
+            comps = {c["component"] for c in doc["host_bound_components"]}
+            self.assertIn("rust_prepare_cargo_vendor", comps)
+            self.assertIn("rust_compiler_cache_mediator", comps)
+            self.assertIn("rust_warm_seed_sealing", comps)
+            self.assertIn("mitiboxd_daemon", comps)
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc_run = bench.main(["--kithyard-repo", "/tmp/repo", "--output-dir", "/tmp/nonexistent-out"])
+            self.assertEqual(rc_run, 2)
+            doc2 = json.loads(err.getvalue())
+            self.assertFalse(doc2["prerequisites_ok"])
+
     def test_single_slice_cpu_verification_and_args_caps(self) -> None:
         args = bench.parse_args(["--kithyard-repo", "/tmp/repo", "--check-prereqs", "--cpu-millicores", "4000"])
         self.assertEqual(args.cpu_millicores, 4000)
@@ -149,7 +176,7 @@ class BenchHarnessTests(unittest.TestCase):
             finally:
                 bench.remove_readonly_tree(runner.work_dir)
 
-    def test_cleanup_actively_removes_both_producers_and_fails_closed(self) -> None:
+    def test_cleanup_removes_only_positively_owned_containers_and_never_unrelated_or_other_runs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_podman = Path(td) / "podman"
             fake_podman.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -160,8 +187,15 @@ class BenchHarnessTests(unittest.TestCase):
             runner = bench.BenchmarkRunner(args)
             try:
                 remaining = {
+                    # Positively owned by THIS invocation -> MUST be removed
                     "cid_cc": f"cid_cc\tmitibox-seed-cache-1-2\trunning\tmitibox.producer=compiler_cache,mitibox.bench_run_id={runner.bench_run_id}",
                     "cid_ws": f"cid_ws\tmitibox-seed-build-1-3\trunning\tmitibox.producer=warm_seed,mitibox.bench_run_id={runner.bench_run_id}",
+                    # Unrelated unlabeled web container started AFTER runner init -> MUST NOT be touched
+                    "cid_web": "cid_web\tshared_web_app\trunning\t",
+                    # Exited producer explicitly labeled for ANOTHER benchmark run -> MUST NOT be touched
+                    "cid_other_run": "cid_other_run\tmitibox-seed-cache-9-9\texited\tmitibox.producer=compiler_cache,mitibox.bench_run_id=mbxbench_other_123456",
+                    # Generic unlabeled warm-seed container not carrying this run's ID -> MUST NOT be touched
+                    "cid_unlabeled_seed": "cid_unlabeled_seed\tmitibox-seed-build-9-8\trunning\tmitibox.producer=warm_seed",
                 }
                 removed: list[str] = []
 
@@ -180,10 +214,14 @@ class BenchHarnessTests(unittest.TestCase):
                 with mock.patch.object(bench, "run_cmd", side_effect=fake_run):
                     runner.cleanup()
                 self.assertEqual(set(removed), {"cid_cc", "cid_ws"})
+                # Unrelated web container, other-run producer, and unlabeled seed must remain untouched!
+                self.assertIn("cid_web", remaining)
+                self.assertIn("cid_other_run", remaining)
+                self.assertIn("cid_unlabeled_seed", remaining)
             finally:
                 bench.remove_readonly_tree(runner.work_dir)
 
-    def test_leak_check_catches_cold_daemon_producers_random_running_and_mounts(self) -> None:
+    def test_leak_check_catches_only_positively_owned_containers_and_mounts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_podman = Path(td) / "podman"
             fake_podman.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -194,7 +232,23 @@ class BenchHarnessTests(unittest.TestCase):
             runner = bench.BenchmarkRunner(args)
             try:
                 runner.created_env_ids.add("env_abc")
-                # Case A: leaked cold container
+                # Unrelated containers (new running web container, other-run producer, generic seed) must NOT be flagged
+                unrelated_ps = (
+                    "cid_web\tshared_web_app\trunning\t\n"
+                    "cid_other\tmitibox-seed-cache-9-9\texited\tmitibox.producer=compiler_cache,mitibox.bench_run_id=mbxbench_other_123456\n"
+                    "cid_other_env\tmbx-other\trunning\tmitibox.env_id=env_other\n"
+                )
+                with mock.patch.object(
+                    bench,
+                    "run_cmd",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, stdout=unrelated_ps, stderr=""),
+                        subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+                    ],
+                ):
+                    runner.assert_no_leaked_resources()
+
+                # Case A: leaked cold container (run-ID-prefixed name)
                 with mock.patch.object(
                     bench,
                     "run_cmd",
@@ -205,12 +259,10 @@ class BenchHarnessTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "leaked benchmark container"):
                         runner.assert_no_leaked_resources()
 
-                # Case B: leaked warm-seed and compiler-cache producer containers
+                # Case B: leaked warm-seed and compiler-cache producer containers carrying THIS run's ID
                 for row in (
-                    "id2\tmitibox-seed-build-99-1\trunning\tmitibox.producer=warm_seed\n",
-                    "id2b\tmitibox-seed-cache-99-2\texited\tmitibox.producer=compiler_cache\n",
-                    # Case B2: newly spawned randomly named running producer without labels
-                    "id2c\tfriendly_curie\trunning\t\n",
+                    f"id2\tmitibox-seed-build-99-1\trunning\tmitibox.producer=warm_seed,mitibox.bench_run_id={runner.bench_run_id}\n",
+                    f"id2b\tmitibox-seed-cache-99-2\texited\tmitibox.producer=compiler_cache,mitibox.bench_run_id={runner.bench_run_id}\n",
                 ):
                     with mock.patch.object(
                         bench,
@@ -534,6 +586,8 @@ class BenchHarnessTests(unittest.TestCase):
                 self.assertEqual(daemon_env["MITIBOX_BENCH_RUN_ID"], runner.bench_run_id)
                 self.assertEqual(daemon_env["TMPDIR"], str(runner.tmp_dir))
             finally:
+                if runner.daemon_log_fh is not None:
+                    runner.daemon_log_fh.close()
                 bench.remove_readonly_tree(runner.work_dir)
 
         # Static audit: every `mitibox ... rust ...` invocation in bench-kithyard-rust.py must include `--podman-bin`.

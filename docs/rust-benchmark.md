@@ -10,33 +10,34 @@ This benchmark is strictly opt-in and read-only with respect to Kithyard:
   cache. Directory/tarball exports are validated before editing to reject escaping symlinks,
   absolute symlinks, special files, and symlinked or hardlinked edit targets.
 - **Never changes MitiBox defaults**, automatic placement, or cache opt-in behavior.
-- **Enforces ONE single aggregate kernel cgroup v2 CPU ceiling (`<= 4` CPUs total) plus single-container
-  isolation for all Rust compilations:**
-  - Before copying or hashing any export, starting `mitiboxd`, or running Podman, the harness
-    re-executes itself inside **one** flat transient systemd user slice
-    (`mitibox_bench_<pid>_<rand>.slice`) configured with `CPUQuota=<cpu_millicores/10>%` and
-    verifies `/sys/fs/cgroup/.../<slice>/cpu.max <= 400000 100000` at preflight.
-  - All Rust compilation workloads run inside **one** capped rootless Podman container at a time
-    (`--max-running-envs 1`, `--network=none`, `--read-only`, `--cap-drop=ALL`,
-    `--cpu-period=100000 --cpu-quota <= 400000`, `mitibox-quotafs`), placed inside that exact same
-    parent slice via `--cgroup-parent=<slice>` (verified via `podman inspect` at preflight). Both
-    Rust CLI image probes (`rust_deps.rs`, `rust_cache.rs`) and the harness probe are also capped
-    (`--cpu-quota`, `--memory`, `--pids-limit`) and placed in the same slice.
-  - MitiBox's trusted host control plane (`mitiboxd`, `mitibox-quotafs`, `mitibox rust prepare`
-    offline `cargo vendor`, `mitibox rust seed-cache` host mediator, `mitibox rust seed build`
-    sealing, and the driver's export copy/hashing) runs outside the untrusted guest container by
-    MitiBox's trust-boundary design (nesting rootless Podman/FUSE inside an unprivileged container
-    would require loosening isolation), and executes inside the **same single parent cgroup v2
-    slice** rather than separate overlapping scopes, so driver + control plane + Podman containers
-    cannot exceed the single aggregate `<= 4`-CPU kernel ceiling.
-- **Invocation-specific identity & fail-closed teardown:** every container created by a run (cold,
-  daemon-owned, image probes, `compiler_cache` producer, and `warm_seed` producer) carries an
-  invocation label `mitibox.bench_run_id=<id>` and keeps temporary scratch under the run's private
-  `work_dir/tmp` (`TMPDIR`). Both Rust producers (`rust_cache.rs` and `rust_warm_seed.rs`) and the
-  harness fail closed on container removal errors; `cleanup()` actively force-removes any remaining
-  invocation containers (including interrupted producers) and FUSE/overlay mounts, and
-  `assert_no_leaked_resources()` catches any leftover invocation container or newly spawned active
-  container before proceeding or exiting `0`.
+- **Strict single-capped-container isolation gate (`<= 4` CPUs, zero host load, no weakened
+  privileges):**
+  - MitiBox's current runtime architecture executes its trusted control plane on the host outside
+    the guest container: `mitiboxd` (`crates/mitibox-daemon`), `mitibox-quotafs` (`/dev/fuse` +
+    `podman unshare`), `mitibox rust prepare` (host `cargo vendor` in
+    `crates/mitibox-runtime/src/rust_deps.rs`), `mitibox rust seed-cache` (host
+    `RustCacheMediator` + store hashing in `crates/mitibox-runtime/src/rust_cache.rs`), and
+    `mitibox rust seed build` (host warm-seed auditing/sealing in
+    `crates/mitibox-runtime/src/rust_warm_seed.rs`), plus the benchmark driver's export copying and
+    hashing.
+  - A systemd user cgroup v2 CPU slice does **not** contain host-side work inside a single
+    container boundary, and nesting `mitiboxd` + `/dev/fuse` + rootless Podman inside an outer
+    container would require loosening container isolation (`--device /dev/fuse`, relaxed
+    seccomp/capabilities, `setuid newuidmap`), which is forbidden.
+  - Therefore, [`scripts/bench-kithyard-rust.py`](../scripts/bench-kithyard-rust.py) **stops
+    immediately before generating any host load** (both with `--check-prereqs` and on normal runs),
+    reports `"prerequisites_ok": false` / `"single_container_isolation_available": false` with the
+    full list of host-bound components, and exits `2` rather than claiming a pass or running load
+    directly on the shared host.
+- **Positive invocation-only container ownership & fail-closed teardown:** every container created
+  by a run (cold, daemon-owned, image probes, `compiler_cache` producer, and `warm_seed` producer)
+  carries `mitibox.bench_run_id=<id>` (and both Rust CLI image probes enforce
+  `--cpu-period=100000 --cpu-quota=100000 --memory=256m --pids-limit=32`). Both Rust producers
+  (`rust_cache.rs` and `rust_warm_seed.rs`) fail closed via `force_remove_container_checked`, and
+  the harness's `cleanup()` and `assert_no_leaked_resources()` restrict removal and leak detection
+  **strictly to containers positively identified as belonging to this invocation** (`mitibox.bench_run_id`
+  equal to this run's ID, run-ID-prefixed names, or `created_env_ids` without a conflicting run ID)
+  — never touching unrelated containers or another run's containers.
 - **Kithyard is a workload reference only**, not a MitiBox build or runtime dependency.
 
 ---
@@ -46,45 +47,50 @@ This benchmark is strictly opt-in and read-only with respect to Kithyard:
 The harness enforces all prerequisites at preflight and reports any gap explicitly (never claiming a
 pass when a prerequisite is missing):
 
-1. **MitiBox release binaries** (`mitibox`, `mitiboxd`, `mitibox-quotafs`), built under a `<= 4`-CPU
-   kernel cgroup v2 cap (do not run uncapped host builds):
+1. **Single-capped-container isolation (currently a reported gap in MitiBox):** Running the full
+   MitiBox benchmark (`mitiboxd` + `mitibox-quotafs` + `mitibox rust prepare` + `rust seed-cache` +
+   `rust seed build`) inside one unprivileged `<= 4`-CPU container without host load or weakened
+   isolation is not currently supported by MitiBox's host control-plane architecture. `--check-prereqs`
+   exits `2` and prints the exact structured gap until those host-bound components can run inside
+   an unweakened single-container boundary.
+2. **MitiBox release binaries** (`mitibox`, `mitiboxd`, `mitibox-quotafs`), built inside a capped
+   offline container (`<= 4` CPUs, removed in the same command — never run uncapped host builds):
    ```bash
-   systemd-run --user --scope -p CPUQuota=400% -- \
-     env CARGO_BUILD_JOBS=4 cargo build --release --bins --offline --locked
+   podman run --rm --pull=never --network=none --cap-drop=ALL --security-opt=no-new-privileges:true \
+     --cpu-period=100000 --cpu-quota=400000 --memory=6144m --pids-limit=512 \
+     -v "$PWD:/workspace:rw" -w /workspace localhost/mitibox-rust-shell:v1 \
+     cargo build --release --bins --offline --locked -j 4
    ```
    Use `--release` binaries so `mitibox-quotafs` FUSE3 I/O and SHA-256 verification reflect real
    production overhead rather than unoptimized debug builds.
-2. **Offline digest-pinned MitiBox container images** built locally without network pulls:
-   ```bash
-   systemd-run --user --scope -p CPUQuota=400% -- ./profiles/node-shell/build-local-profile.sh
-   systemd-run --user --scope -p CPUQuota=400% -- ./profiles/rust-shell/build-local-profile.sh
-   ```
-3. **Rootless Podman + cgroup v2 + `/dev/fuse` + user `systemd-run`/`systemctl` transient slice
-   delegation** (all four are probed and enforced by `--check-prereqs`; CoW modes additionally
-   enforce that either `reflink` or `kernel_overlay` succeeds on the backing filesystem).
-4. **Host `cargo` binary matching the pinned `rust-shell` image version** (used strictly by
-   `mitibox rust prepare` inside the single aggregate cgroup slice). The harness auto-discovers
-   matching toolchains under `$RUSTUP_HOME/toolchains/` or accepts `--cargo-bin`.
-5. **Pinned Kithyard source export**:
+3. **Offline digest-pinned MitiBox container images** staged locally without network pulls
+   (`localhost/mitibox-node-shell:v1`, `localhost/mitibox-rust-shell:v1`).
+4. **Rootless Podman + cgroup v2 + `/dev/fuse`** (CoW modes additionally enforce that either
+   `reflink` or `kernel_overlay` succeeds on the backing filesystem).
+5. **Host `cargo` binary matching the pinned `rust-shell` image version** (required by
+   `mitibox rust prepare`).
+6. **Pinned Kithyard source export**:
    - `--kithyard-repo <path> --kithyard-rev <sha>` (read-only via `git archive`), OR
    - `--kithyard-export <dir-or-tar>` (records a deterministic content-addressed full-tree SHA-256
      including executable mode bits, `dir-tree:<sha256>` / `tar:<archive_sha256>:<tree_sha256>`,
      alongside `Cargo.lock` SHA-256).
-6. **Complete offline Cargo registry inputs**: either a pre-staged `--local-registry <dir>` (every
+7. **Complete offline Cargo registry inputs**: either a pre-staged `--local-registry <dir>` (every
    locked `.crate` SHA-256 and `index/` entry is validated against `Cargo.lock` at preflight), or
    read-only staging from a locally populated Cargo cache (`--stage-local-registry-from ~/.cargo`).
-7. **Sufficient `/tmp` disk space** (~36 GiB free recommended when running all three stores plus an
+8. **Sufficient `/tmp` disk space** (~36 GiB free recommended when running all three stores plus an
    active 24 GiB-capped Kithyard `dev` container; `/tmp` also keeps per-environment Unix sockets
    strictly under Linux `SUN_LEN`).
 
-Verify prerequisites without running any builds:
+Verify prerequisites and inspect the single-container isolation gap without generating any host load:
 
 ```bash
-python3 scripts/bench-kithyard-rust.py \
+python3 -B scripts/bench-kithyard-rust.py \
   --kithyard-repo /path/to/kithyard \
   --kithyard-rev <40-hex-commit-sha> \
   --check-prereqs
 ```
+(Exits `2` with `"prerequisites_ok": false` and `"single_container_isolation_available": false`
+listing each host-bound component.)
 
 Run the fast zero-load harness regression suite:
 

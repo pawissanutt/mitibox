@@ -8,18 +8,17 @@ storage, reuse diagnostics, regressions, and candidate isolation.
 Isolation & safety invariants:
 - Never edits Kithyard, its gate policy, or any live MitiBox / Cargo cache.
 - Rejects escaping symlinks, absolute symlinks, and symlinked/hardlinked edit targets before edits.
-- Enforces ONE single aggregate kernel cgroup v2 CPU ceiling (`<= 4` CPUs total) via a flat
-  transient systemd user slice (`mitibox_bench_<pid>_<rand>.slice`, verified against
-  `/sys/fs/cgroup/.../<slice>/cpu.max`) shared by the benchmark driver (export copying/hashing),
-  all host control-plane processes (`mitiboxd`, `mitibox-quotafs`, `mitibox rust prepare`,
-  `mitibox rust seed-cache` mediator, `mitibox rust seed build` sealing), AND every rootless Podman
-  container (`--cgroup-parent=<slice>`, `--max-running-envs 1`, `--network=none`, `--read-only`,
-  `--cap-drop=ALL`, per-container `--cpu-quota`).
-- Tags every container with an invocation-specific identity (`mitibox.bench_run_id`) and keeps
-  temporary scratch under the invocation's private `work_dir/tmp` (`TMPDIR`).
-- Fails closed on teardown: actively force-removes any remaining cold, daemon-owned, probe, or
-  producer (`compiler_cache` / `warm_seed`) containers and FUSE/overlay mounts belonging to this
-  invocation, and verifies zero leaked containers or mounts before proceeding or returning success.
+- Enforces strict single-capped-container isolation (`<= 4` CPUs, zero host load, no weakened
+  privileges): before doing any copying, hashing, daemon startup, or Podman execution, checks
+  whether all benchmark-generated work can execute inside one single capped unprivileged container.
+  Because MitiBox's current architecture executes `mitiboxd`, `mitibox-quotafs`, `mitibox rust
+  prepare` (`cargo vendor`), `mitibox rust seed-cache` (host mediator), and `mitibox rust seed
+  build` (host sealing) as host processes—and nesting them in an outer container would require
+  loosening isolation—the harness stops and reports the exact isolation gap (`prerequisites_ok:
+  false`, exit `2`) rather than falling back to host load or claiming a pass.
+- Tags every container created by a run with an invocation-specific identity (`mitibox.bench_run_id`)
+  and restricts force-removal and leak detection strictly to containers positively identified as
+  belonging to this invocation (never touching unrelated containers or another run's containers).
 """
 
 from __future__ import annotations
@@ -136,6 +135,93 @@ def run_cmd(
             f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-3000:]}"
         )
     return proc
+
+
+def is_running_in_container() -> bool:
+    return Path("/run/.containerenv").exists() or Path("/.dockerenv").exists()
+
+
+def check_single_container_isolation_gap(
+    modes: list[str],
+    *,
+    cpu_millicores: int,
+) -> dict[str, Any] | None:
+    """Check whether all benchmark-generated work can run inside one single capped container (<= 4 CPUs)
+    without generating host load or loosening isolation.
+
+    Returns a structured gap report when single-capped-container isolation is unavailable; never
+    falls back to running host work in a systemd slice or loosening container privileges.
+    """
+    in_container = is_running_in_container()
+    host_bound_components: list[dict[str, str]] = []
+    if not in_container:
+        host_bound_components.append(
+            {
+                "component": "benchmark_driver",
+                "location": "scripts/bench-kithyard-rust.py",
+                "reason": "Driver runs on the host (export archiving/copying, tree hashing, registry staging).",
+            }
+        )
+    host_bound_components.append(
+        {
+            "component": "mitibox_quotafs_and_podman",
+            "location": "crates/mitibox-quotafs, crates/mitibox-runtime/src/podman.rs",
+            "reason": "Spawns mitibox-quotafs (/dev/fuse + podman unshare) and rootless Podman containers on the host.",
+        }
+    )
+    if any(m != "cold-private" for m in modes):
+        host_bound_components.extend(
+            [
+                {
+                    "component": "mitiboxd_daemon",
+                    "location": "crates/mitibox-daemon/src/main.rs",
+                    "reason": "Runs host daemon managing environments, FUSE3 mounts, and container lifecycle.",
+                },
+                {
+                    "component": "rust_prepare_cargo_vendor",
+                    "location": "crates/mitibox-runtime/src/rust_deps.rs",
+                    "reason": "Runs trusted host `cargo vendor` and dependency auditing outside any container.",
+                },
+            ]
+        )
+    if any(m in ("compiler-cache", "combined") for m in modes):
+        host_bound_components.append(
+            {
+                "component": "rust_compiler_cache_mediator",
+                "location": "crates/mitibox-runtime/src/rust_cache.rs",
+                "reason": "Runs host RustCacheMediator (including store hashing/budget scans) outside the guest container.",
+            }
+        )
+    if any(m in ("warm-seed", "combined") for m in modes):
+        host_bound_components.append(
+            {
+                "component": "rust_warm_seed_sealing",
+                "location": "crates/mitibox-runtime/src/rust_warm_seed.rs",
+                "reason": "Runs host warm-seed auditing, SHA-256 verification, and sealing outside the guest container.",
+            }
+        )
+
+    return {
+        "prerequisites_ok": False,
+        "single_container_isolation_available": False,
+        "reason": "single_capped_container_isolation_unavailable",
+        "requested_cpu_millicores": cpu_millicores,
+        "requested_modes": list(modes),
+        "driver_in_container": in_container,
+        "summary": (
+            f"Single-capped-container isolation (<= {cpu_millicores}m, zero host load, no weakened privileges) "
+            "is unavailable for the current MitiBox architecture; stopping without generating host load."
+        ),
+        "host_bound_components": host_bound_components,
+        "why_shared_slice_insufficient": (
+            "A systemd user cgroup v2 slice bounds aggregate CPU across host processes and Podman containers, "
+            "but does not contain host-side work inside a single container boundary."
+        ),
+        "why_outer_container_disallowed": (
+            "Nesting mitiboxd, mitibox-quotafs (/dev/fuse), and rootless Podman inside an outer container requires "
+            "loosening isolation (--device /dev/fuse, relaxed seccomp/capabilities, setuid newuidmap), which is forbidden."
+        ),
+    }
 
 
 def cpu_quota_pct(cpu_millicores: int) -> str:
@@ -265,63 +351,6 @@ def probe_single_slice_cgroup_cap(
             slice_name, str(info.get("cgroup", "")), str(info.get("cpu_max", "")), cpu_millicores
         )
     finally:
-        run_cmd(["systemctl", "--user", "stop", slice_name])
-        run_cmd(["systemctl", "--user", "revert", slice_name])
-
-
-def enter_single_aggregate_slice(argv: list[str], cpu_millicores: int) -> int:
-    """Re-exec the entire benchmark inside ONE transient systemd user slice with kernel cpu.max <= cpu_millicores."""
-    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
-        raise RuntimeError(
-            "prerequisite gap: 'systemd-run' and 'systemctl' are required to enforce a single aggregate cgroup v2 CPU slice"
-        )
-    bench_run_id = f"mbxbench_{os.getpid()}_{secrets.token_hex(6)}"
-    slice_name = f"mitibox_bench_{os.getpid()}_{secrets.token_hex(4)}.slice"
-    set_r = run_cmd(
-        ["systemctl", "--user", "set-property", "--runtime", slice_name, f"CPUQuota={cpu_quota_pct(cpu_millicores)}"]
-    )
-    if set_r.returncode != 0:
-        raise RuntimeError(
-            f"prerequisite gap: failed to set CPUQuota on aggregate slice '{slice_name}': {set_r.stderr.strip()}"
-        )
-
-    child_env = os.environ.copy()
-    child_env["MITIBOX_BENCH_ACTIVE_SLICE"] = slice_name
-    child_env["MITIBOX_PODMAN_CGROUP_PARENT"] = slice_name
-    child_env["MITIBOX_BENCH_RUN_ID"] = bench_run_id
-
-    child: subprocess.Popen[Any] | None = None
-
-    def forward_signal(signum: int, _frame: Any) -> None:
-        if child is not None and child.poll() is None:
-            try:
-                child.send_signal(signum)
-            except OSError:
-                pass
-
-    prev_sigterm = signal.signal(signal.SIGTERM, forward_signal)
-    prev_sigint = signal.signal(signal.SIGINT, forward_signal)
-    try:
-        cmd = [
-            "systemd-run",
-            "--user",
-            "--scope",
-            f"--slice={slice_name}",
-            "--quiet",
-            "--",
-            sys.executable,
-            str(Path(__file__).resolve()),
-            *argv,
-        ]
-        child = subprocess.Popen(cmd, env=child_env)
-        while True:
-            try:
-                return child.wait()
-            except KeyboardInterrupt:
-                forward_signal(signal.SIGINT, None)
-    finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        signal.signal(signal.SIGINT, prev_sigint)
         run_cmd(["systemctl", "--user", "stop", slice_name])
         run_cmd(["systemctl", "--user", "revert", slice_name])
 
@@ -1471,27 +1500,20 @@ class BenchmarkRunner:
         return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
 
     def _is_invocation_container(self, cid: str, cname: str, cstate: str, labels: dict[str, str]) -> bool:
+        """Return True ONLY for containers positively identified as belonging to this invocation.
+
+        Never treats unrelated containers, generic producer/seed names, another run's bench_run_id,
+        or newly observed unlabeled containers as owned by this invocation.
+        """
         if cid in self.preexisting_container_ids:
             return False
-        if labels.get("mitibox.bench_run_id") == self.bench_run_id:
-            return True
-        if labels.get("mitibox.producer"):
+        run_id = labels.get("mitibox.bench_run_id")
+        if run_id is not None:
+            return run_id == self.bench_run_id
+        if cname.startswith(self.cold_name_prefix) or cname.startswith(self.probe_name_prefix):
             return True
         env_id = labels.get("mitibox.env_id")
         if env_id is not None and (env_id in self.created_env_ids or env_id in self.active_env_ids):
-            return True
-        if (
-            cname.startswith(self.cold_name_prefix)
-            or cname.startswith(self.probe_name_prefix)
-            or cname.startswith("mitibox-seed-build-")
-            or cname.startswith("mitibox-seed-cache-")
-            or "mitibox-seed" in cname
-        ):
-            return True
-        # Catch newly spawned active/unlabeled containers (e.g. an interrupted producer)
-        if cstate.lower() in ("running", "created", "paused", "restarting"):
-            return True
-        if env_id is not None:
             return True
         return False
 
@@ -1510,21 +1532,20 @@ class BenchmarkRunner:
         return str(needle) in r.stdout
 
     def assert_no_leaked_resources(self, *, allowed_stopped_env_ids: set[str] | None = None) -> None:
-        """Fail closed if any container or mount created by this invocation leaked."""
+        """Fail closed if any container or mount positively owned by this invocation leaked."""
         allowed = allowed_stopped_env_ids or set()
         leaked_containers: list[str] = []
         for cid, cname, cstate, labels in self._list_all_containers(check=True):
-            if cid in self.preexisting_container_ids:
+            if not self._is_invocation_container(cid, cname, cstate, labels):
                 continue
             env_id = labels.get("mitibox.env_id")
             if env_id is not None and env_id in allowed:
                 if cstate.lower() in ("running", "created", "paused", "restarting"):
                     leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate}, env={env_id} expected stopped)")
                 continue
-            if self._is_invocation_container(cid, cname, cstate, labels):
-                producer = labels.get("mitibox.producer")
-                extra = f", producer={producer}" if producer else (f", env={env_id}" if env_id else "")
-                leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate}{extra})")
+            producer = labels.get("mitibox.producer")
+            extra = f", producer={producer}" if producer else (f", env={env_id}" if env_id else "")
+            leaked_containers.append(f"{cid[:12]} ({cname}, state={cstate}{extra})")
 
         if leaked_containers:
             raise RuntimeError(f"leaked benchmark container(s) detected: {', '.join(leaked_containers)}")
@@ -2530,7 +2551,19 @@ class BenchmarkRunner:
         }
 
     def run(self) -> int:
-        # Step 1: Preflight & enforced prerequisites check (already executing inside the single aggregate slice)
+        # Step 0: Enforce single-capped-container isolation before any host I/O, hashing, daemon, or Podman work.
+        gap = check_single_container_isolation_gap(
+            self.schedule["modes"], cpu_millicores=self.cpu_millicores
+        )
+        if gap is not None:
+            payload = json.dumps(gap, indent=2)
+            if self.args.check_prereqs:
+                print(payload)
+            else:
+                print(payload, file=sys.stderr)
+            return 2
+
+        # Step 1: Preflight & enforced prerequisites check
         host_facts = probe_host_facts(
             self.work_dir,
             self.podman,
@@ -3211,14 +3244,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
     args = parse_args(raw_argv)
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
 
-    # Enter ONE single transient systemd user slice before doing any export copy, hashing, daemon startup, or Podman work.
-    if not os.environ.get("MITIBOX_BENCH_ACTIVE_SLICE"):
-        try:
-            return enter_single_aggregate_slice(raw_argv, args.cpu_millicores)
-        except Exception as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
+    # Stop immediately and report the gap if full single-capped-container isolation is unavailable.
+    # Never fall back to running host-side benchmark work in a systemd user slice or loosening isolation.
+    gap = check_single_container_isolation_gap(modes, cpu_millicores=args.cpu_millicores)
+    if gap is not None:
+        payload = json.dumps(gap, indent=2)
+        if args.check_prereqs:
+            print(payload)
+        else:
+            print(payload, file=sys.stderr)
+        return 2
 
     runner = BenchmarkRunner(args)
 
