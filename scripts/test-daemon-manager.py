@@ -172,6 +172,10 @@ def updates(f, verify):
     verify()
 
     broken, _ = f.bundle("broken-update", broken=True)
+    storage = f.home / '.local/share/containers/storage/libpod'
+    storage.rmdir()
+    assert apply(f, 'update', '--bundle', broken, before='healthy', after='healthy', outcome='error')['pid'] == good_report['pid']
+    storage.mkdir()
     rolled_back = apply(f, "update", "--bundle", broken, before="healthy", after="healthy",
                         outcome="rolled_back")
     assert rolled_back["pid"] != good_report["pid"], rolled_back
@@ -199,20 +203,16 @@ def interrupt_and_repair(f, previous):
             try:
                 assert_build(f, target, pid)
                 assert os.getpgid(pid) == pid, "expected an isolated candidate process group"
-                try:
-                    status = report(f, "status", outcome="status", state="starting")
-                    assert status["pid"] == pid, status
-                finally:
-                    fixture.kill_group(child.pid)
-                    fixture.kill_group(pid)
-                assert select.select([fd], [], [], 5)[0], "candidate survived interruption"
+                fixture.kill_group(child.pid)
+                assert child.wait(timeout=5) == -signal.SIGKILL, output()
+                status = report(f, "status", outcome="status", state="starting")
+                assert status["pid"] == pid and f.current.readlink() == target, status
+                repaired = apply(f, "repair", before="starting", after="healthy")
+                assert select.select([fd], [], [], 5)[0], "candidate survived repair"
             finally:
                 os.close(fd)
-            assert child.wait(timeout=5) == -signal.SIGKILL, output()
     finally:
         arm.unlink()
-    assert f.current.readlink() == target, "update was not left interrupted"
-    repaired = apply(f, "repair", before="stopped", after="healthy")
     assert_build(f, previous, repaired["pid"])
     print("ok: interrupted update after switching builds, then repaired to the previous running build")
 

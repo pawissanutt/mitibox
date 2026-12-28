@@ -143,9 +143,8 @@ impl Unit {
         let state = State::read(systemctl)?;
         let present = file::matches(&self.path, &text)?;
         if state.absent()? {
-            if present {
-                return Err(self.refuse("exact unit is on disk but missing in the user manager"));
-            }
+            // An exact file can survive a crash before daemon-reload. It has no
+            // MainPID and cannot be started until approved setup calls ensure.
             return Ok(None);
         }
         state.check(self, present)?;

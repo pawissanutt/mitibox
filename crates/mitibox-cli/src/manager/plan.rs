@@ -40,6 +40,9 @@ fn check_selection(args: &Args, config: &Config) -> Result<()> {
     {
         return Err("Startup mode differs from the registered service".into());
     }
+    if config.claiming && args.action != Action::Setup {
+        return Err("Setup was interrupted. Repeat daemon setup.".into());
+    }
     if let Some(pending) = &config.pending {
         if args.action != Action::Repair || args.bundle.is_some() {
             return Err("Update interrupted. Run daemon repair without --bundle first.".into());
@@ -115,7 +118,11 @@ impl Operation {
             }
             return Ok(None);
         }
-        report.observation.can_change()?;
+        let stalled = args.action == Action::Repair
+            && installed.is_some_and(|c| c.stalled_candidate(&report.observation));
+        if !stalled {
+            report.observation.can_change()?;
+        }
         if args.action != Action::Setup && (installed.is_none() || args.mode.is_some()) {
             return Err("Run daemon setup first. Only setup accepts --mode.".into());
         }
@@ -178,6 +185,7 @@ impl Operation {
                 unit_path: plan.unit.clone(),
                 // A new ID is allocated only after approval. Never match an existing unit.
                 id: "0".repeat(32),
+                claiming: true,
                 release: target.clone(),
                 pending: None,
             }
@@ -189,7 +197,7 @@ impl Operation {
         if !fresh && !matches!(args.action, Action::Repair | Action::Stop) {
             config.verify()?;
         }
-        let running = report.observation.state == State::Healthy;
+        let running = report.observation.state == State::Healthy || stalled;
         if let Some(unit) = config.unit() {
             if fresh && (unit.path.is_symlink() || unit.path.exists()) {
                 report.observation = Observation::conflict("User service already exists");

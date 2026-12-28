@@ -1,3 +1,5 @@
+mod registration;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -42,6 +44,7 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub unit_path: Option<PathBuf>,
     pub id: String,
+    pub claiming: bool,
     pub release: Release,
     pub pending: Option<Pending>,
 }
@@ -193,42 +196,8 @@ impl Config {
                 return Err("Invalid build ID".into());
             }
         }
-        private_dir(&config.state_dir)?;
-        let marker = config.state_dir.join("manager.id");
-        if !metadata(&marker)?.is_some_and(|m| m.is_file() && m.len() == 32)
-            || fs::read_to_string(marker).ok().as_ref() != Some(&config.id)
-        {
-            return Err("State directory does not belong to this installation".into());
-        }
+        config.check_registration()?;
         Ok(Some(config))
-    }
-    pub fn register(&mut self) -> Result<()> {
-        self.id = new_id()?;
-        let dir = &self.state_dir;
-        private_dir(dir)?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| e.to_string())?;
-        if fs::read_dir(dir)
-            .map_err(|e| e.to_string())?
-            .next()
-            .is_some()
-        {
-            return Err("State directory is no longer empty".into());
-        }
-        let marker = dir.join("manager.id");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&marker)
-            .map_err(|e| format!("Cannot claim {}: {e}", dir.display()))?;
-        file.write_all(self.id.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        self.save()
     }
     pub fn save(&self) -> Result<()> {
         let dir = lib(&self.prefix);

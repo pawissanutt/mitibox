@@ -165,8 +165,19 @@ impl Config {
         }
     }
 
+    pub fn stalled_candidate(&self, observed: &Observation) -> bool {
+        observed.state == State::Starting
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.candidate == self.release)
+            && observed.pid.is_some_and(|pid| self.matches(pid))
+    }
+
     pub async fn stop(&self, expected: &Observation) -> Result<Observation> {
-        expected.can_change()?;
+        if !self.stalled_candidate(expected) {
+            expected.can_change()?;
+        }
         let Some(pid) = expected.pid else {
             let observed = self.observe().await;
             return if observed.state == State::Stopped {
@@ -225,7 +236,7 @@ impl Config {
 pub async fn run_unit(prefix: &Path, id: &str) -> Result<i32> {
     let cfg = Config::read(prefix)?.ok_or("No managed installation")?;
     let unit = cfg.unit().ok_or("Not a user service")?;
-    if cfg.id != id || unit.inspect()? != Some(std::process::id()) {
+    if cfg.claiming || cfg.id != id || unit.inspect()? != Some(std::process::id()) {
         return Err("Not the registered user service".into());
     }
     let before = observe(&cfg.socket, &cfg.state_dir, None).await;

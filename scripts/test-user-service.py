@@ -32,7 +32,7 @@ if args[0] == 'show':
     print('Type=exec\nKillMode=process\nRestart=no')
     print('MainPID=' + str(pid))
     print('ActiveState=' + ('active' if pid else 'inactive'))
-    if unit.exists():
+    if unit.exists() and (home / 'reloaded').exists():
         print('LoadState=loaded\nFragmentPath=' + str(unit))
         print('UnitFileState=' + ('enabled' if link.exists() else 'disabled'))
         argv = shlex.split(unit.read_text().split('ExecStart=')[1].splitlines()[0])
@@ -65,6 +65,9 @@ elif args[0] == 'stop':
     record.unlink()
 else:
     assert args == ['daemon-reload']
+    if (home / 'interrupt').exists():
+        sys.exit(1)
+    (home / 'reloaded').touch()
 '''
 
 
@@ -83,7 +86,14 @@ def exercise(f):
         assert plan['plan']['mode'] == 'systemd', plan
         return daemon(*args, '--approve', plan['approval'])
 
-    first = apply('setup', '--bundle', bundle)
+    interrupt = f.home / 'interrupt'
+    interrupt.touch()
+    flags = ['setup', '--bundle', bundle]
+    initial = daemon(*flags)
+    daemon(*flags, '--approve', initial['approval'], success=False)
+    assert (f.home / '.config/systemd/user/mitibox.service').is_file()
+    interrupt.unlink()
+    first = apply(*flags)
     assert first['state'] == 'healthy', first
     assert daemon('setup')['outcome'] == 'unchanged'
     assert apply('stop')['state'] == 'stopped'
@@ -107,6 +117,39 @@ def exercise(f):
     assert daemon('status')['pid'] == status['pid']
     assert apply('stop')['state'] == 'stopped'
     print('ok: installed user unit, simulated next login, real daemon readiness and foreign unit refusal')
+
+    # Simulate an interruption before the build switch. A login races the
+    # approved repair during its image check, after the review of stop=false.
+    record = f.current.parent / 'manager.json'
+    cfg = json.loads(record.read_text())
+    cfg['pending'] = dict(previous=cfg['release'], candidate=cfg['release'], was_running=False)
+    record.write_text(json.dumps(cfg))
+    planned = daemon('repair')
+    assert not planned['plan']['stop']
+    podman = f.root / 'tools/podman'
+    source = podman.read_text()
+    hook = '''
+if (ROOT / 'login-now').exists():
+    import subprocess
+    (ROOT / 'login-now').unlink()
+    subprocess.run([ROOT / 'tools/systemctl', '--user', '--no-pager', '--no-ask-password', 'start'],
+                   check=True, timeout=5)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        status = subprocess.check_output([ROOT / 'stripped/mitibox', 'daemon', 'status', '--json'], timeout=5)
+        if json.loads(status)['state'] == 'healthy':
+            break
+        time.sleep(.05)
+    else:
+        sys.exit('login failed')
+'''
+    podman.write_text(source.replace('args = sys.argv[1:]', hook + '\nargs = sys.argv[1:]'))
+    (f.root / 'login-now').touch()
+    refused = daemon('repair', '--approve', planned['approval'], success=False)
+    assert refused['state'] == 'healthy', refused
+    assert daemon('status')['pid'] == refused['pid']
+    assert apply('repair')['state'] == 'stopped'
+    print('ok: repair did not stop a daemon that started after approval')
 
 
 if __name__ == '__main__':

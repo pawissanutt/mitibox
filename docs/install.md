@@ -62,6 +62,10 @@ stay in place for the daemon to reconcile. Stopped environments stay stopped. Th
 builds, and does not delete images. When updating a stopped daemon it starts the candidate for a health check, then
 stops it again.
 
+If setup was interrupted, repeat the same setup command. Before an update stops the daemon, MitiBox checks that
+the previous pinned image is still available. If not, run `daemon repair` first. Rollback checks the pin again and
+can reload the previous build's local archive if needed.
+
 A failed update tries to restore the previous verified build and its running or stopped state. If the command was
 interrupted, `daemon status` reports the pending update. Use `daemon repair` without a bundle to restore the previous
 build. For damaged files outside an update, run `daemon repair --bundle DIR` with an intact copy of the registered

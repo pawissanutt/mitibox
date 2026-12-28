@@ -14,8 +14,7 @@ impl Operation {
     ) -> Result<Observation> {
         let cfg = &mut self.config;
         if cfg.pending.is_some() {
-            bundle::prepare_image(self.bundle.as_ref().ok_or("Missing recovery build")?)?;
-            return cfg.restore().await;
+            return cfg.restore(Some(before)).await;
         }
         if action == Action::Stop {
             return cfg.stop(before).await;
@@ -30,7 +29,9 @@ impl Operation {
             bundle::prepare_image(b)?;
             if self.fresh {
                 bundle::install(b, &cfg.prefix)?;
-                cfg.register()?;
+            }
+            if cfg.claiming {
+                cfg.register(self.fresh)?;
             } else if action == Action::Repair {
                 cfg.stop(before).await?;
                 bundle::install(b, &cfg.prefix)?;
@@ -64,10 +65,16 @@ impl Config {
         report: &mut Report,
     ) -> Result<Observation> {
         // Verify that the fallback really is available before disrupting a session.
-        if Release::from(&bundle::inspect(&self.root())?) != self.release {
+        let fallback = bundle::inspect(&self.root())?;
+        if Release::from(&fallback) != self.release {
             return Err("Repair the installed build before updating".into());
         }
         bundle::prepare_image(b)?;
+        if !bundle::image_present(&fallback)? {
+            return Err(
+                "The previous image is missing. Repair the current build before updating.".into(),
+            );
+        }
         let was_running = before.state == State::Healthy;
         self.pending = Some(Pending {
             previous: self.release.clone(),
@@ -95,7 +102,7 @@ impl Config {
         .await;
         match change {
             Ok(after) => Ok(after),
-            Err(error) => match self.restore().await {
+            Err(error) => match self.restore(None).await {
                 Ok(_) => {
                     report.outcome = "rolled_back";
                     Err(error)
@@ -122,7 +129,7 @@ impl Config {
         Ok(after)
     }
 
-    async fn restore(&mut self) -> Result<Observation> {
+    async fn restore(&mut self, approved: Option<&Observation>) -> Result<Observation> {
         let pending = self.pending.clone().ok_or("No interrupted update")?;
         let mut previous = self.clone();
         previous.release = pending.previous;
@@ -130,9 +137,13 @@ impl Config {
         if Release::from(&old) != previous.release {
             return Err("Cannot verify the previous build".into());
         }
-        let now = self.observe().await;
-        now.can_change()?;
-        self.stop(&now).await?;
+        bundle::prepare_image(&old)?;
+        if let Some(expected) = approved {
+            self.stop(expected).await?;
+        } else {
+            // A failed launch cleans up its own child. Do not stop any new arrival.
+            self.confirm_stopped().await?;
+        }
         self.switch(&old)?;
         let after = if pending.was_running {
             self.start().await?

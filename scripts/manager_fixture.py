@@ -45,6 +45,9 @@ repo, digest = IMAGE.split("@")
 image_id = "sha256:" + "b" * 64
 if args == ["image", "inspect", "--format", "json", IMAGE]:
     sys.exit(1)
+if args == ['image', 'inspect', '--format', 'json', IMAGE[:-64] + 'c' * 64]:
+    print(json.dumps([{'Id': 'sha256:' + 'd' * 64, 'Digest': 'sha256:' + 'c' * 64}]))
+    sys.exit(0)
 loaded = ROOT / 'home/.local/share/containers/storage/libpod'
 if args == ['load']:
     assert sys.argv[1] == '--remote=false' and sys.stdin.buffer.read() == b'node archive'
@@ -155,7 +158,10 @@ class Fixture:
             shutil.copy2(self.cli.parent / name, root / "bin" / name)
         if broken:
             # Valid checksums/executable mode, but fails when the manager boots it.
-            (root / "bin/mitiboxd").write_text("#!/bin/sh\necho fixture startup failure >&2\nexit 97\n")
+            # Lose the previous image during startup. Rollback must reload its archive.
+            (root / "bin/mitiboxd").write_text(
+                '#!/bin/sh\n/usr/bin/rmdir "$HOME/.local/share/containers/storage/libpod" || exit 96\nexit 97\n'
+            )
         shutil.copy2(REPO / "scripts/bundle/install.sh", root / "install.sh")
         for name in ("install", "doctor"):
             shutil.copy2(REPO / f"docs/{name}.md", root / f"{name.upper()}.md")
@@ -169,7 +175,9 @@ class Fixture:
                           "size": (root / "bin" / name).stat().st_size} for name in NAMES],
             "images": [{"profile": "node-shell", "reference": IMAGE, "required": True, "archive": None}],
         }
-        if label in ('initial', 'login'):
+        if broken:
+            manifest['images'][0]['reference'] = IMAGE[:-64] + 'c' * 64
+        if label in ('initial', 'login', 'good-update'):
             archive = root / 'images/node-shell.tar'
             archive.parent.mkdir()
             archive.write_bytes(b'node archive')
