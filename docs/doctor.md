@@ -18,7 +18,7 @@ running it. The doctor also tests the quota mount through `podman unshare`, in a
 files. If a daemon is running, it connects to the socket and completes a handshake.
 
 `podman info`, the image lookups and the mount test each get 15 seconds. A Podman command that takes longer is stopped and
-reported, so a report always arrives.
+reported, so a stalled Podman cannot hold up the report.
 
 ## Report
 

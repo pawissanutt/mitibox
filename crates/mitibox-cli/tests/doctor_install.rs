@@ -423,9 +423,15 @@ fn a_killed_repair_leaves_the_programs_working() {
     let home = Home::new();
     let bundle = home.bundle("one", |_| {});
     assert_success(&home.install(&bundle, &[]));
-    let archive = home.path("home/.local/lib/mitibox/current/images/node-shell.tar");
+    // The version itself may have been moved to another place and linked.
+    let version = home.path("home/.local/lib/mitibox").join(home.link("current"));
+    fs::rename(&version, home.path("moved")).unwrap();
+    symlink(home.path("moved"), &version).unwrap();
+    let images = version.join("images");
     for nth in 1.. {
-        fs::write(&archive, "").unwrap();
+        // A file in place of the directory is the worst case for a retry.
+        fs::remove_dir_all(&images).or_else(|_| fs::remove_file(&images)).unwrap();
+        fs::write(&images, "").unwrap();
         let killed = home.install_killed_at(&bundle, &[], nth);
         home.assert_cli_runs();
         if !killed {

@@ -25,7 +25,8 @@ If `~/.local/bin` is on your `PATH`, plain `mitibox` works too. To add it for th
 `export PATH="$HOME/.local/bin:$PATH"`; put the same line in your shell's startup file to keep it.
 
 `install.sh` verifies every file before and after copying it, then installs under `~/.local`. Use `--prefix DIR` for
-another location; its programs are then in `DIR/bin`. It does not run Podman, start a daemon or change your MitiBox state directory.
+another location; its programs are then in `DIR/bin`. It needs `flock` from util-linux, which
+most distributions include. It does not run Podman, start a daemon or change your MitiBox state directory.
 
 On a new machine, `mitibox doctor` first asks you to load the profile image. It then prints the exact `mitiboxd` command
 to start, with the image, state directory and socket filled in.

@@ -212,6 +212,10 @@ fn other_installations(bin_dir: &Path) -> Vec<PathBuf> {
 
 /// Run a program without a terminal. At the deadline, kills it and everything it started.
 fn run_until(program: &Path, args: &[&str], deadline: Instant) -> Result<Output, String> {
+    let late = || "it did not answer in time".to_string();
+    if Instant::now() >= deadline {
+        return Err(late());
+    }
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -240,8 +244,9 @@ fn run_until(program: &Path, args: &[&str], deadline: Instant) -> Result<Output,
             Ok(None) => {
                 // SAFETY: the unreaped child still owns its process group, so the ID is not reused.
                 unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                let _ = child.wait();
-                return Err("it did not answer in time".to_string());
+                // Even a killed process does not exit while it is stuck on a dead disk.
+                std::thread::spawn(move || child.wait());
+                return Err(late());
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -296,25 +301,34 @@ fn remote_podman(podman: &Path) -> Option<String> {
 
 fn containers_conf_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let drop_ins = |files: &mut Vec<PathBuf>, dir: PathBuf| {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension() == Some(OsStr::new("conf")))
+            .collect();
+        found.sort();
+        files.extend(found);
+    };
     if let Some(only) = env_path("CONTAINERS_CONF") {
         files.push(only);
     } else {
-        let dirs = [
-            Some(PathBuf::from("/usr/share/containers")),
-            Some(PathBuf::from("/etc/containers")),
-            user_config_dir().map(|dir| dir.join("containers")),
-        ];
-        for dir in dirs.into_iter().flatten() {
-            files.push(dir.join("containers.conf"));
-            let mut extra: Vec<PathBuf> = fs::read_dir(dir.join("containers.conf.d"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension() == Some(OsStr::new("conf")))
-                .collect();
-            extra.sort();
-            files.extend(extra);
+        // The order in containers.conf(5) for a user without root rights.
+        let system = Path::new("/etc/containers");
+        files.push("/usr/share/containers/containers.conf".into());
+        files.push(system.join("containers.conf"));
+        drop_ins(&mut files, system.join("containers.conf.d"));
+        files.push(system.join("containers.rootless.conf"));
+        drop_ins(&mut files, system.join("containers.rootless.d"));
+        drop_ins(
+            &mut files,
+            system.join("containers.rootless.d").join(euid().to_string()),
+        );
+        if let Some(user) = user_config_dir().map(|dir| dir.join("containers")) {
+            files.push(user.join("containers.conf"));
+            drop_ins(&mut files, user.join("containers.conf.d"));
         }
     }
     files.extend(env_path("CONTAINERS_CONF_OVERRIDE"));
@@ -420,17 +434,24 @@ fn podman_graph_root() -> Option<PathBuf> {
         })
 }
 
-/// Read one simple value from the TOML files Podman uses.
+/// Read one string or boolean from the TOML files Podman uses, whether its table is written as a
+/// header or as a dotted key, with or without quotes.
 fn conf_value(conf: &str, section: &str, key: &str) -> Option<String> {
-    let mut current = "";
+    let plain = |name: &str| -> String {
+        name.chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+            .collect()
+    };
+    let wanted = format!("{section}.{key}");
+    let mut table = String::new();
     let mut found = None;
     for line in conf.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            current = name.trim();
+            table = plain(name) + ".";
         } else if let Some((name, value)) = line.split_once('=') {
             let value = value.trim().trim_matches(['"', '\'']);
-            if current == section && name.trim() == key && !value.is_empty() {
+            if format!("{table}{}", plain(name)) == wanted && !value.is_empty() {
                 found = Some(value.to_string());
             }
         }
@@ -471,7 +492,7 @@ fn probe_images(
         _ => &[],
     };
     let deadline = Instant::now() + PODMAN_TIMEOUT;
-    Profile::ALL
+    let mut images: Vec<ImageFacts> = Profile::ALL
         .into_iter()
         .filter_map(|profile| {
             let explicit = match profile {
@@ -482,20 +503,27 @@ fn probe_images(
             let requested = explicit.is_some();
             let reference = explicit.or_else(|| from_bundle.map(|i| i.reference.clone()))?;
             let state = image_state(&reference, podman, deadline);
-            // Archives can be gigabytes, so read one only when loading it would be the next step.
-            let archive = from_bundle
-                .filter(|i| matches!(state, ImageState::Missing) && i.reference == reference)
-                .and_then(|i| i.archive.as_ref())
-                .map(|archive| archive_facts(bundle_root, archive));
             Some(ImageFacts {
                 profile,
                 requested,
                 reference,
-                archive,
+                archive: None,
                 state,
             })
         })
-        .collect()
+        .collect();
+    // Archives can be gigabytes, so read one only when loading it would be the next step, and only
+    // after the lookups, which share a deadline.
+    for image in &mut images {
+        if matches!(image.state, ImageState::Missing) {
+            image.archive = bundled
+                .iter()
+                .find(|i| i.profile == image.profile.name() && i.reference == image.reference)
+                .and_then(|i| i.archive.as_ref())
+                .map(|archive| archive_facts(bundle_root, archive));
+        }
+    }
+    images
 }
 
 fn image_state(reference: &str, podman: &PodmanFacts, deadline: Instant) -> ImageState {
@@ -674,24 +702,30 @@ fn probe_quota_mount(podman: &Path, quotafs: &Path) -> QuotaProbe {
 fn lock_holder(lock: &Path) -> Option<u32> {
     let meta = fs::metadata(lock).ok()?;
     let device = format!("{:02x}:{:02x}", libc::major(meta.dev()), libc::minor(meta.dev()));
-    // Btrfs reports another device number here than in the table.
-    let any_device = probe_filesystem_type(lock).is_ok_and(|name| name == "btrfs");
-    flock_holder(
-        &fs::read_to_string("/proc/locks").ok()?,
-        (!any_device).then_some(device.as_str()),
-        meta.ino(),
-    )
+    let same_file = |pid: u32, found_device: &str| {
+        // Some filesystems, such as Btrfs, show another device number in the table. Then the file
+        // must be one that the process has open.
+        found_device == device
+            || fs::read_dir(format!("/proc/{pid}/fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|fd| fs::metadata(fd.path()).ok())
+                .any(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+    };
+    flocks_on_inode(&fs::read_to_string("/proc/locks").ok()?, meta.ino())
+        .find(|(pid, found_device)| same_file(*pid, found_device))
+        .map(|(pid, _)| pid)
 }
 
-fn flock_holder(table: &str, device: Option<&str>, inode: u64) -> Option<u32> {
-    table.lines().find_map(|line| {
+/// Process and device of every held `flock` on this inode number, on any filesystem.
+fn flocks_on_inode(table: &str, inode: u64) -> impl Iterator<Item = (u32, &str)> {
+    table.lines().filter_map(move |line| {
         // `1: FLOCK  ADVISORY  WRITE 4242 00:2f:5678 0 EOF`; waiting processes have an extra `->`.
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let (found_device, found_inode) = fields.get(5)?.rsplit_once(':')?;
-        let held = fields[1] == "FLOCK"
-            && found_inode.parse() == Ok(inode)
-            && device.map_or(true, |device| device == found_device);
-        held.then(|| fields[4].parse().unwrap_or(0))
+        let (device, found) = fields.get(5)?.rsplit_once(':')?;
+        (fields[1] == "FLOCK" && found.parse() == Ok(inode))
+            .then(|| (fields[4].parse().unwrap_or(0), device))
     })
 }
 
@@ -804,6 +838,12 @@ mod tests {
     fn conf_values_ignore_comments_and_other_sections() {
         let conf = "[storage]\n# rootless_storage_path = \"/no\"\nrunroot = \"/run\"\n\
                     graphroot = \"$HOME/pods\" # mine\n[engine]\nremote=true\n[network]\nremote = false\n";
+        for other in [
+            "[ \"engine\" ]\n'remote' = true",
+            "engine.remote = true",
+        ] {
+            assert_eq!(conf_value(other, "engine", "remote").unwrap(), "true");
+        }
         let value = |section, key| conf_value(conf, section, key);
         assert_eq!(value("storage", "graphroot").unwrap(), "$HOME/pods");
         assert_eq!(value("storage", "rootless_storage_path"), None);
@@ -820,14 +860,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_held_flock_on_the_same_file_counts() {
+    fn only_held_flocks_on_the_same_inode_count() {
         let table = "1: POSIX  ADVISORY  WRITE 10 00:2f:77 0 EOF\n\
                      2: FLOCK  ADVISORY  WRITE 11 00:30:77 0 EOF\n\
                      3: FLOCK  ADVISORY  WRITE 12 00:2f:77 0 EOF\n\
                      3: -> FLOCK  ADVISORY  WRITE 13 00:2f:78 0 EOF\n";
-        assert_eq!(flock_holder(table, Some("00:2f"), 77), Some(12));
-        assert_eq!(flock_holder(table, None, 77), Some(11));
-        assert_eq!(flock_holder(table, Some("00:2f"), 78), None);
+        let held = |inode| flocks_on_inode(table, inode).collect::<Vec<_>>();
+        assert_eq!(held(77), [(11, "00:30"), (12, "00:2f")]);
+        assert_eq!(held(78), []);
     }
 
     #[test]

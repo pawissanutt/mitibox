@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install, inspect or roll back MitiBox for the current user from an unpacked bundle.
-# Needs only a POSIX shell, coreutils, grep and sed. Never uses root, the network or Podman, never starts or
+# Needs only a POSIX shell, coreutils, grep, sed and flock. Never uses root, the network or Podman, never starts or
 # stops a daemon, and never touches the state directory. See INSTALL.md.
 set -eu
 
@@ -122,13 +122,12 @@ programs_on_path() {
 }
 
 lock() {
+    command -v flock >/dev/null 2>&1 || die "flock was not found; install the util-linux package"
     mkdir -p "$LIB/versions"
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$LIB/.lock"
-        flock -n 9 || die "another MitiBox installation is in progress"
-        # Left by an installation that was killed; nobody else can be using them now.
-        rm -rf "$LIB"/versions/.staging.* "$LIB"/*.new.*
-    fi
+    exec 9>"$LIB/.lock"
+    flock -n 9 || die "another MitiBox installation is in progress"
+    # Left by an installation that was killed; nobody else can be using them now.
+    rm -rf "$LIB"/versions/.staging.* "$LIB"/*.new.*
     # Finish or forget a switch that was interrupted; see switch_version.
     if [ -L "$LIB/switching-from" ]; then
         if [ "$(link_target switching-from)" = "$(link_target current)" ]; then
@@ -179,17 +178,23 @@ check() {
 # changes in one step and both trees are the same build, so programs that still work keep working
 # throughout, even if this is interrupted.
 repair_version() {
-    if [ -L "$dest" ] || [ ! -d "$dest" ]; then
+    # A link to a version kept on another disk is repaired where it points.
+    if [ ! -d "$dest" ]; then
         rm -f "$dest"
         mv -T "$STAGE" "$dest"
         return
     fi
+    rm -rf "$dest/.repair"
     { sed 's/^[^ ]* [ *]//' "$STAGE/SHA256SUMS"; echo SHA256SUMS; } | while IFS= read -r file; do
         if [ -d "$dest/$file" ] && [ ! -L "$dest/$file" ]; then
             rm -rf "${dest:?}/$file"
         fi
-        mkdir -p "$(dirname "$dest/$file")"
-        mv -fT "$STAGE/$file" "$dest/$file"
+        dir="$(dirname "$dest/$file")"
+        [ -d "$dir" ] || rm -f "$dir"
+        mkdir -p "$dir"
+        # Copied first, because a move from another disk would not be a single step.
+        cp -a "$STAGE/$file" "$dest/.repair"
+        mv -fT "$dest/.repair" "$dest/$file"
     done
     verify_tree "$dest" || die "$dest could not be repaired"
 }
