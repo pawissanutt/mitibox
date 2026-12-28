@@ -264,8 +264,22 @@ fn podman(podman: &PodmanFacts) -> Check {
             "Run MitiBox from a regular user account",
         ))
     };
+    let remote = |source: Option<&str>| {
+        let summary = match source {
+            Some(source) => format!("Turn off the remote setting in {source}, so that Podman works locally"),
+            None => "Turn off Podman's remote setting, or pass --podman-bin with a local Podman".into(),
+        };
+        Check::failed(
+            ID,
+            "podman_remote",
+            "Podman is set to use a remote service; MitiBox needs local rootless Podman",
+        )
+        .detail("source", source)
+        .step(Step::new("use_local_podman", summary).param("source", source))
+    };
     let check = match &podman.state {
         _ if podman.running_as_root => rootful(),
+        PodmanState::RemoteConfigured(source) => remote(Some(source)),
         PodmanState::NeverUsed => Check::ok(
             ID,
             "podman_never_used",
@@ -277,15 +291,7 @@ fn podman(podman: &PodmanFacts) -> Check {
             format!("Podman could not report its configuration: {err}"),
         )
         .step(inspect_podman(podman)),
-        PodmanState::Answered(info) if info.remote => Check::failed(
-            ID,
-            "podman_remote",
-            "Podman is using a remote service; MitiBox needs local rootless Podman",
-        )
-        .step(Step::new(
-            "use_local_podman",
-            "Unset CONTAINER_HOST and any default remote connection, or pass --podman-bin with a local Podman",
-        )),
+        PodmanState::Answered(info) if info.remote => remote(None),
         PodmanState::Answered(info) if !info.rootless => rootful(),
         PodmanState::Answered(info) => Check::ok(
             ID,
@@ -596,9 +602,15 @@ fn image(podman: &PodmanFacts, image: &ImageFacts) -> Check {
             "image_present",
             format!("The {name} image is in local Podman storage"),
         ),
+        (ImageState::Missing, Some(ArchiveFacts::Damaged(archive))) => problem(
+            "image_archive_damaged",
+            format!("The {name} image is not in local Podman storage, and the installed copy is missing or damaged"),
+        )
+        .detail("archive", show(archive))
+        .step(install_bundle()),
         (ImageState::Missing, archive) => {
             let step = match archive {
-                Some(archive) => Step::new(
+                Some(ArchiveFacts::Intact(archive)) => Step::new(
                     "load_image",
                     format!("Load the {name} image that came with the bundle"),
                 )
@@ -609,7 +621,7 @@ fn image(podman: &PodmanFacts, image: &ImageFacts) -> Check {
                     show(archive),
                 ])
                 .param("archive", show(archive)),
-                None => Step::new(
+                _ => Step::new(
                     "provide_image",
                     format!("Install a bundle that includes the {name} image, or import that exact image into Podman"),
                 ),
@@ -656,6 +668,27 @@ fn daemon(facts: &Facts) -> Check {
             "socket_path_unresolved",
             "XDG_RUNTIME_DIR is not set, so there is no default socket path".into(),
         ),
+        SocketState::PathTooLong => unusable(
+            "socket_path_too_long",
+            format!("{path} is longer than the {MAX_SOCKET_PATH_BYTES} bytes a socket path can have"),
+        )
+        .detail("max_bytes", MAX_SOCKET_PATH_BYTES),
+        SocketState::Locked(pid) => {
+            let pid = Some(*pid).filter(|pid| *pid > 0);
+            unusable(
+                "socket_locked",
+                format!("Another daemon holds the lock for {path} but does not answer; it may still be starting"),
+            )
+            .detail("pid", pid)
+            .step(
+                Step::new(
+                    "replace_daemon",
+                    "Or stop the process that holds the lock, then run this check again",
+                )
+                .param("pid", pid)
+                .param("socket", path.as_str()),
+            )
+        }
         SocketState::Absent => {
             Check::skipped(DAEMON, "daemon_not_running", "No daemon is running")
         }

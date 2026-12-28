@@ -1,0 +1,166 @@
+{
+  "schema": "mitibox.doctor.v1",
+  "status": "action_required",
+  "cli_version": "0.1.0",
+  "protocol_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "installation": {
+    "kind": "bundle",
+    "bin_dir": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin",
+    "bundle_version": "0.1.0",
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "others_on_path": []
+  },
+  "socket_path": "/run/user/1000/mitibox/mitiboxd.sock",
+  "state_dir": "/home/user/.local/share/mitibox",
+  "checks": [
+    {
+      "id": "bundle",
+      "status": "ok",
+      "code": "bundle_compatible",
+      "blocking": false,
+      "message": "Bundle 0.1.0 matches this mitibox",
+      "details": {
+        "target": "x86_64-unknown-linux-gnu"
+      },
+      "steps": []
+    },
+    {
+      "id": "binaries",
+      "status": "ok",
+      "code": "binaries_match",
+      "blocking": false,
+      "message": "mitibox, mitiboxd and mitibox-quotafs belong together",
+      "details": {
+        "paths": {
+          "mitibox": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitibox",
+          "mitibox-quotafs": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitibox-quotafs",
+          "mitiboxd": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitiboxd"
+        },
+        "verified_by": "sha256"
+      },
+      "steps": []
+    },
+    {
+      "id": "podman",
+      "status": "failed",
+      "code": "podman_remote",
+      "blocking": true,
+      "message": "Podman is set to use a remote service; MitiBox needs local rootless Podman",
+      "details": {
+        "path": "/usr/bin/podman",
+        "source": "CONTAINER_HOST"
+      },
+      "steps": [
+        {
+          "id": "use_local_podman",
+          "summary": "Turn off the remote setting in CONTAINER_HOST, so that Podman works locally",
+          "argv": null,
+          "requires_admin": false,
+          "params": {
+            "source": "CONTAINER_HOST"
+          }
+        }
+      ]
+    },
+    {
+      "id": "crun",
+      "status": "ok",
+      "code": "crun_available",
+      "blocking": false,
+      "message": "crun is available",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "subordinate_ids",
+      "status": "ok",
+      "code": "subordinate_ids_configured",
+      "blocking": false,
+      "message": "Subordinate UID and GID ranges are configured",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "cgroup",
+      "status": "ok",
+      "code": "cgroup_delegated",
+      "blocking": false,
+      "message": "The cpu, memory and pids controllers are delegated",
+      "details": {
+        "controllers": [
+          "cpu",
+          "memory",
+          "pids"
+        ]
+      },
+      "steps": []
+    },
+    {
+      "id": "fuse",
+      "status": "ok",
+      "code": "fuse_available",
+      "blocking": false,
+      "message": "/dev/fuse can be opened",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "storage",
+      "status": "warning",
+      "code": "storage_unverified",
+      "blocking": false,
+      "message": "The state directory is usable; the quota mount was not tested because Podman, FUSE or mitibox-quotafs is not ready",
+      "details": {
+        "available_bytes": 107374182400,
+        "filesystem": "ext4",
+        "state_dir_exists": true
+      },
+      "steps": []
+    },
+    {
+      "id": "image.node-shell",
+      "status": "skipped",
+      "code": "image_not_checked",
+      "blocking": false,
+      "message": "Not checked until Podman is usable",
+      "details": {
+        "reference": "localhost/mitibox-node-shell@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "required": true
+      },
+      "steps": []
+    },
+    {
+      "id": "image.rust-shell",
+      "status": "skipped",
+      "code": "image_not_checked",
+      "blocking": false,
+      "message": "Not checked until Podman is usable",
+      "details": {
+        "reference": "localhost/mitibox-rust-shell@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "required": false
+      },
+      "steps": []
+    },
+    {
+      "id": "daemon",
+      "status": "skipped",
+      "code": "daemon_not_running",
+      "blocking": false,
+      "message": "No daemon is running",
+      "details": {},
+      "steps": []
+    }
+  ],
+  "next_step": {
+    "id": "use_local_podman",
+    "summary": "Turn off the remote setting in CONTAINER_HOST, so that Podman works locally",
+    "argv": null,
+    "requires_admin": false,
+    "params": {
+      "source": "CONTAINER_HOST"
+    }
+  }
+}

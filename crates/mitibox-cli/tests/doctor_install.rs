@@ -5,11 +5,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
 use mitibox_protocol::{
@@ -73,6 +76,42 @@ impl Home {
             .args(args)
             .output()
             .unwrap()
+    }
+
+    /// Run install.sh, but kill it with all its children just before its `nth` file move.
+    /// Returns false when it finished because it makes fewer moves.
+    fn install_killed_at(&self, bundle: &Path, args: &[&str], nth: usize) -> bool {
+        let count = self.path("moves");
+        let _ = fs::remove_file(&count);
+        write_program(
+            &self.path("tools/mv"),
+            "#!/bin/sh\necho >>\"$MOVES\"\n\
+             [ \"$(wc -l <\"$MOVES\")\" -ne \"$KILL_AT\" ] || kill -9 0\n\
+             exec /usr/bin/mv \"$@\"\n",
+        );
+        let output = self
+            .command(&bundle.join("install.sh"))
+            .args(args)
+            .env("MOVES", &count)
+            .env("KILL_AT", nth.to_string())
+            .process_group(0)
+            .output()
+            .unwrap();
+        fs::remove_file(self.path("tools/mv")).unwrap();
+        if output.status.signal() == Some(9) {
+            return true;
+        }
+        assert_success(&output);
+        false
+    }
+
+    fn link(&self, name: &str) -> PathBuf {
+        fs::read_link(self.path("home/.local/lib/mitibox").join(name)).unwrap()
+    }
+
+    fn assert_cli_runs(&self) {
+        let cli = self.path("home/.local/bin/mitibox");
+        assert_success(&self.command(&cli).arg("--version").output().unwrap());
     }
 
     fn installed_doctor(&self) -> (Option<i32>, Value) {
@@ -143,7 +182,11 @@ impl Home {
                 "profile": "node-shell",
                 "reference": NODE_IMAGE,
                 "required": true,
-                "archive": {"path": "images/node-shell.tar"},
+                "archive": {
+                    "path": "images/node-shell.tar",
+                    "sha256": sha256(&root.join("images/node-shell.tar")),
+                    "size": build.len(),
+                },
             }],
         });
         change(&mut manifest);
@@ -327,19 +370,150 @@ fn updates_can_be_rolled_back_and_restored() {
     let two_dir = fs::read_link(lib.join("current")).unwrap();
     fs::remove_file(lib.join("current")).unwrap();
     symlink(&one_dir, lib.join("current")).unwrap();
-    symlink(&two_dir, lib.join("rolled-back-from")).unwrap();
+    symlink(&two_dir, lib.join("switching-from")).unwrap();
     let status = assert_success(&home.install(&two, &["--check"]));
     let two_id = two_dir.file_name().unwrap().to_str().unwrap();
     assert!(status.contains(&format!("previous={two_id}\n")), "{status}");
     assert_success(&home.install(&two, &["--rollback"]));
     assert_eq!(source_revision(&home), "two");
     assert_eq!(fs::read_link(lib.join("previous")).unwrap(), one_dir);
-    assert!(fs::symlink_metadata(lib.join("rolled-back-from")).is_err());
+    assert!(fs::symlink_metadata(lib.join("switching-from")).is_err());
 
     let previous = lib.join("previous/bin/mitiboxd");
     fs::remove_file(previous).unwrap();
     assert_refused(&home.install(&two, &["--rollback"]), "incomplete or damaged");
     assert_eq!(source_revision(&home), "two");
+}
+
+/// Whenever an update or rollback is killed, the CLI runs and `--rollback` reaches another build.
+#[test]
+fn killed_switches_keep_a_working_version_and_a_way_back() {
+    let home = Home::new();
+    let builds = ["one", "two", "three"].map(|name| home.bundle(name, |_| {}));
+    let lib = home.path("home/.local/lib/mitibox");
+    for rollback in [false, true] {
+        for nth in 1.. {
+            let _ = fs::remove_dir_all(&lib);
+            assert_success(&home.install(&builds[0], &[]));
+            assert_success(&home.install(&builds[1], &[]));
+            let (one, two) = (home.link("previous"), home.link("current"));
+            let (bundle, args): (_, &[&str]) = if rollback {
+                (&builds[1], &["--rollback"])
+            } else {
+                (&builds[2], &[])
+            };
+            if !home.install_killed_at(bundle, args, nth) {
+                assert!(nth > 3, "the switch was not interrupted at each step");
+                break;
+            }
+            home.assert_cli_runs();
+            let current = home.link("current");
+            assert_success(&home.install(bundle, &["--rollback"]));
+            let expected = if current == two { &one } else { &two };
+            assert_eq!(&home.link("current"), expected, "move {nth}");
+            assert_eq!(home.link("previous"), current, "move {nth}");
+            home.assert_cli_runs();
+        }
+    }
+}
+
+/// Only the image archive is damaged, so the programs must keep working throughout the repair.
+#[test]
+fn a_killed_repair_leaves_the_programs_working() {
+    let home = Home::new();
+    let bundle = home.bundle("one", |_| {});
+    assert_success(&home.install(&bundle, &[]));
+    let archive = home.path("home/.local/lib/mitibox/current/images/node-shell.tar");
+    for nth in 1.. {
+        fs::write(&archive, "").unwrap();
+        let killed = home.install_killed_at(&bundle, &[], nth);
+        home.assert_cli_runs();
+        if !killed {
+            assert!(nth > 5, "the repair was not interrupted at each step");
+            break;
+        }
+    }
+    let status = assert_success(&home.install(&bundle, &["--check"]));
+    assert!(status.contains("state=installed\naction=none\n"), "{status}");
+    let leftovers = fs::read_dir(home.path("home/.local/lib/mitibox/versions")).unwrap();
+    assert_eq!(leftovers.count(), 1);
+}
+
+#[test]
+fn a_damaged_image_archive_is_repaired_instead_of_loaded() {
+    let home = Home::new();
+    let bundle = home.bundle("one", |_| {});
+    assert_success(&home.install(&bundle, &[]));
+    let archive = home.path("home/.local/lib/mitibox/current/images/node-shell.tar");
+    for damage in ["", "eno"] {
+        fs::write(&archive, damage).unwrap();
+        let report = home.installed_doctor().1;
+        let image = check(&report, "image.node-shell");
+        assert_eq!(image["code"], "image_archive_damaged");
+        assert_eq!(image["steps"][0]["id"], "install_matching_bundle");
+    }
+    fs::remove_file(&archive).unwrap();
+    let report = home.installed_doctor().1;
+    assert_eq!(check(&report, "image.node-shell")["code"], "image_archive_damaged");
+    assert_success(&home.install(&bundle, &[]));
+    let report = home.installed_doctor().1;
+    assert_eq!(check(&report, "image.node-shell")["steps"][0]["id"], "load_image");
+}
+
+/// Neither a clean home nor existing storage may lead to Podman contacting the remote service.
+#[test]
+fn remote_podman_is_reported_without_running_it() {
+    let home = Home::new();
+    let bundle = home.bundle("one", |_| {});
+    let conf = home.path("remote.conf");
+    fs::write(&conf, "[engine]\nremote = true # default\n").unwrap();
+    let conf = conf.to_str().unwrap();
+    for storage_exists in [false, true] {
+        if storage_exists {
+            fs::create_dir_all(home.path("home/.local/share/containers/storage/libpod")).unwrap();
+        }
+        for (name, value) in [
+            ("CONTAINER_HOST", "unix:///nonexistent.sock"),
+            ("CONTAINER_HOST", ""),
+            ("CONTAINER_CONNECTION", "elsewhere"),
+            ("CONTAINERS_CONF", conf),
+            ("CONTAINERS_CONF_OVERRIDE", conf),
+        ] {
+            let output = home
+                .command(&bundle.join("bin/mitibox"))
+                .args(["doctor", "--json"])
+                .env(name, value)
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let podman = check(&report, "podman");
+            assert_eq!(podman["code"], "podman_remote", "{name}={value}");
+            assert_eq!(podman["steps"][0]["id"], "use_local_podman");
+            assert_eq!(check(&report, "image.node-shell")["steps"], json!([]));
+        }
+    }
+    assert!(!home.path("home/podman-was-run").exists());
+}
+
+#[test]
+fn a_stalled_image_lookup_still_produces_a_report() {
+    let home = Home::new();
+    let bundle = home.bundle("one", |_| {});
+    fs::create_dir_all(home.path("home/.local/share/containers/storage/libpod")).unwrap();
+    write_program(
+        &home.path("tools/podman"),
+        "#!/bin/sh\nif [ \"$1\" = info ]; then\n\
+         echo '{\"host\":{\"security\":{\"rootless\":true}}}'\nelse\nsleep 300\nfi\n",
+    );
+    let started = Instant::now();
+    let output = home
+        .command(&bundle.join("bin/mitibox"))
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(check(&report, "image.node-shell")["code"], "image_lookup_failed");
 }
 
 #[test]
@@ -409,6 +583,30 @@ fn paths_the_daemon_would_refuse_are_reported() {
     )
     .unwrap();
     assert_eq!(check(&doctor(&[]), "daemon")["code"], "socket_inaccessible");
+
+    // Held by a daemon that is starting, or whose socket was deleted.
+    let lock_path = sockets.join("mitiboxd.sock.lock");
+    fs::remove_file(&lock_path).unwrap();
+    let lock = fs::File::create(&lock_path).unwrap();
+    // SAFETY: `lock` is an open file descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    for socket_exists in [true, false] {
+        if !socket_exists {
+            fs::remove_file(sockets.join("mitiboxd.sock")).unwrap();
+        }
+        let daemon = check(&doctor(&[]), "daemon").clone();
+        assert_eq!(daemon["code"], "socket_locked");
+        assert_eq!(daemon["details"]["pid"], std::process::id());
+    }
+    drop(lock);
+    assert_eq!(check(&doctor(&[]), "daemon")["code"], "daemon_not_running");
+
+    let directory = sockets.to_str().unwrap();
+    for (length, code) in [(107, "daemon_not_running"), (108, "socket_path_too_long")] {
+        let name = "s".repeat(length - directory.len() - 1);
+        let report = doctor(&["--socket", &format!("{directory}/{name}")]);
+        assert_eq!(check(&report, "daemon")["code"], code);
+    }
 
     // A storage directory that Podman has not initialized still counts as never used.
     fs::create_dir_all(home.path("home/.local/share/containers/storage/lost+found")).unwrap();

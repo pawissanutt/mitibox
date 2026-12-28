@@ -42,7 +42,12 @@ pub struct BundleImage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BundleArchive {
     pub path: String,
+    pub sha256: String,
+    pub size: u64,
 }
+
+/// Longest path a Unix socket address can hold.
+pub const MAX_SOCKET_PATH_BYTES: usize = 107;
 
 #[derive(Debug, Clone)]
 pub enum ManifestFacts {
@@ -87,6 +92,8 @@ pub struct PodmanInfo {
 pub enum PodmanState {
     /// This user has no Podman storage yet. Running Podman would create it, so it was not run.
     NeverUsed,
+    /// Set to use a remote service by this variable, file or program, so it was not run.
+    RemoteConfigured(String),
     Answered(PodmanInfo),
     Failed(String),
 }
@@ -195,12 +202,20 @@ pub enum ImageState {
 }
 
 #[derive(Debug, Clone)]
+pub enum ArchiveFacts {
+    Intact(PathBuf),
+    /// Missing, or different from the bundle manifest.
+    Damaged(PathBuf),
+}
+
+#[derive(Debug, Clone)]
 pub struct ImageFacts {
     pub profile: Profile,
     /// Named by an option or variable, which `mitiboxd` would then insist on.
     pub requested: bool,
     pub reference: String,
-    pub archive: Option<PathBuf>,
+    /// Only looked at when the image is missing.
+    pub archive: Option<ArchiveFacts>,
     pub state: ImageState,
 }
 
@@ -210,9 +225,12 @@ pub enum SocketState {
     Absent,
     /// The socket directory is accessible by other users, so `mitiboxd` refuses to use it.
     InsecureDirectory(u32),
+    PathTooLong,
     Occupied,
     WrongOwner(u32),
     Inaccessible(String),
+    /// No daemon answers, but this process holds the daemon's lock (0 if it cannot be seen).
+    Locked(u32),
     Stale,
     Connected(DaemonFacts),
 }

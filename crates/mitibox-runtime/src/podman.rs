@@ -549,7 +549,7 @@ fn run_command(bin: &Path, args: &[&str]) -> Result<std::process::Output, ApiErr
 }
 
 pub fn resolve_local_pinned_image(podman_bin: &Path, image: &PinnedImageRef) -> Result<String, ApiError> {
-    find_local_pinned_image(podman_bin, image)?.ok_or_else(|| {
+    find_local_pinned_image(image, |args| run_command(podman_bin, args))?.ok_or_else(|| {
         runtime_err(format!(
             "approved pinned image '{}' is not present in local rootless Podman storage; \
              silent image pulls are disabled",
@@ -560,13 +560,14 @@ pub fn resolve_local_pinned_image(podman_bin: &Path, image: &PinnedImageRef) -> 
 
 /// Look up a pinned image in local Podman storage without ever pulling it.
 ///
+/// `run` executes Podman with the given arguments, so the caller decides how long to wait.
 /// `Ok(None)` means Podman answered and the image is absent; `Err` means Podman could not answer.
 pub fn find_local_pinned_image(
-    podman_bin: &Path,
     image: &PinnedImageRef,
+    mut run: impl FnMut(&[&str]) -> Result<std::process::Output, ApiError>,
 ) -> Result<Option<String>, ApiError> {
     // Attempt direct inspect by full `@sha256:` reference first.
-    let out = run_command(podman_bin, &["image", "inspect", "--format", "json", image.as_str()])?;
+    let out = run(&["image", "inspect", "--format", "json", image.as_str()])?;
     if out.status.success() {
         if let Some(id) = match_inspected_image_id(&out.stdout, image) {
             return Ok(Some(id));
@@ -575,7 +576,7 @@ pub fn find_local_pinned_image(
 
     // Fallback for locally built OCI images whose manifest digest is stored in `.Digest`
     // without a registry `RepoDigests` index entry. Never runs `podman pull`.
-    let list_out = run_command(podman_bin, &["images", "--format", "json"])?;
+    let list_out = run(&["images", "--format", "json"])?;
     if !list_out.status.success() {
         return Err(runtime_err(format!(
             "failed to list local Podman images: {}",
@@ -608,7 +609,7 @@ pub fn find_local_pinned_image(
         if !names_match && !repo_match {
             continue;
         }
-        let inspect_out = run_command(podman_bin, &["image", "inspect", "--format", "json", id])?;
+        let inspect_out = run(&["image", "inspect", "--format", "json", id])?;
         if inspect_out.status.success() {
             if let Some(matched_id) = match_inspected_image_id(&inspect_out.stdout, image) {
                 return Ok(Some(matched_id));

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install, inspect or roll back MitiBox for the current user from an unpacked bundle.
-# Needs only a POSIX shell and coreutils. Never uses root, the network or Podman, never starts or
+# Needs only a POSIX shell, coreutils, grep and sed. Never uses root, the network or Podman, never starts or
 # stops a daemon, and never touches the state directory. See INSTALL.md.
 set -eu
 
@@ -126,15 +126,25 @@ lock() {
     if command -v flock >/dev/null 2>&1; then
         exec 9>"$LIB/.lock"
         flock -n 9 || die "another MitiBox installation is in progress"
+        # Left by an installation that was killed; nobody else can be using them now.
+        rm -rf "$LIB"/versions/.staging.* "$LIB"/*.new.*
     fi
-    # Finish a rollback that was interrupted between its two switches.
-    if [ -L "$LIB/rolled-back-from" ]; then
-        if [ "$(link_target rolled-back-from)" = "$(link_target current)" ]; then
-            rm -f "$LIB/rolled-back-from"
+    # Finish or forget a switch that was interrupted; see switch_version.
+    if [ -L "$LIB/switching-from" ]; then
+        if [ "$(link_target switching-from)" = "$(link_target current)" ]; then
+            rm -f "$LIB/switching-from"
         else
-            mv -fT "$LIB/rolled-back-from" "$LIB/previous"
+            mv -fT "$LIB/switching-from" "$LIB/previous"
         fi
     fi
+}
+
+# Make version $1 current and the version it replaces previous. `previous` keeps its old value
+# until `current` has changed, and `switching-from` lets lock() finish the job after that.
+switch_version() {
+    switch_link "versions/$(link_target current)" "$LIB/switching-from"
+    switch_link "versions/$1" "$LIB/current"
+    mv -fT "$LIB/switching-from" "$LIB/previous"
 }
 
 check() {
@@ -157,26 +167,31 @@ check() {
     echo "bundle=$ID"
     echo "current=$current"
     previous="$(link_target previous)"
-    # An interrupted rollback is completed by the next change; report its outcome already.
-    interrupted="$(link_target rolled-back-from)"
+    # An interrupted switch is completed by the next change; report its outcome already.
+    interrupted="$(link_target switching-from)"
     [ -z "$interrupted" ] || [ "$interrupted" = "$current" ] || previous="$interrupted"
     echo "previous=$previous"
     printf '%s\n' "$unmanaged" | sed -n 's/^\(..*\)$/unmanaged=\1/p'
     programs_on_path | sed 's/^/also_on_path=/'
 }
 
-# Also puts a damaged version back if its replacement did not arrive.
-discard_stage() {
-    if [ -e "$STAGE.damaged" ] && [ "$REPLACED" = no ]; then
-        if [ -e "$dest" ]; then
-            echo "error: $dest appeared during the repair; the earlier files are in $STAGE.damaged" >&2
-        else
-            mv -T "$STAGE.damaged" "$dest"
-        fi
-    else
-        rm -rf "$STAGE.damaged"
+# Replace every file of the damaged version $dest with the verified copy in $STAGE. Each file
+# changes in one step and both trees are the same build, so programs that still work keep working
+# throughout, even if this is interrupted.
+repair_version() {
+    if [ -L "$dest" ] || [ ! -d "$dest" ]; then
+        rm -f "$dest"
+        mv -T "$STAGE" "$dest"
+        return
     fi
-    rm -rf "$STAGE"
+    { sed 's/^[^ ]* [ *]//' "$STAGE/SHA256SUMS"; echo SHA256SUMS; } | while IFS= read -r file; do
+        if [ -d "$dest/$file" ] && [ ! -L "$dest/$file" ]; then
+            rm -rf "${dest:?}/$file"
+        fi
+        mkdir -p "$(dirname "$dest/$file")"
+        mv -fT "$STAGE/$file" "$dest/$file"
+    done
+    verify_tree "$dest" || die "$dest could not be repaired"
 }
 
 install_bundle() {
@@ -190,24 +205,24 @@ Move them away, or choose another location with --prefix DIR."
     dest="$LIB/versions/$ID"
     if ! verify_tree "$dest"; then
         STAGE="$LIB/versions/.staging.$$"
-        REPLACED=no
-        trap discard_stage EXIT
+        trap 'rm -rf "$STAGE"' EXIT
         trap 'exit 1' HUP INT TERM
         mkdir "$STAGE"
         cp -a "$BUNDLE/." "$STAGE/"
         verify_tree "$STAGE" || die "the copy in $STAGE does not match the bundle"
-        if [ -e "$dest" ]; then
-            mv -T "$dest" "$STAGE.damaged"
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            repair_version
+        else
+            mv -T "$STAGE" "$dest"
         fi
-        mv -T "$STAGE" "$dest"
-        REPLACED=yes
     fi
     if [ "$current" != "$ID" ]; then
-        # A damaged version is not worth going back to.
         if [ -n "$current" ] && verify_tree "$LIB/versions/$current"; then
-            switch_link "versions/$current" "$LIB/previous"
+            switch_version "$ID"
+        else
+            # A damaged version is not worth going back to, so `previous` stays as it is.
+            switch_link "versions/$ID" "$LIB/current"
         fi
-        switch_link "versions/$ID" "$LIB/current"
     fi
     mkdir -p "$BIN"
     for name in $PROGRAMS; do
@@ -225,11 +240,10 @@ rollback() {
     [ -L "$LIB/previous" ] || die "there is no previous version to go back to"
     current="$(link_target current)"
     previous="$(link_target previous)"
+    [ "$previous" != "$current" ] || die "there is no previous version to go back to"
     verify_tree "$LIB/versions/$previous" ||
         die "the previous version $previous is incomplete or damaged; the current one is unchanged"
-    switch_link "versions/$current" "$LIB/rolled-back-from"
-    switch_link "versions/$previous" "$LIB/current"
-    mv -fT "$LIB/rolled-back-from" "$LIB/previous"
+    switch_version "$previous"
     echo "MitiBox $previous is current again; run --rollback once more to return to $current"
     finish
 }

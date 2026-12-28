@@ -6,7 +6,7 @@ MitiBox is a standalone local Linux development environment service, Rust client
 
 ## Install
 
-Install a prebuilt Linux bundle with its `install.sh`, then run `mitibox doctor`. No source checkout, Rust tools or Kithyard are needed. See [`docs/install.md`](docs/install.md) for installing, detecting an existing installation, rolling back and building a bundle.
+Install a prebuilt Linux bundle with its `install.sh`, then run `~/.local/bin/mitibox doctor`. No source checkout, Rust tools or Kithyard are needed. See [`docs/install.md`](docs/install.md) for installing, detecting an existing installation, rolling back and building a bundle.
 
 ---
 

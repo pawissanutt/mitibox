@@ -90,7 +90,7 @@ fn prepared() -> Facts {
                 profile: Profile::NodeShell,
                 requested: false,
                 reference: NODE_IMAGE.into(),
-                archive: Some(root.join("images/node-shell.tar")),
+                archive: Some(ArchiveFacts::Intact(root.join("images/node-shell.tar"))),
                 state: ImageState::Present,
             },
             ImageFacts {
@@ -280,6 +280,18 @@ fn host_scenarios() -> Vec<Scenario> {
                 f.storage.quota_probe = QuotaProbe::NotRun;
             },
         ),
+        scenario(
+            "podman_remote",
+            ("podman", "podman_remote"),
+            "use_local_podman",
+            |f| {
+                f.podman.state = PodmanState::RemoteConfigured("CONTAINER_HOST".into());
+                f.storage.quota_probe = QuotaProbe::NotRun;
+                for image in &mut f.images {
+                    image.state = ImageState::NotChecked;
+                }
+            },
+        ),
         scenario("crun_missing", ("crun", "crun_missing"), "install_crun", |f| {
             f.podman.crun = None;
             podman_info(f).oci_runtime = "runc".into();
@@ -333,6 +345,25 @@ fn host_scenarios() -> Vec<Scenario> {
             "load_image",
             |f| f.images[0].state = ImageState::Missing,
         ),
+        scenario(
+            "image_archive_damaged",
+            ("image.node-shell", "image_archive_damaged"),
+            "install_matching_bundle",
+            |f| {
+                let archive = PathBuf::from(ROOT).join("images/node-shell.tar");
+                f.images[0].state = ImageState::Missing;
+                f.images[0].archive = Some(ArchiveFacts::Damaged(archive));
+            },
+        ),
+        scenario(
+            "image_lookup_failed",
+            ("image.node-shell", "image_lookup_failed"),
+            "inspect_podman",
+            |f| {
+                f.images[0].state = ImageState::LookupFailed("it did not answer in time".into());
+                f.storage.quota_probe = QuotaProbe::NotRun;
+            },
+        ),
         Scenario {
             status: "ready_to_start",
             ..scenario(
@@ -352,6 +383,21 @@ fn daemon_scenarios() -> Vec<Scenario> {
             ("daemon", "socket_inaccessible"),
             "choose_socket_path",
             |f| f.socket = SocketState::Inaccessible("Permission denied (os error 13)".into()),
+        ),
+        scenario(
+            "socket_path_too_long",
+            ("daemon", "socket_path_too_long"),
+            "choose_socket_path",
+            |f| {
+                f.socket_path = Some(format!("/run/user/1000/{}.sock", "s".repeat(100)).into());
+                f.socket = SocketState::PathTooLong;
+            },
+        ),
+        scenario(
+            "socket_locked",
+            ("daemon", "socket_locked"),
+            "choose_socket_path",
+            |f| f.socket = SocketState::Locked(4242),
         ),
         scenario(
             "daemon_incompatible",

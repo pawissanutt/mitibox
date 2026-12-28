@@ -1,0 +1,170 @@
+{
+  "schema": "mitibox.doctor.v1",
+  "status": "action_required",
+  "cli_version": "0.1.0",
+  "protocol_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "installation": {
+    "kind": "bundle",
+    "bin_dir": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin",
+    "bundle_version": "0.1.0",
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "others_on_path": []
+  },
+  "socket_path": "/run/user/1000/ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss.sock",
+  "state_dir": "/home/user/.local/share/mitibox",
+  "checks": [
+    {
+      "id": "bundle",
+      "status": "ok",
+      "code": "bundle_compatible",
+      "blocking": false,
+      "message": "Bundle 0.1.0 matches this mitibox",
+      "details": {
+        "target": "x86_64-unknown-linux-gnu"
+      },
+      "steps": []
+    },
+    {
+      "id": "binaries",
+      "status": "ok",
+      "code": "binaries_match",
+      "blocking": false,
+      "message": "mitibox, mitiboxd and mitibox-quotafs belong together",
+      "details": {
+        "paths": {
+          "mitibox": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitibox",
+          "mitibox-quotafs": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitibox-quotafs",
+          "mitiboxd": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitiboxd"
+        },
+        "verified_by": "sha256"
+      },
+      "steps": []
+    },
+    {
+      "id": "podman",
+      "status": "ok",
+      "code": "podman_rootless",
+      "blocking": false,
+      "message": "Rootless Podman 5.7.0 is available",
+      "details": {
+        "path": "/usr/bin/podman",
+        "version": "5.7.0"
+      },
+      "steps": []
+    },
+    {
+      "id": "crun",
+      "status": "ok",
+      "code": "crun_available",
+      "blocking": false,
+      "message": "crun is available",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "subordinate_ids",
+      "status": "ok",
+      "code": "subordinate_ids_configured",
+      "blocking": false,
+      "message": "Subordinate UID and GID ranges are configured",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "cgroup",
+      "status": "ok",
+      "code": "cgroup_delegated",
+      "blocking": false,
+      "message": "The cpu, memory and pids controllers are delegated",
+      "details": {
+        "controllers": [
+          "cpu",
+          "memory",
+          "pids"
+        ]
+      },
+      "steps": []
+    },
+    {
+      "id": "fuse",
+      "status": "ok",
+      "code": "fuse_available",
+      "blocking": false,
+      "message": "/dev/fuse can be opened",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "storage",
+      "status": "ok",
+      "code": "storage_supported",
+      "blocking": false,
+      "message": "Quota-enforced storage can be mounted",
+      "details": {
+        "available_bytes": 107374182400,
+        "filesystem": "ext4",
+        "state_dir_exists": true
+      },
+      "steps": []
+    },
+    {
+      "id": "image.node-shell",
+      "status": "ok",
+      "code": "image_present",
+      "blocking": false,
+      "message": "The node-shell image is in local Podman storage",
+      "details": {
+        "reference": "localhost/mitibox-node-shell@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "required": true
+      },
+      "steps": []
+    },
+    {
+      "id": "image.rust-shell",
+      "status": "ok",
+      "code": "image_present",
+      "blocking": false,
+      "message": "The rust-shell image is in local Podman storage",
+      "details": {
+        "reference": "localhost/mitibox-rust-shell@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "required": false
+      },
+      "steps": []
+    },
+    {
+      "id": "daemon",
+      "status": "failed",
+      "code": "socket_path_too_long",
+      "blocking": true,
+      "message": "/run/user/1000/ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss.sock is longer than the 107 bytes a socket path can have",
+      "details": {
+        "max_bytes": 107
+      },
+      "steps": [
+        {
+          "id": "choose_socket_path",
+          "summary": "Pass --socket (or set MITIBOX_SOCKET) with a path in a private directory you own",
+          "argv": null,
+          "requires_admin": false,
+          "params": {
+            "environment": "MITIBOX_SOCKET",
+            "option": "--socket"
+          }
+        }
+      ]
+    }
+  ],
+  "next_step": {
+    "id": "choose_socket_path",
+    "summary": "Pass --socket (or set MITIBOX_SOCKET) with a path in a private directory you own",
+    "argv": null,
+    "requires_admin": false,
+    "params": {
+      "environment": "MITIBOX_SOCKET",
+      "option": "--socket"
+    }
+  }
+}

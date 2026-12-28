@@ -7,26 +7,27 @@ use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mitibox_client::{ClientError, MitiBoxClient};
-use mitibox_protocol::{ErrorCode, PROTOCOL_VERSION};
+use mitibox_protocol::{ApiError, ErrorCode, PROTOCOL_VERSION};
 use mitibox_runtime::{find_local_pinned_image, probe_filesystem_type, PinnedImageRef};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::net::UnixStream;
 
 use super::facts::*;
 use super::DoctorArgs;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
-const PODMAN_TIMEOUT: Duration = Duration::from_secs(30);
+/// For each of `podman info`, all image lookups together, and the mount test.
+const PODMAN_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn collect(
@@ -46,8 +47,11 @@ pub async fn collect(
     let podman = probe_podman(&args.podman_bin);
     let images = probe_images(args, &manifest, &bundle_root, &podman);
 
-    let podman_ready =
-        matches!(&podman.state, PodmanState::Answered(i) if i.rootless && !i.remote);
+    // After a failed lookup, another Podman command would most likely stall or fail as well.
+    let podman_ready = matches!(&podman.state, PodmanState::Answered(i) if i.rootless && !i.remote)
+        && !images
+            .iter()
+            .any(|i| matches!(i.state, ImageState::LookupFailed(_)));
     let quota_probe = match (&podman.path, trusted_quotafs(&binaries, &manifest)) {
         (Some(podman), Some(quotafs))
             if podman_ready && matches!(fuse, FuseFacts::Accessible) =>
@@ -206,13 +210,14 @@ fn other_installations(bin_dir: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-/// Run a program without a terminal and return its stdout. Kills it at the deadline.
-fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+/// Run a program without a terminal. At the deadline, kills it and everything it started.
+fn run_until(program: &Path, args: &[&str], deadline: Instant) -> Result<Output, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|e| e.to_string())?;
     let drain = |mut pipe: Box<dyn Read + Send>| {
@@ -226,7 +231,6 @@ fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, Stri
     };
     let stdout = drain(Box::new(child.stdout.take().expect("stdout is piped")));
     let stderr = drain(Box::new(child.stderr.take().expect("stderr is piped")));
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -234,9 +238,10 @@ fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, Stri
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                let _ = child.kill();
+                // SAFETY: the unreaped child still owns its process group, so the ID is not reused.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                 let _ = child.wait();
-                return Err(format!("no answer within {timeout:?}"));
+                return Err("it did not answer in time".to_string());
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -244,21 +249,95 @@ fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, Stri
     // A leftover grandchild may keep a pipe open; do not wait for it forever.
     let collect =
         |rx: mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-    if status.success() {
-        return Ok(collect(stdout));
-    }
-    let stderr = String::from_utf8_lossy(&collect(stderr)).trim().to_string();
-    Err(match stderr.lines().last() {
-        Some(last) => last.to_string(),
-        None => status.to_string(),
+    Ok(Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
     })
+}
+
+/// The stdout of a successful run, or the last line of its error output.
+fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    let output = run_until(program, args, Instant::now() + timeout)?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(match stderr.trim().lines().last() {
+        Some(last) => last.to_string(),
+        None => output.status.to_string(),
+    })
+}
+
+/// Why Podman would use a remote service, if it is configured to. Running it could contact that
+/// service, and loading an image would store it there.
+fn remote_podman(podman: &Path) -> Option<String> {
+    // Podman checks only that these are set, not that they have a value.
+    if let Some(name) = ["CONTAINER_HOST", "CONTAINER_CONNECTION"]
+        .into_iter()
+        .find(|name| std::env::var_os(name).is_some())
+    {
+        return Some(name.to_string());
+    }
+    let program = fs::canonicalize(podman).ok()?;
+    if program.file_name() == Some(OsStr::new("podman-remote")) {
+        return Some(program.display().to_string());
+    }
+    // Later files override earlier ones.
+    let mut remote = None;
+    for file in containers_conf_files() {
+        let conf = fs::read_to_string(&file).unwrap_or_default();
+        if let Some(value) = conf_value(&conf, "engine", "remote") {
+            remote = (value == "true").then(|| file.display().to_string());
+        }
+    }
+    remote
+}
+
+fn containers_conf_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Some(only) = env_path("CONTAINERS_CONF") {
+        files.push(only);
+    } else {
+        let dirs = [
+            Some(PathBuf::from("/usr/share/containers")),
+            Some(PathBuf::from("/etc/containers")),
+            user_config_dir().map(|dir| dir.join("containers")),
+        ];
+        for dir in dirs.into_iter().flatten() {
+            files.push(dir.join("containers.conf"));
+            let mut extra: Vec<PathBuf> = fs::read_dir(dir.join("containers.conf.d"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension() == Some(OsStr::new("conf")))
+                .collect();
+            extra.sort();
+            files.extend(extra);
+        }
+    }
+    files.extend(env_path("CONTAINERS_CONF_OVERRIDE"));
+    files
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn user_config_dir() -> Option<PathBuf> {
+    env_path("XDG_CONFIG_HOME").or_else(|| env_path("HOME").map(|home| home.join(".config")))
 }
 
 fn probe_podman(requested: &Path) -> PodmanFacts {
     let path = find_program(requested);
     let running_as_root = euid() == 0;
-    let state = match &path {
-        Some(podman) if !running_as_root && podman_storage_exists() => {
+    let remote = path.as_deref().and_then(remote_podman);
+    let state = match (&path, remote) {
+        (_, Some(source)) => PodmanState::RemoteConfigured(source),
+        (Some(podman), None) if !running_as_root && podman_storage_exists() => {
             match run(podman, &["info", "--format", "json"], PODMAN_TIMEOUT) {
                 Ok(stdout) => match serde_json::from_slice(&stdout) {
                     Ok(info) => PodmanState::Answered(parse_podman_info(&info)),
@@ -311,15 +390,10 @@ fn podman_storage_exists() -> bool {
 }
 
 fn podman_graph_root() -> Option<PathBuf> {
-    let env_path = |name: &str| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
     let home = env_path("HOME");
     let under_home = |dir: &str| home.as_ref().map(|h| h.join(dir));
     let from = |file: PathBuf, key: &str| -> Option<PathBuf> {
-        let value = storage_conf_value(&fs::read_to_string(file).ok()?, key)?;
+        let value = conf_value(&fs::read_to_string(file).ok()?, "storage", key)?;
         let user = std::env::var("USER").unwrap_or_default();
         Some(PathBuf::from(
             value
@@ -328,11 +402,8 @@ fn podman_graph_root() -> Option<PathBuf> {
                 .replace("$USER", &user),
         ))
     };
-    let user_conf = env_path("CONTAINERS_STORAGE_CONF").or_else(|| {
-        env_path("XDG_CONFIG_HOME")
-            .or_else(|| under_home(".config"))
-            .map(|dir| dir.join("containers/storage.conf"))
-    });
+    let user_conf = env_path("CONTAINERS_STORAGE_CONF")
+        .or_else(|| user_config_dir().map(|dir| dir.join("containers/storage.conf")));
     user_conf
         .and_then(|file| from(file, "graphroot"))
         .or_else(|| from("/etc/containers/storage.conf".into(), "rootless_storage_path"))
@@ -349,12 +420,22 @@ fn podman_graph_root() -> Option<PathBuf> {
         })
 }
 
-fn storage_conf_value(conf: &str, key: &str) -> Option<String> {
-    conf.lines().find_map(|line| {
-        let (name, value) = line.split_once('=')?;
-        let value = value.split('#').next()?.trim().trim_matches(['"', '\'']);
-        (name.trim() == key && !value.is_empty()).then(|| value.to_string())
-    })
+/// Read one simple value from the TOML files Podman uses.
+fn conf_value(conf: &str, section: &str, key: &str) -> Option<String> {
+    let mut current = "";
+    let mut found = None;
+    for line in conf.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            current = name.trim();
+        } else if let Some((name, value)) = line.split_once('=') {
+            let value = value.trim().trim_matches(['"', '\'']);
+            if current == section && name.trim() == key && !value.is_empty() {
+                found = Some(value.to_string());
+            }
+        }
+    }
+    found
 }
 
 fn has_subordinate_range(file: &Path) -> bool {
@@ -389,6 +470,7 @@ fn probe_images(
         ManifestFacts::Loaded(m) => m.images.as_slice(),
         _ => &[],
     };
+    let deadline = Instant::now() + PODMAN_TIMEOUT;
     Profile::ALL
         .into_iter()
         .filter_map(|profile| {
@@ -399,12 +481,12 @@ fn probe_images(
             let from_bundle = bundled.iter().find(|i| i.profile == profile.name());
             let requested = explicit.is_some();
             let reference = explicit.or_else(|| from_bundle.map(|i| i.reference.clone()))?;
+            let state = image_state(&reference, podman, deadline);
+            // Archives can be gigabytes, so read one only when loading it would be the next step.
             let archive = from_bundle
-                .filter(|i| i.reference == reference)
+                .filter(|i| matches!(state, ImageState::Missing) && i.reference == reference)
                 .and_then(|i| i.archive.as_ref())
-                .map(|a| bundle_root.join(&a.path))
-                .filter(|p| p.is_file());
-            let state = image_state(&reference, podman);
+                .map(|archive| archive_facts(bundle_root, archive));
             Some(ImageFacts {
                 profile,
                 requested,
@@ -416,7 +498,7 @@ fn probe_images(
         .collect()
 }
 
-fn image_state(reference: &str, podman: &PodmanFacts) -> ImageState {
+fn image_state(reference: &str, podman: &PodmanFacts, deadline: Instant) -> ImageState {
     let pinned = match PinnedImageRef::parse(reference.to_string()) {
         Ok(pinned) => pinned,
         Err(e) => return ImageState::InvalidReference(e.message),
@@ -426,12 +508,30 @@ fn image_state(reference: &str, podman: &PodmanFacts) -> ImageState {
     };
     match &podman.state {
         PodmanState::NeverUsed => ImageState::Missing,
-        PodmanState::Failed(_) => ImageState::NotChecked,
-        PodmanState::Answered(_) => match find_local_pinned_image(program, &pinned) {
-            Ok(Some(_)) => ImageState::Present,
-            Ok(None) => ImageState::Missing,
-            Err(e) => ImageState::LookupFailed(e.message),
-        },
+        PodmanState::Answered(info) if !info.remote => {
+            let lookup = find_local_pinned_image(&pinned, |args| {
+                run_until(program, args, deadline)
+                    .map_err(|e| ApiError::new(ErrorCode::RuntimeUnavailable, e))
+            });
+            match lookup {
+                Ok(Some(_)) => ImageState::Present,
+                Ok(None) => ImageState::Missing,
+                Err(e) => ImageState::LookupFailed(e.message),
+            }
+        }
+        _ => ImageState::NotChecked,
+    }
+}
+
+/// Loading a damaged archive fails, so compare it with the manifest before recommending that.
+fn archive_facts(bundle_root: &Path, archive: &BundleArchive) -> ArchiveFacts {
+    let path = bundle_root.join(&archive.path);
+    let intact = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == archive.size)
+        && sha256_file(&path).is_ok_and(|sha256| sha256 == archive.sha256);
+    if intact {
+        ArchiveFacts::Intact(path)
+    } else {
+        ArchiveFacts::Damaged(path)
     }
 }
 
@@ -569,11 +669,40 @@ fn probe_quota_mount(podman: &Path, quotafs: &Path) -> QuotaProbe {
     }
 }
 
+/// The process that holds `mitiboxd`'s lock on this file. Read from the kernel's table, because
+/// trying to take the lock could make a daemon that is just starting fail.
+fn lock_holder(lock: &Path) -> Option<u32> {
+    let meta = fs::metadata(lock).ok()?;
+    let device = format!("{:02x}:{:02x}", libc::major(meta.dev()), libc::minor(meta.dev()));
+    // Btrfs reports another device number here than in the table.
+    let any_device = probe_filesystem_type(lock).is_ok_and(|name| name == "btrfs");
+    flock_holder(
+        &fs::read_to_string("/proc/locks").ok()?,
+        (!any_device).then_some(device.as_str()),
+        meta.ino(),
+    )
+}
+
+fn flock_holder(table: &str, device: Option<&str>, inode: u64) -> Option<u32> {
+    table.lines().find_map(|line| {
+        // `1: FLOCK  ADVISORY  WRITE 4242 00:2f:5678 0 EOF`; waiting processes have an extra `->`.
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (found_device, found_inode) = fields.get(5)?.rsplit_once(':')?;
+        let held = fields[1] == "FLOCK"
+            && found_inode.parse() == Ok(inode)
+            && device.map_or(true, |device| device == found_device);
+        held.then(|| fields[4].parse().unwrap_or(0))
+    })
+}
+
 async fn probe_socket(path: &Path) -> SocketState {
-    // The same rules `mitiboxd` applies before it binds, in the same order.
+    // The same rules `mitiboxd` applies before it listens.
     let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return SocketState::Inaccessible("the path names no directory".to_string());
     };
+    if path.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+        return SocketState::PathTooLong;
+    }
     let absent = |creatable: io::Result<()>| match creatable {
         Ok(()) => SocketState::Absent,
         Err(e) => SocketState::Inaccessible(e.to_string()),
@@ -590,43 +719,48 @@ async fn probe_socket(path: &Path) -> SocketState {
     }
     let mut lock = path.as_os_str().to_os_string();
     lock.push(".lock");
-    let lock_is_usable = match fs::symlink_metadata(&lock) {
-        Ok(m) => {
-            m.is_file()
+    let lock = PathBuf::from(lock);
+    // Why `mitiboxd` could not take its lock, for the cases where no daemon answers.
+    let lock_problem = || match fs::symlink_metadata(&lock) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Ok(m)
+            if m.is_file()
                 && m.uid() == euid()
-                && check_access(Path::new(&lock), libc::R_OK | libc::W_OK).is_ok()
+                && check_access(&lock, libc::R_OK | libc::W_OK).is_ok() =>
+        {
+            lock_holder(&lock).map(SocketState::Locked)
         }
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
-    };
-    let unusable_lock = || {
-        SocketState::Inaccessible(format!(
+        _ => Some(SocketState::Inaccessible(format!(
             "{} is not a lock file you can use",
-            Path::new(&lock).display()
-        ))
+            lock.display()
+        ))),
     };
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if !lock_is_usable {
-                return unusable_lock();
-            }
-            return absent(check_access(dir, libc::W_OK | libc::X_OK));
+            return lock_problem()
+                .unwrap_or_else(|| absent(check_access(dir, libc::W_OK | libc::X_OK)))
         }
         Err(e) => return SocketState::Inaccessible(e.to_string()),
         Ok(m) if !m.file_type().is_socket() => return SocketState::Occupied,
         Ok(m) if m.uid() != euid() => return SocketState::WrongOwner(m.uid()),
         Ok(_) => {}
     }
-    let pid = match UnixStream::connect(path) {
-        Ok(stream) => peer_pid(&stream),
+    let pid = match UnixStream::connect(path).await {
+        Ok(stream) => stream.peer_cred().ok().and_then(|cred| cred.pid()),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            return if lock_is_usable {
-                SocketState::Stale
-            } else {
-                unusable_lock()
-            }
+            return lock_problem().unwrap_or(SocketState::Stale)
+        }
+        // Its queue is full, so the program behind the socket has stopped accepting connections.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return SocketState::Connected(DaemonFacts {
+                pid: lock_holder(&lock),
+                executable: None,
+                answer: DaemonAnswer::Unresponsive("it accepts no connections".to_string()),
+            })
         }
         Err(e) => return SocketState::Inaccessible(e.to_string()),
     };
+    let pid = pid.and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0);
     let executable = pid
         .and_then(|pid| fs::read_link(format!("/proc/{pid}/exe")).ok())
         .map(without_deleted_suffix);
@@ -662,36 +796,18 @@ fn without_deleted_suffix(path: PathBuf) -> PathBuf {
     }
 }
 
-fn peer_pid(stream: &UnixStream) -> Option<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes and describe a `ucred`-sized buffer.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    u32::try_from(cred.pid).ok().filter(|pid| rc == 0 && *pid > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn storage_conf_ignores_commented_and_similar_keys() {
+    fn conf_values_ignore_comments_and_other_sections() {
         let conf = "[storage]\n# rootless_storage_path = \"/no\"\nrunroot = \"/run\"\n\
-                    graphroot = \"$HOME/pods\" # mine\n";
-        assert_eq!(storage_conf_value(conf, "graphroot").unwrap(), "$HOME/pods");
-        assert_eq!(storage_conf_value(conf, "rootless_storage_path"), None);
+                    graphroot = \"$HOME/pods\" # mine\n[engine]\nremote=true\n[network]\nremote = false\n";
+        let value = |section, key| conf_value(conf, section, key);
+        assert_eq!(value("storage", "graphroot").unwrap(), "$HOME/pods");
+        assert_eq!(value("storage", "rootless_storage_path"), None);
+        assert_eq!(value("engine", "remote").unwrap(), "true");
     }
 
     #[test]
@@ -704,8 +820,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_held_flock_on_the_same_file_counts() {
+        let table = "1: POSIX  ADVISORY  WRITE 10 00:2f:77 0 EOF\n\
+                     2: FLOCK  ADVISORY  WRITE 11 00:30:77 0 EOF\n\
+                     3: FLOCK  ADVISORY  WRITE 12 00:2f:77 0 EOF\n\
+                     3: -> FLOCK  ADVISORY  WRITE 13 00:2f:78 0 EOF\n";
+        assert_eq!(flock_holder(table, Some("00:2f"), 77), Some(12));
+        assert_eq!(flock_holder(table, None, 77), Some(11));
+        assert_eq!(flock_holder(table, Some("00:2f"), 78), None);
+    }
+
+    #[test]
     fn programs_that_never_exit_are_stopped_at_the_deadline() {
         let err = run(Path::new("sleep"), &["60"], Duration::from_millis(50)).unwrap_err();
-        assert!(err.contains("no answer"), "{err}");
+        assert!(err.contains("in time"), "{err}");
     }
 }

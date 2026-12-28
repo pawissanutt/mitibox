@@ -13,8 +13,12 @@ It installs, repairs, loads, starts and stops nothing, and does not create the s
 Podman, it does not run Podman, because even `podman info` would create storage in your home directory.
 
 If you do have Podman storage, it runs `podman info` and `podman image inspect`. Podman takes its own locks for these and
-may refresh its cache under `$XDG_RUNTIME_DIR`. The doctor also tests the quota mount through `podman unshare`, in a private mount namespace that disappears with the test and writes no
+may refresh its cache under `$XDG_RUNTIME_DIR`. If Podman is set to use a remote service, the doctor reports that without
+running it. The doctor also tests the quota mount through `podman unshare`, in a private mount namespace that disappears with the test and writes no
 files. If a daemon is running, it connects to the socket and completes a handshake.
+
+`podman info`, the image lookups and the mount test each get 15 seconds. A Podman command that takes longer is stopped and
+reported, so a report always arrives.
 
 ## Report
 
@@ -80,11 +84,12 @@ missing programs or image references.
 | | `state_dir_unresolved`, `state_dir_unwritable`, `state_dir_not_a_directory`, `state_dir_wrong_owner` | `choose_state_dir` |
 | `image.node-shell`, `image.rust-shell` | `image_present`, `image_not_checked` (skipped) | |
 | | `image_missing` | `load_image` if the bundle includes it, otherwise `provide_image` |
+| | `image_archive_damaged` (the bundled copy cannot be loaded) | `install_matching_bundle` |
 | | `image_not_configured`, `image_reference_invalid` | `configure_image` |
 | | `image_lookup_failed` | `inspect_podman` |
 | `daemon` | `daemon_running`, `compatible_external_daemon` | |
 | | `daemon_not_running` (skipped) | `start_daemon` when nothing blocks |
-| | `socket_path_unresolved`, `socket_inaccessible`, `socket_dir_insecure`, `socket_path_occupied`, `socket_wrong_owner` | `choose_socket_path` |
+| | `socket_path_unresolved`, `socket_path_too_long`, `socket_locked` (held by `details.pid`), `socket_inaccessible`, `socket_dir_insecure`, `socket_path_occupied`, `socket_wrong_owner` | `choose_socket_path` |
 | | `daemon_incompatible`, `daemon_unresponsive`, `daemon_test_runtime`, `daemon_runtime_unavailable` | `replace_daemon` |
 
 Problems with the `rust-shell` image are warnings, because that profile is optional. They block if you name the image with

@@ -18,11 +18,14 @@ tar -xzf mitibox-0.1.0-x86_64-linux.tar.gz
 cd mitibox-0.1.0-x86_64-linux
 ./install.sh --check     # optional: shows what is installed and what would change
 ./install.sh
-mitibox doctor
+~/.local/bin/mitibox doctor
 ```
 
+If `~/.local/bin` is on your `PATH`, plain `mitibox` works too. To add it for the current shell, run
+`export PATH="$HOME/.local/bin:$PATH"`; put the same line in your shell's startup file to keep it.
+
 `install.sh` verifies every file before and after copying it, then installs under `~/.local`. Use `--prefix DIR` for
-another location. It does not run Podman, start a daemon or change your MitiBox state directory.
+another location; its programs are then in `DIR/bin`. It does not run Podman, start a daemon or change your MitiBox state directory.
 
 On a new machine, `mitibox doctor` first asks you to load the profile image. It then prints the exact `mitiboxd` command
 to start, with the image, state directory and socket filled in.
@@ -64,6 +67,8 @@ Install a newer bundle the same way. The version it replaces stays on disk as `p
 ```
 
 A second `--rollback` returns to the newer version. If you installed with `--prefix`, pass the same one here.
+
+If an update, rollback or repair is interrupted, the installed programs keep working and you can run the command again.
 
 Both commands only change which binaries are current. A running daemon keeps its old version until you restart it, and its
 environments keep running across that restart. Rolling back does not restore older state files, so check a release's notes
