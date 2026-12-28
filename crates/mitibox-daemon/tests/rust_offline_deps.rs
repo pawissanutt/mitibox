@@ -157,6 +157,7 @@ async fn rust_offline_deps_is_opt_in_and_default_runtime_rejects_it() {
                 dep_bundle_id: None,
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: None,
             }),
@@ -277,24 +278,26 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
         .unwrap();
 
     // 1. Valid Rust environment creation reports dependency reuse separately from compiler hits.
+    let mut create = CreateEnvironmentRequest {
+        operation_id: OperationId::parse("op_rust_create_ok").unwrap(),
+        snapshot_id: snap.snapshot.snapshot_id.clone(),
+        name: Some("rust-a".to_string()),
+        resources: ResourceProfile::default(),
+        declared_services: vec![],
+        profile: EnvironmentProfile::RustShell,
+        rust: Some(RustEnvironmentConfig {
+            project_id: project_id.clone(),
+            trust_boundary: boundary.clone(),
+            dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
+            toolchain: None,
+            target: None,
+            backend: Default::default(),
+            compiler_cache: RustCompilerCacheMode::Off,
+            warm_seed: None,
+        }),
+    };
     let created = client
-        .create_environment(CreateEnvironmentRequest {
-            operation_id: OperationId::parse("op_rust_create_ok").unwrap(),
-            snapshot_id: snap.snapshot.snapshot_id.clone(),
-            name: Some("rust-a".to_string()),
-            resources: ResourceProfile::default(),
-            declared_services: vec![],
-            profile: EnvironmentProfile::RustShell,
-            rust: Some(RustEnvironmentConfig {
-                project_id: project_id.clone(),
-                trust_boundary: boundary.clone(),
-                dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
-                toolchain: None,
-                target: None,
-                compiler_cache: RustCompilerCacheMode::Off,
-                warm_seed: None,
-            }),
-        })
+        .create_environment(create.clone())
         .await
         .unwrap()
         .environment;
@@ -306,6 +309,41 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
     assert_eq!(rust_status.dependency_reuse.unpacked_in_guest, 0);
     assert!(!rust_status.compiler_cache.enabled);
     assert_eq!(rust_status.compiler_cache.hits, 0);
+
+    use mitibox_protocol::RustBuildBackend::{Cargo, Forge, ForgeOrCargo};
+    assert!(client.supports(Capability::RustBuildBackendV1));
+    let report = rust_status.backend.as_ref().unwrap();
+    assert_eq!(report.active, Cargo);
+    assert!(!report.llvm_fallback);
+    let mut legacy = MitiBoxClient::connect_with_config(
+        daemon.socket_path(),
+        mitibox_client::ClientConfig {
+            client_version: mitibox_protocol::ProtocolVersion::new(1, 1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!legacy.supports(Capability::RustBuildBackendV1));
+    let old = legacy
+        .inspect_environment(created.env_id.clone())
+        .await
+        .unwrap();
+    assert!(old.rust.unwrap().backend.is_none());
+    create.operation_id = OperationId::parse("op_require_forge").unwrap();
+    create.name = None;
+    create.rust.as_mut().unwrap().backend = Forge;
+    let err = client.create_environment(create.clone()).await.unwrap_err();
+    assert!(
+        matches!(err, ClientError::Api(api) if matches!(api.details["reason"].as_str(),
+        "incompatible_forge_toolchain" | "missing_forge_tools"))
+    );
+    create.operation_id = OperationId::parse("op_allow_cargo").unwrap();
+    create.rust.as_mut().unwrap().backend = ForgeOrCargo;
+    let fallback = client.create_environment(create).await.unwrap().environment;
+    let backend = fallback.rust.unwrap().backend.unwrap();
+    assert_eq!(backend.active, Cargo);
+    assert!(backend.llvm_fallback && backend.fallback_reason.is_some());
 
     // Ensure no host state path leaked on wire.
     let wire_json = serde_json::to_string(&created).unwrap();
@@ -326,6 +364,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(RustDepBundleId::parse("rdep_0000000000000000").unwrap()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: None,
             }),
@@ -362,6 +401,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: None,
             }),
@@ -417,6 +457,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
                 dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: None,
             }),

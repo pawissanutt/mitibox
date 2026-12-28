@@ -603,6 +603,7 @@ async fn warm_seed_cow_clone_matrix_and_clean_binary_parity() {
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: None,
         target: None,
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::Off,
         warm_seed: None,
     };
@@ -612,6 +613,7 @@ async fn warm_seed_cow_clone_matrix_and_clean_binary_parity() {
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: Some(tc_record.toolchain.clone()),
         target: Some(tc_record.target.clone()),
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::Off,
         warm_seed: Some(Box::new(RustWarmSeedConfig {
             seed_id: built.manifest.seed_id.clone(),
@@ -1070,6 +1072,7 @@ async fn warm_seed_two_clones_isolation_quota_stop_resume_and_unsupported_storag
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: None,
         target: None,
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::Off,
         warm_seed: Some(Box::new(RustWarmSeedConfig {
             seed_id: built.manifest.seed_id.clone(),
@@ -1464,6 +1467,7 @@ async fn combined_compiler_cache_and_warm_seed_coexist_on_single_podman_daemon()
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: Some(tc_record.toolchain.clone()),
         target: Some(tc_record.target.clone()),
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::Off,
         warm_seed: Some(Box::new(RustWarmSeedConfig {
             seed_id: built_seed.manifest.seed_id.clone(),
@@ -1504,6 +1508,7 @@ async fn combined_compiler_cache_and_warm_seed_coexist_on_single_podman_daemon()
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: None,
         target: None,
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::ReadOnly,
         warm_seed: None,
     };
@@ -1562,6 +1567,7 @@ async fn combined_compiler_cache_and_warm_seed_coexist_on_single_podman_daemon()
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: Some(tc_record.toolchain.clone()),
         target: Some(tc_record.target.clone()),
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::ReadOnly,
         warm_seed: Some(Box::new(RustWarmSeedConfig {
             seed_id: built_seed.manifest.seed_id.clone(),
@@ -1634,6 +1640,7 @@ async fn combined_compiler_cache_and_warm_seed_coexist_on_single_podman_daemon()
         dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
         toolchain: Some(tc_record.toolchain.clone()),
         target: Some(tc_record.target.clone()),
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::ReadOnly,
         warm_seed: Some(Box::new(RustWarmSeedConfig {
             seed_id: built_seed.manifest.seed_id.clone(),

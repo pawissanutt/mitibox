@@ -421,6 +421,7 @@ async fn podman_mediated_compiler_cache_concurrent_isolation_parity_and_rejectio
         dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
         toolchain: None,
         target: None,
+        backend: Default::default(),
         compiler_cache: mode,
         warm_seed: None,
     };

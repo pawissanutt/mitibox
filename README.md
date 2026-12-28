@@ -14,9 +14,10 @@ Install a prebuilt Linux bundle with its `install.sh`, then run `~/.local/bin/mi
 
 - [`docs/install.md`](docs/install.md): Standalone bundle installation, existing-installation detection, rollback, and how to build a bundle.
 - [`docs/doctor.md`](docs/doctor.md): The versioned `mitibox doctor --json` setup check: statuses, codes and steps.
-- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.1`, compatible with `v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
+- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.2`, compatible with `v1.0` and `v1.1`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
+- [`docs/rust-forge.md`](docs/rust-forge.md): Prepare and verify pinned Prism Forge tools offline, select a backend for one Rust environment, or keep plain Cargo.
 - [`docs/rust-compiler-cache.md`](docs/rust-compiler-cache.md): Opt-in host-mediated read-only Rust compiler result cache (`mediated_rustc_v1`), `mbx` evaluation, trust/HMAC boundary, and test results.
 - [`docs/rust-warm-seeds.md`](docs/rust-warm-seeds.md): Opt-in versioned immutable trusted warm Cargo seeds, rootless CoW proof (`FICLONE` vs kernel `overlayfs` + overlay-aware `mitibox-quotafs`), validation matrix, and measured disk/compile results.
 - [`docs/rust-cache-storage.md`](docs/rust-cache-storage.md): Opt-in bounded Rust cache governance across dependency, compiler, and warm-seed stores (shared-block accounting, global/per-project budgets, reservations, active pin protection, disabling, and recovery).

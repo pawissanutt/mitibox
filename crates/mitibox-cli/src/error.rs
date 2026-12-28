@@ -71,6 +71,12 @@ pub fn format_api_error(api: &mitibox_protocol::ApiError) -> String {
 }
 
 fn hint_for_error(api: &mitibox_protocol::ApiError) -> Option<&'static str> {
+    match api.details.get("reason").map(String::as_str) {
+        Some("corrupt_forge_tools") => return Some("check both release files and the private state directory with `mitibox rust forge verify`"),
+        Some("incompatible_forge_toolchain") => return Some("use the pinned Rust 1.100.1 Linux x86-64 profile or select `--rust-backend cargo`"),
+        Some("missing_forge_tools" | "forge_probe_failed") => return None,
+        _ => {}
+    }
     match api.code {
         ErrorCode::ProtocolVersionMismatch => {
             Some("upgrade or match your `mitibox` CLI and `mitiboxd` daemon major protocol version")

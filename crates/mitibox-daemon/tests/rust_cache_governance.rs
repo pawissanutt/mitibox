@@ -488,6 +488,7 @@ async fn daemon_cache_governance_status_cleanup_restart_reconciliation_and_disab
                 dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::ReadOnly,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id: active_seed_id.clone(),
@@ -534,6 +535,7 @@ async fn daemon_cache_governance_status_cleanup_restart_reconciliation_and_disab
                 dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id: active_seed_id.clone(),
@@ -782,6 +784,7 @@ async fn daemon_cache_governance_status_cleanup_restart_reconciliation_and_disab
                 dep_bundle_id: Some(dep2.manifest.bundle_id),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id: active_seed_id,

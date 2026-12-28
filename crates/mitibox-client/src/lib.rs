@@ -803,6 +803,7 @@ impl MitiBoxClient {
     }
 
     async fn rpc(&mut self, request: Request) -> Result<Response, ClientError> {
+        request.check_backend_version(self.server_hello.negotiated_version)?;
         let (req_id, mut rx) = self.send_request(request).await?;
         let res = Self::recv_rpc_msg(&self.conn, req_id, &mut rx).await;
         self.remove_pending_rpc(req_id);

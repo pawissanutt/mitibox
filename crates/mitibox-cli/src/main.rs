@@ -1,6 +1,7 @@
 mod development;
 mod doctor;
 mod error;
+mod forge;
 mod service_cmd;
 mod shell_cmd;
 
@@ -14,7 +15,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mitibox_client::MitiBoxClient;
 use mitibox_protocol::{
     CowMechanism, CreateEnvironmentRequest, DeclaredService, EnvironmentId, EnvironmentProfile,
-    EnvironmentState, OperationId, ProjectId, ResourceProfile, RunGeneration,
+    EnvironmentState, OperationId, ProjectId, ResourceProfile, RunGeneration, RustBuildBackend,
     RustCacheCleanupMode, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheStatusReport,
     RustCacheStatusRequest, RustCacheStoreKind, RustCompilerCacheMode, RustDepBundleId,
     RustEnvironmentConfig, RustWarmBuildSettings, RustWarmSeedConfig, RustWarmSeedId,
@@ -31,6 +32,7 @@ use mitibox_runtime::{
 
 use crate::doctor::DoctorArgs;
 use crate::error::format_client_error;
+use crate::forge::{ForgeAction, RustBackendArg};
 use crate::service_cmd::{handle_service, print_service_list, ServiceAction};
 use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
 
@@ -106,7 +108,7 @@ enum Command {
         #[arg(long)]
         generation: Option<u64>,
     },
-    /// Trusted host-side preparation and verification for immutable offline Rust dependencies.
+    /// Manage offline Rust dependencies, build seeds, and Forge tools.
     Rust {
         #[command(subcommand)]
         action: Box<RustAction>,
@@ -306,6 +308,11 @@ enum RustSeedAction {
 
 #[derive(Debug, Subcommand)]
 enum RustAction {
+    /// Prepare and verify Forge tools for a pinned Rust image.
+    Forge {
+        #[command(subcommand)]
+        action: ForgeAction,
+    },
     /// Manage versioned, immutable trusted warm Cargo build seeds.
     Seed {
         #[command(subcommand)]
@@ -541,6 +548,9 @@ struct EnvCreateArgs {
     /// Optional pinned Rust target triple override checked against bundle and image.
     #[arg(long)]
     rust_target: Option<String>,
+    /// Rust build backend (`rust-shell` only).
+    #[arg(long, value_enum)]
+    rust_backend: Option<RustBackendArg>,
     /// Enable the opt-in host-mediated read-only Rust compiler result cache (`rust-shell` only).
     #[arg(long, default_value_t = false)]
     rust_compiler_cache: bool,
@@ -603,6 +613,26 @@ struct EnvCreateArgs {
     max_service_streams: Option<u16>,
     #[arg(long)]
     op_id: Option<String>,
+}
+
+impl EnvCreateArgs {
+    fn validate_rust_backend(&self) -> Result<(), String> {
+        match (self.profile, self.rust_backend) {
+            (_, None) | (ProfileArg::RustShell, Some(RustBackendArg::Cargo)) => Ok(()),
+            (ProfileArg::NodeShell, Some(_)) => {
+                Err("--rust-backend is only valid with --profile rust-shell".to_string())
+            }
+            (ProfileArg::RustShell, Some(RustBackendArg::Forge | RustBackendArg::ForgeOrCargo)) => {
+                if self.rust_compiler_cache {
+                    return Err("--rust-compiler-cache requires --rust-backend cargo".to_string());
+                }
+                if self.rust_warm_seed.is_some() {
+                    return Err("--rust-warm-seed requires --rust-backend cargo".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[tokio::main]
@@ -769,6 +799,12 @@ async fn run(cli: Cli) -> Result<i32, String> {
                 return run_cache_offline_command(action, cli.json).map(|()| 0);
             }
         }
+    }
+    if let Command::Env {
+        action: EnvAction::Create(args),
+    } = &cli.command
+    {
+        args.validate_rust_backend()?;
     }
     let socket_path = resolve_socket(cli.socket)?;
     let mut client = MitiBoxClient::connect(&socket_path)
@@ -942,6 +978,9 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         println!("services:   {}", list.join(", "));
                     }
                     if let Some(ref rust) = detail.rust {
+                        if let Some(backend) = rust.backend.as_deref() {
+                            forge::print_backend_report(backend);
+                        }
                         let dr = &rust.dependency_reuse;
                         let cc = &rust.compiler_cache;
                         println!(
@@ -1031,6 +1070,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     rust_bundle,
                     rust_toolchain,
                     rust_target,
+                    rust_backend,
                     rust_compiler_cache,
                     rust_warm_seed,
                     rust_warm_seed_mode,
@@ -1223,6 +1263,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                                 dep_bundle_id,
                                 toolchain: rust_toolchain,
                                 target: rust_target,
+                                backend: rust_backend.map_or(RustBuildBackend::Cargo, Into::into),
                                 compiler_cache,
                                 warm_seed,
                             }),
@@ -1255,6 +1296,11 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         resp.environment.snapshot_id,
                         resp.replayed
                     );
+                    if let Some(report) = resp.environment.rust.as_ref().and_then(|r| r.backend.as_deref()) {
+                        if !report.requested.is_cargo() {
+                            forge::print_backend_report(report);
+                        }
+                    }
                     development::print_requested_development(&resp.environment);
                 }
                 Ok(0)
@@ -1707,6 +1753,7 @@ fn parse_build_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, S
 
 fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), String> {
     match action {
+        RustAction::Forge { action } => forge::run(action, json_output),
         RustAction::Seed { action } => match action {
             RustSeedAction::Build {
                 source,
@@ -2037,6 +2084,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                     dep_bundle_id: Some(bundle_id),
                     toolchain: None,
                     target: None,
+                    backend: RustBuildBackend::Cargo,
                     compiler_cache: RustCompilerCacheMode::Off,
                     warm_seed: None,
                 },

@@ -2096,6 +2096,7 @@ pub fn prepare_rust_dependency_bundle(
                     dep_bundle_id: Some(bundle_id),
                     toolchain: Some(req.expected_toolchain.toolchain.clone()),
                     target: Some(req.expected_toolchain.target.clone()),
+                    backend: Default::default(),
                     compiler_cache: mitibox_protocol::RustCompilerCacheMode::Off,
                     warm_seed: None,
                 },
@@ -2498,6 +2499,7 @@ pub fn initial_rust_environment_status(
     RustEnvironmentStatus {
         profile: EnvironmentProfile::RustShell,
         dependency_reuse: reuse_report,
+        backend: None,
         compiler_cache: RustCompilerReuseReport::disabled(),
         internal_paths: rust_internal_paths(),
         warm_seed: None,
@@ -2511,6 +2513,7 @@ pub fn initial_rust_environment_status_with_cache(
     RustEnvironmentStatus {
         profile: EnvironmentProfile::RustShell,
         dependency_reuse: reuse_report,
+        backend: None,
         compiler_cache: RustCompilerReuseReport::enabled_empty(
             crate::rust_cache_wire::RUST_CACHE_BACKEND_NAME,
         ),
@@ -2940,6 +2943,7 @@ source = "git+file:///tmp/repo#deadbeef"
             dep_bundle_id: Some(prepared.manifest.bundle_id.clone()),
             toolchain: Some(tc.toolchain.clone()),
             target: Some(tc.target.clone()),
+            backend: Default::default(),
             compiler_cache: mitibox_protocol::RustCompilerCacheMode::Off,
             warm_seed: None,
         };

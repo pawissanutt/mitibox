@@ -704,6 +704,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         dep_bundle_id: Some(req.dep_bundle_id.clone()),
         toolchain: Some(tc_record.toolchain.clone()),
         target: Some(tc_record.target.clone()),
+        backend: Default::default(),
         compiler_cache: RustCompilerCacheMode::Off,
         warm_seed: None,
     };
@@ -901,6 +902,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         readonly_deps_dir: verified_deps.readonly_dir,
         dot_cargo_dir: verified_deps.dot_cargo_dir,
         toolchain: tc_record.toolchain.clone(),
+        forge_dir: None,
         compiler_cache_sock_dir: None,
         build_rustflags: canonical_settings.rustflags.clone(),
         build_env: canonical_settings.build_env.clone(),
@@ -2767,6 +2769,7 @@ mod tests {
             dep_bundle_id: Some(dep_id.clone()),
             toolchain: Some(tc.toolchain.clone()),
             target: Some(tc.target.clone()),
+            backend: Default::default(),
             compiler_cache: RustCompilerCacheMode::Off,
             warm_seed: Some(Box::new(mitibox_protocol::RustWarmSeedConfig {
                 seed_id: manifest.seed_id.clone(),

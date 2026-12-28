@@ -39,6 +39,8 @@ pub enum Capability {
     RustCacheManagementV1,
     /// Opt-in trusted development environment creation (protocol 1.1 and later).
     TrustedDevelopmentV1,
+    /// Per-environment Rust build backend selection (protocol 1.2 and later).
+    RustBuildBackendV1,
 }
 
 impl Capability {
@@ -53,6 +55,7 @@ impl Capability {
         Capability::RustWarmSeedV1,
         Capability::RustCacheManagementV1,
         Capability::TrustedDevelopmentV1,
+        Capability::RustBuildBackendV1,
     ];
 
     /// Whether the capability is defined by the negotiated v1 protocol version.
@@ -68,6 +71,7 @@ impl Capability {
             | Self::RustWarmSeedV1
             | Self::RustCacheManagementV1 => true,
             Self::TrustedDevelopmentV1 => version.minor >= 1,
+            Self::RustBuildBackendV1 => version.minor >= 2,
         }
     }
 }
@@ -85,6 +89,7 @@ impl fmt::Display for Capability {
             Self::RustWarmSeedV1 => "rust_warm_seed_v1",
             Self::RustCacheManagementV1 => "rust_cache_management_v1",
             Self::TrustedDevelopmentV1 => "trusted_development_v1",
+            Self::RustBuildBackendV1 => "rust_build_backend_v1",
         };
         f.write_str(s)
     }
@@ -512,6 +517,42 @@ pub struct RustWarmSeedReport {
     pub private_target_verified: bool,
 }
 
+/// A fallback is a creation-time choice, never a retry of a failed project build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustBuildBackend {
+    #[default]
+    Cargo,
+    Forge,
+    ForgeOrCargo,
+}
+
+impl RustBuildBackend {
+    pub fn is_cargo(&self) -> bool {
+        matches!(self, Self::Cargo)
+    }
+}
+
+/// Resolved once per environment. `active` is either Cargo (LLVM) or Forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustBackendReport {
+    pub requested: RustBuildBackend,
+    pub active: RustBuildBackend,
+    pub toolchain: String,
+    pub rustc_release: String,
+    pub rustc_commit_hash: String,
+    pub cargo_version: String,
+    pub target: String,
+    pub forge_version: Option<String>,
+    pub forge_sha256: Option<String>,
+    pub backend_sha256: Option<String>,
+    /// None when plain Cargo was requested and Forge was not checked.
+    pub compatible: Option<bool>,
+    pub llvm_fallback: bool,
+    pub fallback_reason: Option<String>,
+}
+
 /// Request configuration for an opt-in offline Rust environment.
 ///
 /// Project and trust-boundary scoping are verified strictly outside the guest against host policy.
@@ -526,6 +567,8 @@ pub struct RustEnvironmentConfig {
     pub toolchain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "RustBuildBackend::is_cargo")]
+    pub backend: RustBuildBackend,
     #[serde(default, skip_serializing_if = "RustCompilerCacheMode::is_off")]
     pub compiler_cache: RustCompilerCacheMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,6 +582,12 @@ impl RustEnvironmentConfig {
         }
         if let Some(ref target) = self.target {
             validate_rust_ident_field("rust.target", target)?;
+        }
+        if !self.backend.is_cargo() && (self.compiler_cache.is_enabled() || self.warm_seed.is_some()) {
+            return Err(ValidationError::OutOfBounds {
+                field: "rust.backend",
+                reason: "Forge cannot use the mediated rustc wrapper or a Cargo warm seed".into(),
+            });
         }
         if let Some(ref ws) = self.warm_seed {
             ws.validate()?;
@@ -647,6 +696,8 @@ impl RustCompilerReuseReport {
 pub struct RustEnvironmentStatus {
     pub profile: EnvironmentProfile,
     pub dependency_reuse: RustDependencyReuseReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Box<RustBackendReport>>,
     pub compiler_cache: RustCompilerReuseReport,
     pub internal_paths: RustInternalPaths,
     #[serde(default, skip_serializing_if = "Option::is_none")]

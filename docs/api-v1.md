@@ -1,6 +1,6 @@
-# MitiBox Local API Specification (v1.1)
+# MitiBox Local API Specification (v1.2)
 
-Status: **v1.1 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
+Status: **v1.2 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
 
 This document defines the versioned local Unix-socket API, wire framing, opaque identifier model, bounded snapshot import format, runtime adapter boundary, and downstream client pinning rules for MitiBox.
 
@@ -70,7 +70,7 @@ Every message on the Unix socket uses a fixed 9-byte big-endian binary header fo
 The very first frame sent by a client after connecting MUST be `ControlJson` carrying `Request::Hello`. Any other method or frame type before handshake fails with `invalid_request` / `malformed_frame` and closes the connection. Handshakes must complete within the daemon's handshake timeout (default 5s).
 
 ### 3.2 Version Negotiation (`major.minor`)
-- Current protocol version: **`1.1`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 1`, `MIN_SUPPORTED_MINOR = 0`).
+- Current protocol version: **`1.2`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 2`, `MIN_SUPPORTED_MINOR = 0`).
 - `major` MUST match exactly. A client sending `0.x` or `2.x` receives `ErrorCode::ProtocolVersionMismatch` with `client_version`, `server_version`, and `server_min_version` in `error.details`, and the connection closes.
 - Within matching `major`, `negotiated_minor = min(client.minor, server.minor)` provided `client.minor >= server_min_minor`.
 
@@ -86,12 +86,19 @@ Capabilities are enumerated in `Capability`:
 - `rust_warm_seed_v1` — opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write (additive optional `warm_seed` fields on `RustEnvironmentConfig` and `RustEnvironmentStatus`; omitted when unset)
 - `rust_cache_management_v1` — opt-in unified Rust cache governance exposing allocated vs logical storage status, limits, reuse/fallback metrics, active pins, and safe bounded cleanup across `dependencies`, `compiler_cache`, and `warm_seeds`
 - `trusted_development_v1` — explicit per-project trusted startup on rootless Podman (protocol 1.1)
+- `rust_build_backend_v1` — Rust backend selection (protocol 1.2). This means the runtime understands the option, not that Forge is installed.
 
 `ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
 - If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.
 - If a client calls an RPC requiring an unsupported capability, the daemon returns `ErrorCode::UnsupportedCapability`.
 
 ---
+
+### Rust backend selection (1.2)
+
+For `rust_shell`, both creation methods accept `rust.backend`: `cargo` (default, omitted on serialization), `forge` (required), or `forge_or_cargo` (permit LLVM fallback at creation). Neither Forge option accepts a mediated compiler cache or a Cargo warm seed. The host chooses the files; the request cannot supply host paths.
+
+`EnvironmentDetail.rust.backend` records `requested`, `active`, image toolchain and target, version and digest pins for active Forge, `compatible`, `llvm_fallback` and `fallback_reason`. Plain Cargo does not check Forge. The report may be absent for older environments. Clients negotiating 1.0 or 1.1 receive neither the capability nor the report, including on replay, and cannot request Forge. See [provisioning and fallback rules](rust-forge.md).
 
 ### 3.4 Trusted development
 
@@ -271,7 +278,7 @@ Downstream Rust consumers (for example, a standalone tool or a Kithyard client a
    mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    mitibox-protocol = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    ```
-   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.1`) are locked reproducibly.
+   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.2`) are locked reproducibly.
 
 3. **Language-agnostic contract pinning via golden fixtures**:
-   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.1`.
+   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.2`.

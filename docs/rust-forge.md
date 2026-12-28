@@ -1,0 +1,63 @@
+# Rust build backends
+
+`rust-shell` uses plain Cargo unless you select Prism Forge when creating the environment. The choice applies to that environment's `cargo` command. It does not depend on the host's `PATH`, change host Cargo, or enable Forge in any other project.
+
+## Prepare the two files offline
+
+Use the [Forge 0.2.4 Linux x86-64 release](https://github.com/0xtlt/forge/releases/tag/v0.2.4) and its **1.100.1** plugin, not the default plugin for Rust 1.101.0. Stage the files and the [Rust profile image](rust-offline-deps.md) locally first. No online installer, `forge setup`, or daemon connection is needed. The supported image has `1.100.1-x86_64-unknown-linux-gnu`, rustc commit `20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`, and Cargo `1.100.1 (3acc79c0c 2026-11-05)`.
+
+| File | Required SHA-256 |
+| --- | --- |
+| `forge` | `f982c54762543413cf9784b7291b111abfc2ea1e39a75e544b3251046317f450` |
+| `backend/1.100.1/librustc_codegen_forge.so` | `0369abee353587acef0e7d22c306e2222a62a1e6b29951b8af8bcca628cde549` |
+
+Use the daemon's absolute private state directory (mode `0700`, no symlinks) and the same digest-pinned image as `mitiboxd --rust-image`:
+
+```sh
+mitibox rust forge prepare --state-dir "$STATE" --image "$RUST_PINNED" \
+  --binary "$FORGE_BIN" --backend "$FORGE_BACKEND"
+mitibox rust forge verify --state-dir "$STATE" --image "$RUST_PINNED" --json
+```
+
+Preparation checks the files before executing anything from them. It publishes the two copies and a guest-only `cargo` launcher under `$STATE/rust-forge`. It does not replace an existing installation. Both commands check the image and run a small offline build in a disposable, capped Podman container. If the image check fails, the pinned files can remain staged; fix the image and repeat `verify`. A partial or modified installation fails verification. Stop affected environments and move the damaged directory aside before preparing again.
+
+## Select or disable Forge
+
+Use the same project authorization, immutable dependency bundle and locked snapshot as for [plain Cargo](rust-offline-deps.md). For example:
+
+```sh
+mitibox env create --profile rust-shell --snapshot "$SNAPSHOT" \
+  --project demo-app --trust-boundary local-trusted --rust-bundle "$BUNDLE" \
+  --rust-backend forge
+mitibox env inspect "$ENV_ID" --json
+```
+
+| `--rust-backend` | API `rust.backend` | When Forge is absent or the toolchain is incompatible |
+| --- | --- | --- |
+| `cargo` (default) | `cargo` | Uses Cargo and LLVM. Never checks Forge. |
+| `forge` | `forge` | Refuses creation. |
+| `forge-or-cargo` | `forge_or_cargo` | Selects Cargo and records the LLVM fallback and reason. |
+
+The decision is fixed at creation. To disable Forge, create a new environment with `--rust-backend cargo`. A retained target never switches compilers on resume. MitiBox verifies the files and tests the image before selecting Forge, then rechecks the pins at startup. Damaged installs, probe errors and project build failures do not trigger a retry with Cargo. Both Forge choices reject `--rust-compiler-cache` and existing Cargo-only warm seeds.
+
+With Forge active, run `cargo build --offline --locked` normally. Only the sealed tool directory is mounted at `/mitibox/rust/forge`, read-only. Forge invokes the image's direct Cargo and rustc, with `FORGE_OFFLINE=1` and `FORGE_NO_LLVM_FALLBACK=1`. `/data/forge` (including its store) and `/data/cargo-target` are private and charged to the environment's disk budget. No user Forge home is mounted.
+
+`rust.backend` in the environment detail reports the requested and active backend, toolchain, target, Forge compatibility, hashes and fallback. `llvm_fallback` describes **environment selection**, not a trace of every compiler invocation. Forge is itself a rustc wrapper. Its strict setting rejects fallback for target code; upstream still uses LLVM for build scripts and the prebuilt standard library. An interactive shell can explicitly run other tools. See the upstream [CLI](https://github.com/0xtlt/forge/blob/v0.2.4/docs/cli.md) and [architecture](https://github.com/0xtlt/forge/blob/v0.2.4/docs/architecture.md).
+
+## Offline edit check
+
+Use a disposable Rust profile container. `TEST_CARGO_HOME` must be a private scratch Cargo home with the workspace's locked registry inputs staged offline, not a user home. The tmpfs mounts hide the image's normal `/mitibox` and `/data` directories for the test only.
+
+```sh
+podman run --rm --pull=never --network=none --cpus=2 --memory=4g --pids-limit=256 \
+  --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 --cap-drop=all \
+  --security-opt=no-new-privileges --tmpfs /mitibox:rw,exec,mode=1777,size=128m \
+  --tmpfs /data:rw,exec,mode=1777,size=256m \
+  -v "$FORGE_BIN:/inputs/forge:ro" -v "$FORGE_BACKEND:/inputs/backend:ro" \
+  -v "$TEST_CARGO_HOME:/cache:rw" -v "$PWD:/work:ro" -w /work \
+  -e CARGO_HOME=/cache -e CARGO_TARGET_DIR=/tmp/tests "$RUST_PINNED" \
+  cargo test --offline --locked -j2 -p mitibox-runtime --lib rust_forge \
+  -- --include-ignored --test-threads=1 --nocapture
+```
+
+This exercises staging, the guest launcher, a real source edit, compiler flag invalidation, output comparison with two fresh Cargo targets and rejection after plugin removal. It does not measure startup time or test the daemon's quota mounts.

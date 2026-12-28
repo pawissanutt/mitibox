@@ -5,6 +5,8 @@ alongside the default `node_shell` web profile. It prepares pinned toolchains an
 vendored Cargo dependencies once on a trusted host path and mounts them read-only into fresh,
 offline (`--network=none`) rootless Podman environments with private writable Cargo state.
 
+Plain Cargo remains the default. To use the pinned Prism Forge backend for one environment, see [Rust build backends](rust-forge.md). Both use the same dependency bundles.
+
 `node_shell` and existing v1.0 clients are unchanged. When `--rust-image` is not configured on
 `mitiboxd`, `rust_offline_deps_v1` is explicitly reported in `capabilities.unsupported`.
 

@@ -242,6 +242,7 @@ pub struct RustContainerMounts {
     pub toolchain: String,
     /// When `Some`, bind-mounted `ro=true` at `/mitibox/rust/cache` with `RUSTC_WRAPPER` enabled.
     pub compiler_cache_sock_dir: Option<PathBuf>,
+    pub forge_dir: Option<PathBuf>,
     pub build_rustflags: Option<String>,
     pub build_env: BTreeMap<String, String>,
 }
@@ -893,10 +894,15 @@ pub fn build_podman_create_args_with_rust(
     ]);
 
     if let Some(rust) = rust_mounts {
+        if let Some(dir) = &rust.forge_dir {
+            crate::rust_forge::add_guest_args(&mut args, dir);
+        } else {
+            args.extend([
+                "-e".to_string(),
+                "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+            ]);
+        }
         args.extend([
-            "-e".to_string(),
-            "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                .to_string(),
             "-e".to_string(),
             format!("RUSTUP_HOME={CONTAINER_RUSTUP_HOME}"),
             "-e".to_string(),
@@ -1712,6 +1718,7 @@ impl PodmanRuntime {
         }
         if let Some(ref rp) = self.preflight.rust_profile {
             set.insert(Capability::RustOfflineDepsV1);
+            set.insert(Capability::RustBuildBackendV1);
             set.insert(Capability::RustCacheManagementV1);
             if rp.compiler_cache_enabled {
                 set.insert(Capability::RustCompilerCacheV1);
@@ -1740,7 +1747,7 @@ impl PodmanRuntime {
                     Capability::ServiceStreamV1 => {
                         "internal loopback service stream forwarding is not enabled in this runtime build"
                     }
-                    Capability::RustOfflineDepsV1 => {
+                    Capability::RustOfflineDepsV1 | Capability::RustBuildBackendV1 => {
                         "offline Rust profile is opt-in; configure --rust-image <repo>@sha256:<digest>"
                     }
                     Capability::RustCompilerCacheV1 => {
@@ -2498,6 +2505,16 @@ impl RuntimeAdapter for PodmanRuntime {
                 } else {
                     initial_rust_environment_status(verified.reuse_report)
                 };
+                let tc = rust_profile.toolchain.to_record(Some(&verified.manifest.toolchain.target))?;
+                let (backend, tools) = crate::rust_forge::resolve(
+                    &self.config.state_dir, rust_cfg.backend, &tc,
+                )?;
+                if let Some(dir) = tools {
+                    crate::rust_forge::probe(
+                        &self.config.podman_bin, &rust_profile.resolved_image_id, &dir,
+                    )?;
+                }
+                status.backend = Some(backend);
                 create_dir_mode(&backing.join("home").join(".cargo"), 0o700)?;
                 create_dir_mode(&backing.join("data").join("cargo-target"), 0o700)?;
 
@@ -2961,7 +2978,7 @@ impl RuntimeAdapter for PodmanRuntime {
                         )));
                     }
                 };
-                if requested && (marker.profile != EnvironmentProfile::RustShell
+                if (requested || expected_rust.is_some()) && (marker.profile != EnvironmentProfile::RustShell
                     || marker.rust.as_ref() != expected_rust)
                 {
                     return Err(StartContainerError::FailedCleanedUp(ApiError::new(
@@ -2989,6 +3006,12 @@ impl RuntimeAdapter for PodmanRuntime {
                             )));
                         }
                     };
+                    rust_cfg.validate().map_err(|e| StartContainerError::FailedCleanedUp(e.into()))?;
+                    if !rust_cfg.backend.is_cargo() && marker.warm_seed_storage.is_some() {
+                        return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                            ErrorCode::Conflict, "Forge cannot use a Cargo warm seed",
+                        )));
+                    }
                     let (build_rustflags, build_env, overlay_spec_opt, lock_bytes_res) =
                         if let Some(ref ws) = marker.warm_seed_storage {
                             let (seed_dir, seed_manifest) =
@@ -3108,6 +3131,12 @@ impl RuntimeAdapter for PodmanRuntime {
                             Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
                         }
                     }
+                    let tc = rust_profile.toolchain.to_record(Some(&verified.manifest.toolchain.target))
+                        .map_err(StartContainerError::FailedCleanedUp)?;
+                    let forge_dir = crate::rust_forge::resume(
+                        &self.config.state_dir, rust_cfg.backend, &tc,
+                        marker.rust_status.as_ref().and_then(|s| s.backend.as_deref()),
+                    ).map_err(StartContainerError::FailedCleanedUp)?;
                     let cache_sock_dir = if rust_cfg.compiler_cache.is_enabled() {
                         let backend = match rust_profile.cache_backend.as_ref() {
                             Some(b) if rust_profile.compiler_cache_enabled => b.clone(),
@@ -3152,6 +3181,7 @@ impl RuntimeAdapter for PodmanRuntime {
                             dot_cargo_dir: verified.dot_cargo_dir,
                             toolchain: verified.manifest.toolchain.toolchain,
                             compiler_cache_sock_dir: cache_sock_dir,
+                            forge_dir,
                             build_rustflags,
                             build_env,
                         }),
@@ -3162,7 +3192,7 @@ impl RuntimeAdapter for PodmanRuntime {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if requested && expected_rust.is_some() {
+                if expected_rust.is_some() {
                     return Err(StartContainerError::FailedCleanedUp(ApiError::new(
                         ErrorCode::Conflict, "Rust environment profile marker is missing",
                     )));
@@ -4354,6 +4384,7 @@ mod tests {
             dot_cargo_dir: PathBuf::from("/state/rust-deps/bundles/rdep_0123/readonly/dot-cargo"),
             toolchain: "1.100.1-x86_64-unknown-linux-gnu".to_string(),
             compiler_cache_sock_dir: None,
+            forge_dir: None,
             build_rustflags: None,
             build_env: BTreeMap::new(),
         };
@@ -4398,6 +4429,22 @@ mod tests {
                 "unexpected '{forbidden}' in rust args {args:?}"
             );
         }
+
+        assert!(!args.iter().any(|a| a.contains("forge") || a.contains("FORGE_")));
+        let mut forge = rust_mounts.clone();
+        forge.forge_dir = Some("/state/rust-forge".into());
+        let args = build_podman_create_args_with_rust(
+            &ownership, &resources, split, mnt, "rustimg123", Some(&forge),
+        );
+        for required in [
+            "type=bind,src=/state/rust-forge,dst=/mitibox/rust/forge,ro=true",
+            "FORGE_BACKEND=/mitibox/rust/forge/librustc_codegen_forge.so",
+            "FORGE_OFFLINE=1", "FORGE_NO_LLVM_FALLBACK=1", "FORGE_HOME=/data/forge",
+            "FORGE_STORE=/data/forge/store", "CARGO_TARGET_DIR=/data/cargo-target",
+        ] {
+            assert!(args.iter().any(|a| a == required), "missing {required}");
+        }
+        assert!(!args.iter().any(|a| a.contains("RUSTC_WRAPPER") || a.contains(".forge/")));
 
         // Opt-in compiler cache adds ONLY the read-only per-env socket mount and wrapper env.
         let mut cached_mounts = rust_mounts;

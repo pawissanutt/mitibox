@@ -502,6 +502,25 @@ pub enum Request {
 }
 
 impl Request {
+    /// Check both creation paths before sending or dispatching a backend request.
+    pub fn check_backend_version(&self, negotiated: ProtocolVersion) -> Result<(), ApiError> {
+        let create = match self {
+            Self::CreateEnvironment(req) => req,
+            Self::CreateDevelopmentEnvironment(req) => &req.create,
+            _ => return Ok(()),
+        };
+        let capability = Capability::RustBuildBackendV1;
+        if !capability.is_defined_in(negotiated)
+            && create.rust.as_ref().is_some_and(|r| !r.backend.is_cargo())
+        {
+            return Err(ApiError::unsupported_capability(
+                capability,
+                "requires negotiated protocol version 1.2 or later",
+            ).with_operation_id(create.operation_id.clone()));
+        }
+        Ok(())
+    }
+
     /// Extract the idempotency `OperationId` for mutating requests.
     pub fn operation_id(&self) -> Option<&OperationId> {
         match self {
@@ -595,6 +614,7 @@ mod tests {
             ),
             toolchain: Some("1.100.1-x86_64-unknown-linux-gnu".to_string()),
             target: Some("x86_64-unknown-linux-gnu".to_string()),
+            backend: Default::default(),
             compiler_cache: crate::types::RustCompilerCacheMode::Off,
             warm_seed: None,
         };
@@ -612,6 +632,8 @@ mod tests {
         );
         let serialized_off = serde_json::to_value(&parsed_no_cache).unwrap();
         assert!(serialized_off.get("compiler_cache").is_none());
+        assert!(serialized_off.get("backend").is_none());
+        assert!(parsed_no_cache.backend.is_cargo());
 
         // ReadOnly round-trips explicitly.
         let mut ro_cfg = parsed_no_cache;
@@ -641,6 +663,18 @@ mod tests {
         assert!(rust_ok.validate(4).is_ok());
         let rust_json = serde_json::to_value(&rust_ok).unwrap();
         assert_eq!(rust_json["profile"], "rust_shell");
+
+        for selection in ["forge", "forge_or_cargo"] {
+            let mut json = rust_json.clone();
+            json["rust"]["backend"] = selection.into();
+            let mut req: CreateEnvironmentRequest = serde_json::from_value(json).unwrap();
+            assert!(req.validate(4).is_ok());
+            let wire = Request::CreateEnvironment(req.clone());
+            assert!(wire.check_backend_version(ProtocolVersion::new(1, 1)).is_err());
+            assert!(wire.check_backend_version(ProtocolVersion::new(1, 2)).is_ok());
+            req.rust.as_mut().unwrap().compiler_cache = crate::RustCompilerCacheMode::ReadOnly;
+            assert!(req.validate(4).is_err());
+        }
 
         // Invalid toolchain string fails validation.
         let mut bad_tc = rust_ok;

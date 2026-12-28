@@ -1396,6 +1396,7 @@ async fn dispatch_request(
     request: Request,
     negotiated: ProtocolVersion,
 ) -> Result<Response, ApiError> {
+    request.check_backend_version(negotiated)?;
     let fingerprint = request.canonical_fingerprint();
     let lifecycle = state.lifecycle.clone();
 
@@ -1535,14 +1536,20 @@ async fn dispatch_request(
     if let Response::Status(status) = &mut response {
         status.capabilities.retain_for_version(negotiated);
     }
+    let detail = match &mut response {
+        Response::CreateEnvironment(result) => &mut result.environment,
+        Response::StartEnvironment(result) | Response::StopEnvironment(result) => {
+            &mut result.environment
+        }
+        Response::InspectEnvironment { environment } => environment,
+        _ => return Ok(response),
+    };
     if !Capability::TrustedDevelopmentV1.is_defined_in(negotiated) {
-        match &mut response {
-            Response::CreateEnvironment(result) => result.environment.development = None,
-            Response::StartEnvironment(result) | Response::StopEnvironment(result) => {
-                result.environment.development = None;
-            }
-            Response::InspectEnvironment { environment } => environment.development = None,
-            _ => {}
+        detail.development = None;
+    }
+    if !Capability::RustBuildBackendV1.is_defined_in(negotiated) {
+        if let Some(rust) = &mut detail.rust {
+            rust.backend = None;
         }
     }
     Ok(response)

@@ -15,6 +15,7 @@ pub mod rust_cache;
 pub mod rust_cache_store;
 pub mod rust_cache_wire;
 pub mod rust_deps;
+pub mod rust_forge;
 pub mod rust_warm_seed;
 pub mod snapshot;
 

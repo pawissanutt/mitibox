@@ -138,10 +138,9 @@ impl FakeRuntimeConfig {
     /// verification without Podman.
     pub fn with_rust_offline_deps(rust: FakeRustConfig) -> Self {
         let mut cfg = Self::default();
-        cfg.supported_capabilities
-            .insert(Capability::RustOfflineDepsV1);
-        cfg.supported_capabilities
-            .insert(Capability::RustCacheManagementV1);
+        cfg.supported_capabilities.insert(Capability::RustOfflineDepsV1);
+        cfg.supported_capabilities.insert(Capability::RustBuildBackendV1);
+        cfg.supported_capabilities.insert(Capability::RustCacheManagementV1);
         if rust.compiler_cache_enabled {
             cfg.supported_capabilities
                 .insert(Capability::RustCompilerCacheV1);
@@ -160,10 +159,9 @@ impl FakeRuntimeConfig {
     /// seed verification without Podman.
     pub fn with_rust_warm_seeds(rust: FakeRustConfig) -> Self {
         let mut cfg = Self::default();
-        cfg.supported_capabilities
-            .insert(Capability::RustOfflineDepsV1);
-        cfg.supported_capabilities
-            .insert(Capability::RustCacheManagementV1);
+        cfg.supported_capabilities.insert(Capability::RustOfflineDepsV1);
+        cfg.supported_capabilities.insert(Capability::RustBuildBackendV1);
+        cfg.supported_capabilities.insert(Capability::RustCacheManagementV1);
         if rust.compiler_cache_enabled {
             cfg.supported_capabilities
                 .insert(Capability::RustCompilerCacheV1);
@@ -321,7 +319,7 @@ impl FakeRuntime {
                     Capability::ServiceStreamV1 => {
                         "fake runtime does not provide container network namespace loopback streams"
                     }
-                    Capability::RustOfflineDepsV1 => {
+                    Capability::RustOfflineDepsV1 | Capability::RustBuildBackendV1 => {
                         "offline Rust profile is not enabled in fake runtime config"
                     }
                     Capability::RustCompilerCacheV1 => {
@@ -1232,6 +1230,10 @@ impl RuntimeAdapter for FakeRuntime {
                 } else {
                     initial_rust_environment_status(verified.reuse_report)
                 };
+                let tc = rust_fake.toolchain.to_record(Some(&verified.manifest.toolchain.target))?;
+                status.backend = Some(crate::rust_forge::resolve(
+                    &rust_fake.state_dir, rust_cfg.backend, &tc,
+                )?.0);
                 if let Some(ref ws_cfg) = rust_cfg.warm_seed {
                     let archive = state
                         .snapshot_archives

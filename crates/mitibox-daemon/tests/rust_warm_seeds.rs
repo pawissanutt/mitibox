@@ -456,6 +456,7 @@ async fn daemon_enforces_warm_seed_trust_policy_corruption_fallbacks_and_refusal
                 dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id: good_seed_id.clone(),
@@ -502,6 +503,7 @@ async fn daemon_enforces_warm_seed_trust_policy_corruption_fallbacks_and_refusal
                     dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                     toolchain: None,
                     target: None,
+                    backend: Default::default(),
                     compiler_cache: RustCompilerCacheMode::Off,
                     warm_seed: Some(Box::new(RustWarmSeedConfig {
                         seed_id: sid,
@@ -544,6 +546,7 @@ async fn daemon_enforces_warm_seed_trust_policy_corruption_fallbacks_and_refusal
                 dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::Off,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id: good_seed_id.clone(),
@@ -609,6 +612,7 @@ async fn daemon_enforces_warm_seed_trust_policy_corruption_fallbacks_and_refusal
                     dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                     toolchain: None,
                     target: None,
+                    backend: Default::default(),
                     compiler_cache: RustCompilerCacheMode::Off,
                     warm_seed: Some(Box::new(RustWarmSeedConfig {
                         seed_id: sid,
@@ -807,6 +811,7 @@ async fn daemon_supports_combined_compiler_cache_and_warm_seed_reporting() {
                 dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::ReadOnly,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id: seed_id.clone(),
@@ -905,6 +910,7 @@ async fn daemon_supports_combined_compiler_cache_and_warm_seed_reporting() {
                 dep_bundle_id: Some(dep.manifest.bundle_id.clone()),
                 toolchain: None,
                 target: None,
+                backend: Default::default(),
                 compiler_cache: RustCompilerCacheMode::ReadOnly,
                 warm_seed: Some(Box::new(RustWarmSeedConfig {
                     seed_id,

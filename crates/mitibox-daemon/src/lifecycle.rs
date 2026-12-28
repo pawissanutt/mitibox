@@ -1298,6 +1298,14 @@ impl LifecycleManager {
                     .with_operation_id(req.operation_id),
             );
         }
+        if req.rust.as_ref().is_some_and(|r| !r.backend.is_cargo())
+            && !rt_info.capabilities.supports(Capability::RustBuildBackendV1)
+        {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustBuildBackendV1,
+                "this runtime does not support Rust backend selection",
+            ).with_operation_id(req.operation_id));
+        }
         if req.profile == EnvironmentProfile::RustShell
             && req
                 .rust

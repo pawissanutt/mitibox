@@ -1861,6 +1861,7 @@ pub fn seed_rust_compiler_cache_in_podman(
             dep_bundle_id: Some(req.dep_bundle_id.clone()),
             toolchain: None,
             target: None,
+            backend: Default::default(),
             compiler_cache: mitibox_protocol::RustCompilerCacheMode::ReadOnly,
             warm_seed: None,
         },
