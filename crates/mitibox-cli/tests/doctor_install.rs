@@ -328,6 +328,9 @@ fn updates_can_be_rolled_back_and_restored() {
     fs::remove_file(lib.join("current")).unwrap();
     symlink(&one_dir, lib.join("current")).unwrap();
     symlink(&two_dir, lib.join("rolled-back-from")).unwrap();
+    let status = assert_success(&home.install(&two, &["--check"]));
+    let two_id = two_dir.file_name().unwrap().to_str().unwrap();
+    assert!(status.contains(&format!("previous={two_id}\n")), "{status}");
     assert_success(&home.install(&two, &["--rollback"]));
     assert_eq!(source_revision(&home), "two");
     assert_eq!(fs::read_link(lib.join("previous")).unwrap(), one_dir);
@@ -392,8 +395,23 @@ fn paths_the_daemon_would_refuse_are_reported() {
     let report = doctor(&["--socket", "bare.sock"]);
     assert_eq!(check(&report, "daemon")["code"], "socket_inaccessible");
 
-    // An empty storage directory still counts as never used.
-    fs::create_dir_all(home.path("home/.local/share/containers/storage")).unwrap();
+    // Left by a crashed daemon, with a lock file that can no longer be opened for writing.
+    let sockets = home.path("run/mitibox");
+    fs::remove_dir(sockets.join("mitiboxd.sock.lock")).unwrap();
+    drop(UnixListener::bind(sockets.join("mitiboxd.sock")).unwrap());
+    let daemon = check(&doctor(&[]), "daemon").clone();
+    assert_eq!(daemon["code"], "daemon_not_running");
+    assert_eq!(daemon["details"]["stale_socket"], true);
+    fs::write(sockets.join("mitiboxd.sock.lock"), "").unwrap();
+    fs::set_permissions(
+        sockets.join("mitiboxd.sock.lock"),
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    assert_eq!(check(&doctor(&[]), "daemon")["code"], "socket_inaccessible");
+
+    // A storage directory that Podman has not initialized still counts as never used.
+    fs::create_dir_all(home.path("home/.local/share/containers/storage/lost+found")).unwrap();
     assert_eq!(check(&doctor(&[]), "podman")["code"], "podman_never_used");
     assert!(!home.path("home/podman-was-run").exists());
 }

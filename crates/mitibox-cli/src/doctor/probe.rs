@@ -307,8 +307,7 @@ fn parse_podman_info(info: &Value) -> PodmanInfo {
 /// Even `podman info` creates storage on first use, so look for it before running Podman.
 fn podman_storage_exists() -> bool {
     podman_graph_root()
-        .and_then(|root| fs::read_dir(root).ok())
-        .is_some_and(|mut entries| entries.next().is_some())
+        .is_some_and(|root| root.join("libpod").is_dir() || root.join("storage.lock").is_file())
 }
 
 fn podman_graph_root() -> Option<PathBuf> {
@@ -592,16 +591,23 @@ async fn probe_socket(path: &Path) -> SocketState {
     let mut lock = path.as_os_str().to_os_string();
     lock.push(".lock");
     let lock_is_usable = match fs::symlink_metadata(&lock) {
-        Ok(m) => m.is_file() && m.uid() == euid(),
+        Ok(m) => {
+            m.is_file()
+                && m.uid() == euid()
+                && check_access(Path::new(&lock), libc::R_OK | libc::W_OK).is_ok()
+        }
         Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    let unusable_lock = || {
+        SocketState::Inaccessible(format!(
+            "{} is not a lock file you can use",
+            Path::new(&lock).display()
+        ))
     };
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if !lock_is_usable {
-                return SocketState::Inaccessible(format!(
-                    "{} is not a lock file you own",
-                    Path::new(&lock).display()
-                ));
+                return unusable_lock();
             }
             return absent(check_access(dir, libc::W_OK | libc::X_OK));
         }
@@ -612,7 +618,13 @@ async fn probe_socket(path: &Path) -> SocketState {
     }
     let pid = match UnixStream::connect(path) {
         Ok(stream) => peer_pid(&stream),
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return SocketState::Stale,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            return if lock_is_usable {
+                SocketState::Stale
+            } else {
+                unusable_lock()
+            }
+        }
         Err(e) => return SocketState::Inaccessible(e.to_string()),
     };
     let executable = pid

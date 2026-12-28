@@ -156,17 +156,27 @@ check() {
     echo "action=$action"
     echo "bundle=$ID"
     echo "current=$current"
-    echo "previous=$(link_target previous)"
+    previous="$(link_target previous)"
+    # An interrupted rollback is completed by the next change; report its outcome already.
+    interrupted="$(link_target rolled-back-from)"
+    [ -z "$interrupted" ] || [ "$interrupted" = "$current" ] || previous="$interrupted"
+    echo "previous=$previous"
     printf '%s\n' "$unmanaged" | sed -n 's/^\(..*\)$/unmanaged=\1/p'
     programs_on_path | sed 's/^/also_on_path=/'
 }
 
 # Also puts a damaged version back if its replacement did not arrive.
 discard_stage() {
-    if [ -e "$STAGE.damaged" ] && [ ! -e "$dest" ]; then
-        mv -T "$STAGE.damaged" "$dest"
+    if [ -e "$STAGE.damaged" ] && [ "$REPLACED" = no ]; then
+        if [ -e "$dest" ]; then
+            echo "error: $dest appeared during the repair; the earlier files are in $STAGE.damaged" >&2
+        else
+            mv -T "$STAGE.damaged" "$dest"
+        fi
+    else
+        rm -rf "$STAGE.damaged"
     fi
-    rm -rf "$STAGE" "$STAGE.damaged"
+    rm -rf "$STAGE"
 }
 
 install_bundle() {
@@ -180,6 +190,7 @@ Move them away, or choose another location with --prefix DIR."
     dest="$LIB/versions/$ID"
     if ! verify_tree "$dest"; then
         STAGE="$LIB/versions/.staging.$$"
+        REPLACED=no
         trap discard_stage EXIT
         trap 'exit 1' HUP INT TERM
         mkdir "$STAGE"
@@ -189,6 +200,7 @@ Move them away, or choose another location with --prefix DIR."
             mv -T "$dest" "$STAGE.damaged"
         fi
         mv -T "$STAGE" "$dest"
+        REPLACED=yes
     fi
     if [ "$current" != "$ID" ]; then
         # A damaged version is not worth going back to.
@@ -199,8 +211,9 @@ Move them away, or choose another location with --prefix DIR."
     fi
     mkdir -p "$BIN"
     for name in $PROGRAMS; do
-        # Correct links stay as they are, and ln refuses to replace a file that appeared meanwhile.
-        [ -L "$BIN/$name" ] || ln -sT "../lib/mitibox/current/bin/$name" "$BIN/$name"
+        # Correct links stay as they are, and ln refuses to replace anything that appeared meanwhile.
+        link="../lib/mitibox/current/bin/$name"
+        [ "$(readlink "$BIN/$name" || true)" = "$link" ] || ln -sT "$link" "$BIN/$name"
     done
     echo "Installed MitiBox $ID in $LIB"
     finish
@@ -226,7 +239,7 @@ finish() {
     if [ "$(command -v mitibox || true)" = "$BIN/mitibox" ]; then
         echo "Next: mitibox doctor"
     else
-        echo "Next: $BIN/mitibox doctor"
+        printf "Next: '%s' doctor\n" "$(printf %s "$BIN/mitibox" | sed "s/'/'\\\\''/g")"
     fi
 }
 

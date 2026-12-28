@@ -1143,7 +1143,7 @@ pub fn probe_fuse_mount_privately() -> Result<(), String> {
             io::Error::last_os_error()
         ));
     }
-    probe_fuse_mount(Path::new("/tmp"))
+    probe_fuse_mount(Path::new("/proc"))
 }
 
 /// Persisted process identity for a detached `mitibox-quotafs` helper so a restarted daemon can

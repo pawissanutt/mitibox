@@ -15,9 +15,22 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/mitibox-verify.XXXXXX")"
 DAEMON=
 mkdir -m 700 "$WORK/home" "$WORK/run"
 
+# Named explicitly, because a system-wide storage.conf could point rootless Podman elsewhere.
+STORAGE="$WORK/home/.local/share/containers/storage"
+cat >"$WORK/storage.conf" <<EOF
+[storage]
+driver = "overlay"
+graphroot = "$STORAGE"
+runroot = "$WORK/run/containers"
+EOF
+IN_HOME=(
+    env -i HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK/run" USER="${USER:-$(id -un)}"
+    CONTAINERS_STORAGE_CONF="$WORK/storage.conf"
+    PATH="$WORK/home/.local/bin:/usr/local/bin:/usr/bin:/bin"
+)
+
 in_home() {
-    env -i HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK/run" USER="${USER:-$(id -un)}" \
-        PATH="$WORK/home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+    "${IN_HOME[@]}" "$@"
 }
 
 stop_daemon() {
@@ -29,11 +42,10 @@ stop_daemon() {
 
 cleanup() {
     stop_daemon
-    local storage="$WORK/home/.local/share/containers/storage"
-    if [[ -d "$storage" ]]; then
+    if [[ -d "$STORAGE" ]]; then
         in_home podman rm -af >/dev/null 2>&1 || true
         in_home podman rmi -af >/dev/null 2>&1 || true
-        in_home podman unshare umount -l "$storage/overlay" 2>/dev/null || true
+        in_home podman unshare umount -l "$STORAGE/overlay" 2>/dev/null || true
     fi
     if [[ -f "$WORK/run/libpod/tmp/pause.pid" ]]; then
         kill "$(<"$WORK/run/libpod/tmp/pause.pid")" 2>/dev/null || true
@@ -97,7 +109,8 @@ expect ready_to_start start_daemon daemon_not_running
 }
 
 next_argv
-in_home "${ARGV[@]}" 2>"$WORK/daemon.log" &
+# Not through the function, so that $! is the daemon itself.
+"${IN_HOME[@]}" "${ARGV[@]}" 2>"$WORK/daemon.log" &
 DAEMON=$!
 for _ in $(seq 100); do
     [[ ! -S "$WORK/run/mitibox/mitiboxd.sock" ]] || break
