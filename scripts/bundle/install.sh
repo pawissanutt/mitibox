@@ -3,8 +3,8 @@
 # Needs only a POSIX shell, coreutils, grep, sed and flock. Never uses root, the network or Podman, never starts or
 # stops a daemon, and never touches the state directory. See INSTALL.md.
 set -eu
-# The daemon manager rejects group- or world-writable installation directories.
-umask 022
+# Forbid group and other writes without relaxing a more private umask.
+umask go-w
 
 usage() {
     cat <<'EOF'
