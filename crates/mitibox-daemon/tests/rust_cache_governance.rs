@@ -232,6 +232,7 @@ fn write_fake_seed(
     let bs_sha = bs.canonical_sha256();
     let manifest = RustWarmSeedManifest {
         forge: None,
+        forge_target: None,
         schema_version,
         seed_id: seed_id.clone(),
         project_id: project_id.clone(),

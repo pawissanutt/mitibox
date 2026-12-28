@@ -153,6 +153,8 @@ pub(crate) fn restore(
         return Err(err);
     }
     Ok(RustWarmSeedReport {
+        restore_us: None,
+        incremental: None,
         seed_id: manifest.seed_id.clone(),
         schema_version: manifest.schema_version,
         outcome: RustWarmSeedOutcome::Cloned,

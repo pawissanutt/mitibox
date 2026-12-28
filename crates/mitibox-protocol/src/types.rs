@@ -192,6 +192,8 @@ fn is_forbidden_build_env_key(key: &str) -> bool {
         "TMPDIR",
         "CARGO_HOME",
         "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
+        "CARGO_INCREMENTAL",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
         "CARGO_NET_OFFLINE",
@@ -234,6 +236,9 @@ fn is_forbidden_build_env_key(key: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RustWarmBuildSettings {
+    /// None leaves the profile in control; an explicit value sets CARGO_INCREMENTAL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<bool>,
     pub cargo_profile: String,
     pub target: String,
     #[serde(default)]
@@ -253,6 +258,7 @@ pub struct RustWarmBuildSettings {
 impl RustWarmBuildSettings {
     pub fn default_for_target(target: impl Into<String>) -> Self {
         Self {
+            incremental: None,
             cargo_profile: "dev".to_string(),
             target: target.into(),
             features: Vec::new(),
@@ -283,6 +289,7 @@ impl RustWarmBuildSettings {
             self.cargo_args.clone()
         };
         Self {
+            incremental: self.incremental,
             cargo_profile: self.cargo_profile.clone(),
             target: self.target.clone(),
             features,
@@ -374,7 +381,18 @@ impl RustWarmBuildSettings {
                     ),
                 });
             }
-            for arg in &self.cargo_args {
+            for (index, arg) in self.cargo_args.iter().enumerate() {
+                let target = if arg == "--target" {
+                    Some(self.cargo_args.get(index + 1).map_or("", String::as_str))
+                } else {
+                    arg.strip_prefix("--target=")
+                };
+                if target.is_some_and(|value| value != self.target) {
+                    return Err(ValidationError::OutOfBounds {
+                        field: "warm_seed.build_settings.cargo_args",
+                        reason: "Cargo --target must match the pinned target".into(),
+                    });
+                }
                 if arg.is_empty() || arg.len() > 256 || arg.bytes().any(|b| b.is_ascii_control()) {
                     return Err(ValidationError::OutOfBounds {
                         field: "warm_seed.build_settings.cargo_args",
@@ -492,6 +510,11 @@ impl RustWarmSeedConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RustWarmSeedReport {
+    /// Time spent validating and materializing the selected seed or cold fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<bool>,
     pub seed_id: RustWarmSeedId,
     pub schema_version: u32,
     pub outcome: RustWarmSeedOutcome,
@@ -591,14 +614,21 @@ impl RustEnvironmentConfig {
         }
         if let Some(ref ws) = self.warm_seed {
             ws.validate()?;
+            if self.compiler_cache.is_enabled()
+                && ws.build_settings.as_ref().and_then(|s| s.incremental) == Some(true)
+            {
+                return Err(ValidationError::OutOfBounds {
+                    field: "rust.compiler_cache",
+                    reason: "The mediated compiler cache requires incremental compilation off".into(),
+                });
+            }
             if !self.backend.is_cargo()
                 && (self.backend != RustBuildBackend::Forge
-                    || ws.require_cow_mechanism.is_some()
                     || ws.build_settings.as_ref().is_some_and(|s| !s.build_env.is_empty()))
             {
                 return Err(ValidationError::OutOfBounds {
                     field: "rust.warm_seed",
-                    reason: "Forge store reuse requires forge without CoW or build environment overrides".into(),
+                    reason: "Forge seeds require forge without build environment overrides".into(),
                 });
             }
         }
@@ -1653,7 +1683,13 @@ mod tests {
         settings2.features = vec!["alpha".to_string(), "beta".to_string()];
         assert_eq!(settings.canonical_sha256(), settings2.canonical_sha256());
 
+        settings2.incremental = Some(true);
+        assert_ne!(settings.canonical_sha256(), settings2.canonical_sha256());
+        settings.incremental = Some(false);
+        assert_ne!(settings.canonical_sha256(), settings2.canonical_sha256());
+
         for bad_key in [
+            "CARGO_INCREMENTAL",
             "HOME",
             "PATH",
             "RUSTFLAGS",
@@ -1678,7 +1714,7 @@ mod tests {
             assert!(s.validate().is_err(), "expected env key '{bad_key}' to be rejected");
         }
 
-        for bad_arg in ["--target-dir", "--target-dir=/tmp/x", "--manifest-path", "--config=a", "-Zunstable-options", "--offline=false"] {
+        for bad_arg in ["--target", "--target=wasm32-unknown-unknown", "--target-dir", "--target-dir=/tmp/x", "--manifest-path", "--config=a", "-Zunstable-options", "--offline=false"] {
             let mut s = RustWarmBuildSettings::default_for_target("x86_64-unknown-linux-gnu");
             s.cargo_args = vec!["build".to_string(), bad_arg.to_string()];
             assert!(s.validate().is_err(), "expected cargo arg '{bad_arg}' to be rejected");

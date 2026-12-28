@@ -509,6 +509,16 @@ impl Request {
             Self::CreateDevelopmentEnvironment(req) => &req.create,
             _ => return Ok(()),
         };
+        if negotiated.minor < 3 && create.rust.as_ref()
+            .and_then(|r| r.warm_seed.as_ref())
+            .and_then(|ws| ws.build_settings.as_ref())
+            .and_then(|s| s.incremental).is_some()
+        {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustWarmSeedV1,
+                "explicit incremental settings require protocol version 1.3 or later",
+            ).with_operation_id(create.operation_id.clone()));
+        }
         let capability = Capability::RustBuildBackendV1;
         if !capability.is_defined_in(negotiated)
             && create.rust.as_ref().is_some_and(|r| !r.backend.is_cargo())
@@ -675,6 +685,15 @@ mod tests {
             req.rust.as_mut().unwrap().compiler_cache = crate::RustCompilerCacheMode::ReadOnly;
             assert!(req.validate(4).is_err());
         }
+
+        let mut incremental = rust_json;
+        incremental["rust"]["warm_seed"] = serde_json::json!({
+            "seed_id": "rseed_0123456789abcdef",
+            "build_settings": {"cargo_profile": "dev", "target": "x86_64-unknown-linux-gnu", "incremental": true}
+        });
+        let request = Request::CreateEnvironment(serde_json::from_value(incremental).unwrap());
+        assert!(request.check_backend_version(ProtocolVersion::new(1, 2)).is_err());
+        assert!(request.check_backend_version(ProtocolVersion::new(1, 3)).is_ok());
 
         // Invalid toolchain string fails validation.
         let mut bad_tc = rust_ok;

@@ -1547,6 +1547,12 @@ async fn dispatch_request(
     if !Capability::TrustedDevelopmentV1.is_defined_in(negotiated) {
         detail.development = None;
     }
+    if negotiated.minor < 3 {
+        if let Some(seed) = detail.rust.as_mut().and_then(|r| r.warm_seed.as_mut()) {
+            seed.restore_us = None;
+            seed.incremental = None;
+        }
+    }
     if !Capability::RustBuildBackendV1.is_defined_in(negotiated) {
         if let Some(rust) = &mut detail.rust {
             rust.backend = None;

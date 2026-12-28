@@ -1,11 +1,41 @@
-# Trusted Warm Cargo Seeds & Copy-on-Write Environments
+# Warm Cargo and Forge targets
 
-MitiBox supports **opt-in** versioned, immutable trusted warm Cargo build seeds (`rust_warm_seed_v1`)
+MitiBox supports **opt-in** versioned, immutable target seeds (`rust_warm_seed_v1`)
 on top of the offline Rust profile (`rust_offline_deps_v1`). A small edit on top of a pinned base
 build reuses Cargo fingerprints and compiled artifacts in a **private** copy-on-write environment
 without sharing writable targets between candidates or weakening Cargo correctness checks.
 
 Default `node_shell` and `rust_shell` (without `warm_seed`) behavior is unchanged.
+
+## Prepare one target and use it for independent edits
+
+Start with a clean, locked base and its [offline dependency bundle](rust-offline-deps.md). Use the same private `STATE`, digest-pinned `RUST_PINNED` image and project as the daemon. For Forge, [prepare the pinned tools](rust-forge.md) first. Allow `demo-app` with `mitiboxd --rust-allow-project demo-app --rust-trust-boundary local-trusted --trusted-dev-project demo-app`. Only authorize trusted sources. Plain Cargo also works without the trusted development profile.
+
+Set `BACKEND=forge` or `BACKEND=cargo`. This one host command builds or finds a compatible target. The producer uses the selected compiler, not the mediated compiler cache.
+
+```sh
+mitibox rust seed build --source "$BASE" --project demo-app \
+  --state-dir "$STATE" --image "$RUST_PINNED" --dep-bundle "$BUNDLE" \
+  --rust-backend "$BACKEND" --incremental on --json
+```
+
+Copy `manifest.seed_id` to `SEED` and `manifest.base_snapshot_digest` to `BASE_DIGEST`. Use a clean export for `EDIT` without `.git`, `target` or local Cargo configuration. Run this once per candidate:
+
+```sh
+mitibox env create --profile rust-shell --from-dir "$EDIT" \
+  --project demo-app --trusted-dev-project demo-app --rust-bundle "$BUNDLE" \
+  --rust-backend "$BACKEND" --rust-target x86_64-unknown-linux-gnu \
+  --rust-warm-seed "$SEED" --rust-base-digest "$BASE_DIGEST" \
+  --rust-incremental on --rust-warm-seed-mode require
+mitibox env start "$ENV_ID"
+mitibox env inspect "$ENV_ID" --json
+```
+
+Use the returned environment ID for `ENV_ID`. In the guest, run `cargo build --offline --locked`. If you selected a custom profile, features, target or Cargo arguments, supply the same settings at creation and on the guest command. MitiBox sets `RUSTFLAGS` and the incremental override in the guest. Set both incremental options to `off` to disable incremental compilation, or omit both to use the Cargo profile. The mediated Cargo cache sets `CARGO_INCREMENTAL=0` and rejects explicit `on`. Neither Forge path supports a second compiler wrapper or build environment overrides.
+
+`rust.backend` identifies the compiler. `rust.warm_seed` gives the ID, outcome, CoW mechanism, diff counts, incremental override, `restore_us` and `clone_initial_allocated_bytes`. Restore covers seed validation and materialization, not image probes or the guest build. The initial delta counts allocated file blocks, not unique physical extents on reflink filesystems. `cloned` is a storage hit, not a compiler hit. `require` refuses an unavailable seed. `fallback-to-private` reports `fallback_reason` and starts with an empty target on an ordinary miss. A wrong backend, denied trust or corruption always fails. `--forge-store` still produces a [unit store](rust-forge.md#prewarm-and-reuse-compiled-units), not a warm target.
+
+On trusted first start, the daemon can reuse one creation's verification of the seed, dependencies and Forge tools. It records local ext4, XFS or Btrfs directory watches before the audit and compares every entry's identity, mode, size and timestamps at start. Changes, watch overflow, symlinks, unsupported filesystems, limits, daemon restart or resume force full verification. The daemon still checks the private lockfile, profile marker, image, toolchain and grants. The index lives only in memory and covers at most 4,096 directories, 65,536 entries and 8 MiB of paths.
 
 ---
 
@@ -93,8 +123,10 @@ Compatibility matrix evaluated by `verify_rust_warm_seed_for_clone`:
 | `expected_base_snapshot_digest` or `expected_base_revision` mismatch | `base_mismatch` | Safe empty private target | Refuse |
 | `Cargo.lock` changed | `lockfile_mismatch` | Safe empty private target | Refuse |
 | Image digest, toolchain, rustc commit/release, cargo version, or target mismatch | `toolchain_or_image_mismatch` | Safe empty private target | Refuse |
-| Build settings mismatch (`cargo_profile`, `target`, `features`, `rustflags`, `cargo_args`, `build_env`) | `build_settings_mismatch` | Safe empty private target | Refuse |
-| Snapshot dropped `Cargo.toml` or altered/added `.cargo/config*` or `rust-toolchain*` | `toolchain_or_build_config_changed` | Safe empty private target | Refuse |
+| Cargo target requested as Forge or vice versa | `seed_backend_mismatch` | **Hard refuse** | **Hard refuse** |
+| Incompatible Forge pins | `forge_backend_mismatch` | Safe empty private target | Refuse |
+| Build settings mismatch (`incremental`, `cargo_profile`, `target`, `features`, `rustflags`, `cargo_args`, `build_env`) | `build_settings_mismatch` | Safe empty private target | Refuse |
+| Changed `Cargo.toml`, `.cargo/config*` or `rust-toolchain*` (including workspace members on new seeds) | `toolchain_or_build_config_changed` | Safe empty private target | Refuse |
 | CoW unsupported on backing FS or requested mechanism unavailable | `cow_storage_unsupported` | Safe empty private target | Refuse |
 
 ---
@@ -162,7 +194,9 @@ mitibox env create \
   --rust-warm-seed rseed_... \
   --rust-warm-seed-mode fallback-to-private
 
-# Focused tests (fake runtime vs live rootless Podman)
+# Focused tests. Live checks require both local profile images and matching host Rust.
 cargo test -p mitibox-daemon --test rust_warm_seeds
-cargo test -p mitibox-runtime --test rust_warm_seed_podman_integration -- --ignored --test-threads=1 --nocapture
+cargo test -p mitibox-runtime --test rust_warm_seed_podman_integration -- --ignored --skip forge_target --test-threads=1 --nocapture
+MITIBOX_TEST_FORGE_BIN="$FORGE_BIN" MITIBOX_TEST_FORGE_PLUGIN="$FORGE_BACKEND" \
+  cargo test -p mitibox-runtime --test rust_warm_seed_podman_integration forge_target -- --ignored --test-threads=1 --nocapture
 ```

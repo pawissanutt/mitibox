@@ -1,7 +1,7 @@
 # Bounded Rust Cache Storage, Governance & Recovery (`rust_cache_management_v1`)
 
 MitiBox bounds and governs all three opt-in Rust cache stores under a single storage manager
-(`RustCacheStoreManager`) so shared dependency bundles, compiler results, and warm Cargo seeds
+(`RustCacheStoreManager`) so shared dependency bundles, compiler results, and warm Cargo and Forge seeds
 remain bounded without weakening environment isolation, breaking active builds, or deleting
 private source or retained environment data.
 
@@ -19,9 +19,9 @@ from private source trees, `<state_dir>/envs/`, `<state_dir>/snapshots/`, and `<
 | :--- | :--- | :---: | :--- |
 | `dependencies` | `rust-deps/bundles/<rdep_...>` | `1` | Host-trusted preparation only (`0500`/`0400` immutable vendored sources); mounted `ro=true` inside guests; verified by `project_id`, `trust_boundary`, `image_digest`, `toolchain`, `Cargo.lock`, and `tree_sha256`. |
 | `compiler_cache` | `rust-cache/namespaces/<ns_id>` | `1` | Host-trusted producer writes only (`MediatorRole::TrustedProducer`); guests receive consumer-only `ro=true` socket access; every manifest and action authenticated by host-only `0400` HMAC-SHA256 key and artifact SHA-256. |
-| `warm_seeds` | `rust-warm-seeds/seeds/<rseed_...>` | `1` | Host-trusted clean build publication only (`trusted_origin && clean_environment && build_succeeded`); outer `0500`/`0400` immutable payload cloned privately via CoW (never writable hard links); full `tree_sha256` verified before clone/start. |
+| `warm_seeds` | `rust-warm-seeds/seeds/<rseed_...>` | `1` | Host-trusted clean build publication only (`trusted_origin && clean_environment && build_succeeded`); outer `0500`/`0400` immutable payload cloned privately via CoW (never writable hard links); full tree verified before cloning. [Trusted first start](rust-warm-seeds.md) can reuse that verification only for unchanged inputs. |
 
-[Forge unit seeds](rust-forge.md#prewarm-and-reuse-compiled-units) use the same `warm_seeds` budgets, active copy leases and cleanup modes. They need no retained pin after copying: cleanup can reclaim or repair a seed while private copies remain in use. Unlike Cargo seeds, they contain no source tree or writable target. Each verified `payload/data/forge-store` is charged once to the shared budget, including the manifest in the entry total. Every environment gets a full private copy charged to its own disk quota. No blocks are credited as shared between copies, even on reflink-capable filesystems.
+[Forge unit seeds](rust-forge.md#prewarm-and-reuse-compiled-units) use the same `warm_seeds` budgets, active copy leases and cleanup modes. They need no retained pin after copying: cleanup can reclaim or repair a seed while private copies remain in use. Unlike Cargo and Forge target seeds, they contain no source tree or writable target. Each verified `payload/data/forge-store` is charged once to the shared budget, including the manifest in the entry total. Every environment gets a full private copy charged to its own disk quota. No blocks are credited as shared between copies, even on reflink-capable filesystems.
 
 Governance metadata lives in `<state_dir>/rust-cache-meta/` (`0700`, never exposed over the wire):
 - `governance.lock` (`0600`): exclusive `flock` serializing budget reservations, cleanup, reconciliation, and telemetry updates.
@@ -54,7 +54,7 @@ hide real disk pressure.
 | Backing filesystem | Shared-block accounting & storage pressure behavior |
 | :--- | :--- |
 | **`ext4`** (overlayfs `userxattr` + overlay-aware `mitibox-quotafs`) | **Dependency bundles**: immutable vendored files are counted once in `dependencies` (mounted `ro=true` across any number of environments with zero duplication). **Compiler cache**: content-addressed blobs under `namespaces/<ns_id>/blobs/` are scanned once per namespace (never multiplied per action referencing the same blob) and **include orphan blobs** so unreferenced artifacts cannot hide disk usage. **Warm seeds**: read-only `lowerdir` blocks are charged **once** to the `warm_seeds` cache budget regardless of how many clones mount that seed; per-clone copy-up deltas and whiteouts live in each environment's private `upperdir` and are charged separately to that environment's `writable_disk_mib` by `mitibox-quotafs`. |
-| **`btrfs` / `xfs` / `bcachefs`** (`FICLONE` reflink capable) | Logical and allocated bytes inside each cache store are deduplicated by `(st_dev, st_ino)`, and compiler cache blobs are counted once per namespace including orphan blobs. When a warm seed is cloned via `ioctl(FICLONE)`, the clone receives private inodes that share physical extents with the seed until copy-on-write mutation. Because unlinking a seed on a reflink filesystem does **not** free shared extents until every clone referencing them is deleted, every running or retained CoW environment pins its Cargo seed until `DeleteEnvironment` — preventing both hidden space retention and premature deletion. |
+| **`btrfs` / `xfs` / `bcachefs`** (`FICLONE` reflink capable) | Logical and allocated bytes inside each cache store are deduplicated by `(st_dev, st_ino)`, and compiler cache blobs are counted once per namespace including orphan blobs. When a warm seed is cloned via `ioctl(FICLONE)`, the clone receives private inodes that share physical extents with the seed until copy-on-write mutation. Because unlinking a seed on a reflink filesystem does **not** free shared extents until every clone referencing them is deleted, every running or retained CoW environment pins its target seed until `DeleteEnvironment` — preventing both hidden space retention and premature deletion. |
 | **Other POSIX filesystems** | Deduplicates `(st_dev, st_ino)` for `st_size` and `st_blocks * 512`, counts compiler cache blobs once per namespace including orphan blobs, charges shared stores to the cache budgets, and charges private environment writes to `writable_disk_mib`. |
 
 ---

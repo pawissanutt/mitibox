@@ -72,13 +72,14 @@ use crate::rust_deps::{
 };
 use crate::rust_warm_seed::{
     apply_snapshot_diff_to_workspace, cloned_warm_seed_report, fallback_warm_seed_report,
-    read_overlay_file, verify_rust_warm_seed_for_clone, verify_rust_warm_seed_integrity,
+    read_overlay_file, verify_rust_warm_seed_for_clone,
     OverlayStagingPlan, WarmSeedValidationOutcome, WorkspaceDiffStats,
 };
 use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind, SnapshotIndex};
 use mitibox_protocol::{DevelopmentMode, DevelopmentReport, ProjectId};
 
 mod enforcement;
+mod verified_inputs;
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -250,6 +251,8 @@ pub struct RustContainerMounts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WarmSeedEnvStorage {
     seed_id: RustWarmSeedId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_sha256: Option<SnapshotDigest>,
     mechanism: CowMechanism,
     build_settings: RustWarmBuildSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1467,6 +1470,7 @@ pub struct PodmanRuntime {
     standalone_instance_id: RuntimeInstanceId,
     state: Mutex<PodmanState>,
     snapshot_index: SnapshotIndex,
+    verified_inputs: Mutex<Option<verified_inputs::Receipt>>,
 }
 
 fn load_persisted_snapshots(
@@ -1528,6 +1532,7 @@ impl PodmanRuntime {
             preflight,
             standalone_instance_id: RuntimeInstanceId::generate(),
             snapshot_index: SnapshotIndex::default(),
+            verified_inputs: Mutex::new(None),
             state: Mutex::new(PodmanState {
                 next_seq: 0,
                 snapshots,
@@ -2375,7 +2380,7 @@ impl RuntimeAdapter for PodmanRuntime {
                 rust_cfg.validate()?;
                 if !rust_cfg.backend.is_cargo() && rust_cfg.warm_seed.is_some() && !trusted {
                     return Err(ApiError::new(ErrorCode::Conflict,
-                        "Forge store reuse requires an approved trusted development project")
+                        "Forge seeds require an approved trusted development project")
                         .with_detail("reason", "trusted_project_required"));
                 }
                 if rust_cfg.compiler_cache.is_enabled() {
@@ -2503,6 +2508,13 @@ impl RuntimeAdapter for PodmanRuntime {
                     )?),
                     None => None,
                 };
+                let inputs = if trusted {
+                    rust_profile.policy.authorize(&rust_cfg.project_id, &rust_cfg.trust_boundary)?;
+                    verified_inputs::Inputs::begin(&self.config.state_dir, rust_cfg,
+                        &self.preflight.cow_capabilities.filesystem_type)
+                } else {
+                    None
+                };
                 let verified = verify_rust_dep_bundle(
                     &self.config.state_dir,
                     &rust_profile.policy,
@@ -2532,13 +2544,17 @@ impl RuntimeAdapter for PodmanRuntime {
 
                 let mut warm_seed_storage: Option<WarmSeedEnvStorage> = None;
                 if let Some(ref ws_cfg) = rust_cfg.warm_seed {
+                    let restoring = Instant::now();
+                    // Without a target override the dependency bundle selects the target.
+                    let mut selected = rust_cfg.clone();
+                    selected.target = Some(tc.target.clone());
                     match verify_rust_warm_seed_for_clone(
                         &self.config.state_dir,
                         &rust_profile.policy,
                         rust_profile.image.digest(),
                         &rust_profile.toolchain,
                         &self.preflight.cow_capabilities,
-                        rust_cfg,
+                        &selected,
                         validated_snap,
                         &archive_bytes,
                         lock_str,
@@ -2598,6 +2614,7 @@ impl RuntimeAdapter for PodmanRuntime {
                                         expected_snapshot_digest: snapshot.digest.clone(),
                                         snapshot_limits: self.config.limits.snapshot.clone(),
                                         seed_manifest_path: verified_seed.seed_dir.join("seed.manifest.json"),
+                                        expected_manifest_digest: verified_seed.manifest.digest(),
                                     };
                                     let plan_bytes = serde_json::to_vec(&plan).map_err(|e| {
                                         ApiError::new(
@@ -2702,6 +2719,7 @@ impl RuntimeAdapter for PodmanRuntime {
                             status.warm_seed = Some(report);
                             warm_seed_storage = Some(WarmSeedEnvStorage {
                                 seed_id: verified_seed.manifest.seed_id,
+                                tree_sha256: Some(verified_seed.manifest.tree_sha256),
                                 mechanism: verified_seed.cow_mechanism,
                                 build_settings: verified_seed.manifest.build_settings,
                                 overlay_spec_file,
@@ -2727,6 +2745,14 @@ impl RuntimeAdapter for PodmanRuntime {
                             ));
                         }
                     }
+                    if let Some(report) = &mut status.warm_seed {
+                        report.restore_us = Some(restoring.elapsed().as_micros() as u64);
+                        report.incremental = if rust_cfg.compiler_cache.is_enabled() {
+                            Some(false)
+                        } else {
+                            ws_cfg.build_settings.as_ref().and_then(|s| s.incremental)
+                        };
+                    }
                 } else {
                     checked.extract(&backing.join("project"))?;
                 }
@@ -2744,6 +2770,13 @@ impl RuntimeAdapter for PodmanRuntime {
                     )
                 })?;
                 write_atomic_private(&staging_dir.join(PROFILE_MARKER_FILE), &profile_bytes)?;
+                if let Some(inputs) = inputs.filter(|_| profile_marker.warm_seed_storage.is_some()) {
+                    *self.verified_inputs.lock().expect("verified inputs") = Some(verified_inputs::Receipt {
+                        env: ownership.env_id.clone(),
+                        marker: SnapshotDigest::from_bytes(&profile_bytes),
+                        inputs,
+                    });
+                }
                 rust_status = Some(status);
             } else {
                 checked.extract(&backing.join("project"))?;
@@ -3063,20 +3096,23 @@ impl RuntimeAdapter for PodmanRuntime {
                     rust_cfg.validate().map_err(|e| StartContainerError::FailedCleanedUp(e.into()))?;
                     if !rust_cfg.backend.is_cargo() && rust_cfg.warm_seed.is_some() && !trusted {
                         return Err(StartContainerError::FailedCleanedUp(ApiError::new(
-                            ErrorCode::Conflict, "Forge store reuse requires an approved trusted development project",
+                            ErrorCode::Conflict, "Forge seeds require an approved trusted development project",
                         )));
                     }
-                    if !rust_cfg.backend.is_cargo() && marker.warm_seed_storage.is_some() {
+                    let unchanged = trusted && self.take_receipt(ownership, &bytes);
+                    let saved = marker.rust_status.as_ref();
+                    if saved.and_then(|s| s.warm_seed.as_ref()).and_then(|s| s.cow_mechanism)
+                        != marker.warm_seed_storage.as_ref().map(|ws| ws.mechanism)
+                    {
                         return Err(StartContainerError::FailedCleanedUp(ApiError::new(
-                            ErrorCode::Conflict, "Forge cannot use a Cargo warm seed",
+                            ErrorCode::Conflict, "warm target storage changed since creation",
                         )));
                     }
                     let (build_rustflags, build_env, overlay_spec_opt, lock_bytes_res) =
                         if let Some(ref ws) = marker.warm_seed_storage {
                             let (seed_dir, seed_manifest) =
-                                match verify_rust_warm_seed_integrity(
-                                    &self.config.state_dir,
-                                    &ws.seed_id,
+                                match crate::rust_warm_seed::check_seed(
+                                    &self.config.state_dir, &ws.seed_id, unchanged,
                                 ) {
                                     Ok(v) => v,
                                     Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
@@ -3087,7 +3123,18 @@ impl RuntimeAdapter for PodmanRuntime {
                             {
                                 return Err(StartContainerError::FailedCleanedUp(e));
                             }
-                            if seed_manifest.forge.is_some() || seed_manifest.project_id != rust_cfg.project_id
+                            if seed_manifest.forge.is_some()
+                                || seed_manifest.forge_target.is_none() != rust_cfg.backend.is_cargo()
+                                || seed_manifest.forge_target.as_deref().is_some_and(|pins| {
+                                    Some(pins) != saved.and_then(|s| s.backend.as_deref())
+                                })
+                            {
+                                return Err(StartContainerError::FailedCleanedUp(
+                                    ApiError::new(ErrorCode::Conflict, "warm seed backend changed since creation")
+                                        .with_detail("reason", "seed_backend_mismatch"),
+                                ));
+                            }
+                            if seed_manifest.project_id != rust_cfg.project_id
                                 || seed_manifest.trust_boundary != rust_cfg.trust_boundary
                             {
                                 return Err(StartContainerError::FailedCleanedUp(
@@ -3098,11 +3145,12 @@ impl RuntimeAdapter for PodmanRuntime {
                                     .with_detail("reason", "project_or_trust_boundary_denied"),
                                 ));
                             }
-                            if requested && (seed_manifest.image_digest != rust_profile.image.digest()
+                            if seed_manifest.image_digest != rust_profile.image.digest()
                                 || rust_profile.toolchain.to_record(Some(&seed_manifest.toolchain.target)).as_ref().ok() != Some(&seed_manifest.toolchain)
                                 || Some(&seed_manifest.dep_bundle_id) != rust_cfg.dep_bundle_id.as_ref()
+                                || ws.tree_sha256.as_ref().is_some_and(|digest| *digest != seed_manifest.tree_sha256)
                                 || seed_manifest.build_settings != ws.build_settings
-                                || rust_cfg.warm_seed.as_ref().map(|s| &s.seed_id) != Some(&ws.seed_id))
+                                || rust_cfg.warm_seed.as_ref().map(|s| &s.seed_id) != Some(&ws.seed_id)
                             {
                                 return Err(StartContainerError::FailedCleanedUp(ApiError::new(
                                     ErrorCode::Conflict, "warm seed inputs changed since creation",
@@ -3125,20 +3173,21 @@ impl RuntimeAdapter for PodmanRuntime {
                             };
                             (
                                 ws.build_settings.rustflags.clone(),
-                                ws.build_settings.build_env.clone(),
+                                crate::rust_warm_seed::build_env(&ws.build_settings),
                                 spec_path,
                                 lock_res,
                             )
                         } else {
-                            // A Forge copy is self-contained. Apply requested flags even on a
-                            // cold fallback; never remount or recopy the seed on resume.
-                            let flags = rust_cfg.warm_seed.as_ref()
-                                .filter(|_| !rust_cfg.backend.is_cargo())
-                                .and_then(|ws| ws.build_settings.as_ref())
-                                .and_then(|s| s.rustflags.clone());
+                            // A cold fallback changes storage, not compiler flags or incremental mode.
+                            // Do not import a rejected seed's build environment.
+                            let settings = rust_cfg.warm_seed.as_ref().and_then(|ws| ws.build_settings.as_ref());
+                            let mut env = BTreeMap::new();
+                            if let Some(enabled) = settings.and_then(|s| s.incremental) {
+                                env.insert("CARGO_INCREMENTAL".into(), u8::from(enabled).to_string());
+                            }
                             (
-                                flags,
-                                BTreeMap::new(),
+                                settings.and_then(|s| s.rustflags.clone()),
+                                env,
                                 None,
                                 read_file_nofollow(&backing_dir.join("project").join("Cargo.lock")),
                             )
@@ -3165,13 +3214,14 @@ impl RuntimeAdapter for PodmanRuntime {
                             )));
                         }
                     };
-                    let verified = match verify_rust_dep_bundle(
+                    let verified = match crate::rust_deps::check_rust_dep_bundle(
                         &self.config.state_dir,
                         &rust_profile.policy,
                         rust_profile.image.digest(),
                         &rust_profile.toolchain,
                         rust_cfg,
                         lock_str,
+                        unchanged,
                     ) {
                         Ok(v) => v,
                         Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
@@ -3198,10 +3248,15 @@ impl RuntimeAdapter for PodmanRuntime {
                     }
                     let tc = rust_profile.toolchain.to_record(Some(&verified.manifest.toolchain.target))
                         .map_err(StartContainerError::FailedCleanedUp)?;
-                    let forge_dir = crate::rust_forge::resume(
-                        &self.config.state_dir, rust_cfg.backend, &tc,
-                        marker.rust_status.as_ref().and_then(|s| s.backend.as_deref()),
-                    ).map_err(StartContainerError::FailedCleanedUp)?;
+                    let backend = saved.and_then(|s| s.backend.as_deref());
+                    let forge_dir = if unchanged && !rust_cfg.backend.is_cargo()
+                        && backend == Some(&crate::rust_forge::pinned_report())
+                    {
+                        Some(self.config.state_dir.join("rust-forge"))
+                    } else {
+                        crate::rust_forge::resume(&self.config.state_dir, rust_cfg.backend, &tc, backend)
+                            .map_err(StartContainerError::FailedCleanedUp)?
+                    };
                     let cache_sock_dir = if rust_cfg.compiler_cache.is_enabled() {
                         let backend = match rust_profile.cache_backend.as_ref() {
                             Some(b) if rust_profile.compiler_cache_enabled => b.clone(),

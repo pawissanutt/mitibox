@@ -23,6 +23,9 @@ use mitibox_runtime::{
 };
 use sha2::{Digest, Sha256};
 
+#[path = "rust_warm_seed_podman_integration/forge_target.rs"]
+mod forge_target;
+
 fn resolve_image_pinned(env_var: &str, tag: &str) -> PinnedImageRef {
     if let Ok(raw) = std::env::var(env_var) {
         if !raw.is_empty() {

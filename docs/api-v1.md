@@ -1,6 +1,6 @@
-# MitiBox Local API Specification (v1.2)
+# MitiBox Local API Specification (v1.3)
 
-Status: **v1.2 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
+Status: **v1.3 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
 
 This document defines the versioned local Unix-socket API, wire framing, opaque identifier model, bounded snapshot import format, runtime adapter boundary, and downstream client pinning rules for MitiBox.
 
@@ -70,7 +70,7 @@ Every message on the Unix socket uses a fixed 9-byte big-endian binary header fo
 The very first frame sent by a client after connecting MUST be `ControlJson` carrying `Request::Hello`. Any other method or frame type before handshake fails with `invalid_request` / `malformed_frame` and closes the connection. Handshakes must complete within the daemon's handshake timeout (default 5s).
 
 ### 3.2 Version Negotiation (`major.minor`)
-- Current protocol version: **`1.2`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 2`, `MIN_SUPPORTED_MINOR = 0`).
+- Current protocol version: **`1.3`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 3`, `MIN_SUPPORTED_MINOR = 0`).
 - `major` MUST match exactly. A client sending `0.x` or `2.x` receives `ErrorCode::ProtocolVersionMismatch` with `client_version`, `server_version`, and `server_min_version` in `error.details`, and the connection closes.
 - Within matching `major`, `negotiated_minor = min(client.minor, server.minor)` provided `client.minor >= server_min_minor`.
 
@@ -83,7 +83,7 @@ Capabilities are enumerated in `Capability`:
 - `stream_cancellation_v1` — explicit cancellation of in-flight operations and streams
 - `rust_offline_deps_v1` — opt-in offline Rust profile with pinned toolchain and immutable vendored Cargo dependencies
 - `rust_compiler_cache_v1` — opt-in host-mediated read-only Rust compiler result cache for fresh private targets
-- `rust_warm_seed_v1` — opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write (additive optional `warm_seed` fields on `RustEnvironmentConfig` and `RustEnvironmentStatus`; omitted when unset)
+- `rust_warm_seed_v1` — opt-in trusted Cargo and Forge targets cloned via copy-on-write (additive optional `warm_seed` fields on `RustEnvironmentConfig` and `RustEnvironmentStatus`; omitted when unset)
 - `rust_cache_management_v1` — opt-in unified Rust cache governance exposing allocated vs logical storage status, limits, reuse/fallback metrics, active pins, and safe bounded cleanup across `dependencies`, `compiler_cache`, and `warm_seeds`
 - `trusted_development_v1` — explicit per-project trusted startup on rootless Podman (protocol 1.1)
 - `rust_build_backend_v1` — Rust backend selection (protocol 1.2). This means the runtime understands the option, not that Forge is installed.
@@ -98,7 +98,9 @@ Capabilities are enumerated in `Capability`:
 
 For `rust_shell`, both creation methods accept `rust.backend`: `cargo` (default, omitted on serialization), `forge` (required), or `forge_or_cargo` (permit LLVM fallback at creation). Neither Forge option accepts a mediated compiler cache or a Cargo warm seed. The host chooses the files; the request cannot supply host paths.
 
-With `create_development_environment`, an approved project can pair `backend: "forge"` with `rust.warm_seed` naming a [Forge unit seed](rust-forge.md#prewarm-and-reuse-compiled-units). Use the existing seed ID, mode and build settings fields. `forge_or_cargo`, CoW requirements and build environment overrides are not valid for this combination. A successful `rust.warm_seed.outcome: "cloned"` with Forge reports a private store copy, no `cow_mechanism` and zero workspace diff counts. It does not count compiler hits. Creation and restart require the trusted project grant for this combination; revocation blocks restart rather than running this profile as standard.
+With `create_development_environment`, an approved project can pair `backend: "forge"` with a [warm target](rust-warm-seeds.md) or a [Forge unit seed](rust-forge.md#prewarm-and-reuse-compiled-units). A cloned target reports `cow_mechanism` and workspace diff counts. A copied unit store reports no mechanism and zero diff counts. Neither counts compiler hits. Forge seeds require both project grants at creation and restart. They reject `forge_or_cargo` and build environment overrides. Unit stores do not support CoW requirements.
+
+Protocol 1.3 adds `rust.warm_seed.build_settings.incremental`: `true` or `false` explicitly sets `CARGO_INCREMENTAL` for a target, while omission uses the profile. Enabling incremental compilation conflicts with the mediated compiler cache. In environment details, `rust.warm_seed.restore_us` measures validation and materialization, including fallback. `incremental` records the override when one applies. Older clients cannot request the override and receive neither new field, including on replay.
 
 `EnvironmentDetail.rust.backend` records `requested`, `active`, image toolchain and target, version and digest pins for active Forge, `compatible`, `llvm_fallback` and `fallback_reason`. Plain Cargo does not check Forge. The report may be absent for older environments. Clients negotiating 1.0 or 1.1 receive neither the capability nor the report, including on replay, and cannot request Forge. See [provisioning and fallback rules](rust-forge.md).
 
@@ -280,7 +282,7 @@ Downstream Rust consumers (for example, a standalone tool or a Kithyard client a
    mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    mitibox-protocol = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    ```
-   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.2`) are locked reproducibly.
+   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.3`) are locked reproducibly.
 
 3. **Language-agnostic contract pinning via golden fixtures**:
-   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.2`.
+   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.3`.

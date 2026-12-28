@@ -44,6 +44,12 @@ With Forge active, run `cargo build --offline --locked` normally. Only the seale
 
 `rust.backend` in the environment detail reports the requested and active backend, toolchain, target, Forge compatibility, hashes and fallback. `llvm_fallback` describes **environment selection**, not a trace of every compiler invocation. Forge is itself a rustc wrapper. Its strict setting rejects fallback for target code; upstream still uses LLVM for build scripts and the prebuilt standard library. An interactive shell can explicitly run other tools. See the upstream [CLI](https://github.com/0xtlt/forge/blob/v0.2.4/docs/cli.md) and [architecture](https://github.com/0xtlt/forge/blob/v0.2.4/docs/architecture.md).
 
+## Choose what to prewarm
+
+For a small edit to a pinned base, [clone a warm target](rust-warm-seeds.md) with `mitibox rust seed build --rust-backend forge`. It includes the workspace, fingerprints and target, including incremental artifacts when enabled. Each candidate gets private copy-on-write edits. Its Forge home starts empty. Keep the seed until the last candidate is deleted.
+
+For a fresh empty target with a private copy of compiled units, use `--forge-store` instead. Neither option imports a host Forge home.
+
 ## Prewarm and reuse compiled units
 
 Use this only for snapshots you trust. The owner must approve the same project for [offline Rust](rust-offline-deps.md) and trusted development: start `mitiboxd` with `--rust-allow-project demo-app --rust-trust-boundary local-trusted --trusted-dev-project demo-app` alongside the image and state settings. Project names are owner-assigned labels, not proof of source origin.
@@ -67,7 +73,7 @@ Before publication a separate offline container runs the pinned `forge store ver
 
 A source edit can reuse unchanged units. MitiBox checks the project, trust boundary, bundle, lockfile, Cargo manifests, toolchain configuration, image, target, Forge and plugin pins and canonical build settings. If using non-default flags, features, profile or Cargo arguments, pass the corresponding `--rust-target` and `--rust-*` settings at creation and use the matching build command in the guest. `RUSTFLAGS` is applied at startup. Build environment overrides, `forge-or-cargo`, CoW requirements and the mediated compiler cache cannot be combined with a Forge store seed.
 
-`require` refuses a missing, disabled, incompatible or oversized seed. The default `fallback-to-private` starts cold in those cases and reports why in `rust.warm_seed.fallback_reason`. Bad integrity, wrong seed type and denied trust fail closed. Omit `--rust-warm-seed` to opt out, or disable both seed types with `mitiboxd --rust-disable-store warm-seeds`. Resume keeps the existing private files without copying again. Revoking either project grant blocks restart. If the daemon finds such a run still active during recovery, it blocks access but allows a verified stop.
+`require` refuses a missing, disabled, incompatible or oversized seed. The default `fallback-to-private` starts cold in those cases and reports why in `rust.warm_seed.fallback_reason`. Bad integrity, wrong seed type and denied trust fail closed. Omit `--rust-warm-seed` to opt out, or disable all seed types with `mitiboxd --rust-disable-store warm-seeds`. Resume keeps the existing private files without copying again. Revoking either project grant blocks restart. If the daemon finds such a run still active during recovery, it blocks access but allows a verified stop.
 
 ### Measure reuse and reclaim space
 

@@ -291,14 +291,16 @@ pub fn store_trust_rule(store: RustCacheStoreKind) -> &'static str {
     }
 }
 
-/// A Forge copy has no lowerdir or shared extents. Only the active copy lease is
-/// needed; retaining a pin after copying would prevent repairing a damaged seed.
+/// A Forge unit copy needs no lowerdir after restore. Forge target clones, like
+/// Cargo clones, must retain the seed while stopped as well as while running.
 pub fn retained_seed_pin(
     config: Option<&mitibox_protocol::RustEnvironmentConfig>,
     status: Option<&mitibox_protocol::RustEnvironmentStatus>,
     active: bool,
 ) -> Option<String> {
-    if config.is_some_and(|c| c.backend == mitibox_protocol::RustBuildBackend::Forge) {
+    if config.is_some_and(|c| c.backend == mitibox_protocol::RustBuildBackend::Forge)
+        && status.and_then(|s| s.warm_seed.as_ref()).and_then(|ws| ws.cow_mechanism).is_none()
+    {
         return None;
     }
     status.and_then(|s| s.warm_seed.as_ref())
