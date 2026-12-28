@@ -1260,6 +1260,13 @@ fn process_matches_quotafs(meta: &QuotaFsMeta) -> bool {
 }
 
 pub(crate) fn shutdown_quotafs_for_env(podman_bin: &Path, env_dir: &Path) -> Result<(), String> {
+    // mountinfo uses resolved ancestors. Resolve only the private directory, not a
+    // disconnected FUSE mount or a guest-writable path underneath it.
+    if !fs::symlink_metadata(env_dir).is_ok_and(|meta| meta.is_dir()) {
+        return Err("cannot verify the private quota directory".to_string());
+    }
+    let env_dir = fs::canonicalize(env_dir)
+        .map_err(|e| format!("cannot resolve the private quota directory: {e}"))?;
     let pid_file = env_dir.join(QUOTAFS_META_FILE);
     let mnt_dir = env_dir.join("mnt");
     let mut extra_mountpoints: Vec<PathBuf> = Vec::new();
