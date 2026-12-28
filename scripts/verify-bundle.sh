@@ -70,26 +70,28 @@ import json, sys
 print("\0".join(json.load(open(sys.argv[1]))["next_step"]["argv"]), end="\0")' "$WORK/report.json")
 }
 
+# List every file below the given directories of the disposable home.
 files() {
-    (cd "$WORK" && find home run | sort)
+    (cd "$WORK" && find "$@" | sort)
 }
 
 tar -xzf "$ARCHIVE" -C "$WORK"
 BUNDLE="$(echo "$WORK"/mitibox-*-linux)"
 in_home "$BUNDLE/install.sh"
 
-before="$(files)"
+before="$(files home run)"
 expect action_required load_image daemon_not_running
-[[ "$before" == "$(files)" ]] || {
+[[ "$before" == "$(files home run)" ]] || {
     echo "error: the doctor changed a clean home" >&2
     exit 1
 }
 
 next_argv
 in_home "${ARGV[@]}"
-before="$(files)"
+# Podman now runs, and keeps a cache of its own in the runtime directory.
+before="$(files home)"
 expect ready_to_start start_daemon daemon_not_running
-[[ "$before" == "$(files)" ]] || {
+[[ "$before" == "$(files home)" ]] || {
     echo "error: the doctor changed a prepared home" >&2
     exit 1
 }

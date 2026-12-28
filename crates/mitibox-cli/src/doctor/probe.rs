@@ -1,7 +1,7 @@
 //! Read-only host probes. Nothing here creates, repairs, loads or starts anything.
 //!
 //! Podman is only run once this user already has Podman storage, because it creates storage on
-//! first use. It still takes its own locks then.
+//! first use. Even then it takes its own locks and may refresh its cache in `$XDG_RUNTIME_DIR`.
 
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};

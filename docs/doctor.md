@@ -12,8 +12,8 @@ their `MITIBOX_*` variables. The images default to those named by the installed 
 It installs, repairs, loads, starts and stops nothing, and does not create the state directory. If you have never used
 Podman, it does not run Podman, because even `podman info` would create storage in your home directory.
 
-If you do have Podman storage, it runs `podman info` and `podman image inspect`, which take Podman's own locks. It also
-tests the quota mount through `podman unshare`, in a private mount namespace that disappears with the test and writes no
+If you do have Podman storage, it runs `podman info` and `podman image inspect`. Podman takes its own locks for these and
+may refresh its cache under `$XDG_RUNTIME_DIR`. The doctor also tests the quota mount through `podman unshare`, in a private mount namespace that disappears with the test and writes no
 files. If a daemon is running, it connects to the socket and completes a handshake.
 
 ## Report
