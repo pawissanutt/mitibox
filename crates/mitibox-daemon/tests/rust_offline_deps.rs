@@ -260,9 +260,12 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
         },
     )));
     let sock = tmp.path().join("sock/mitiboxd.sock");
-    let daemon = MitiBoxDaemon::start(DaemonConfig::new(&sock), runtime)
-        .await
-        .unwrap();
+    let config = || {
+        let mut config = DaemonConfig::new(&sock);
+        config.state_dir = Some(state_dir.clone());
+        config
+    };
+    let daemon = MitiBoxDaemon::start(config(), runtime.clone()).await.unwrap();
     let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
     assert!(client.supports(Capability::RustOfflineDepsV1));
 
@@ -340,7 +343,7 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
     );
     create.operation_id = OperationId::parse("op_allow_cargo").unwrap();
     create.rust.as_mut().unwrap().backend = ForgeOrCargo;
-    let fallback = client.create_environment(create).await.unwrap().environment;
+    let fallback = client.create_environment(create.clone()).await.unwrap().environment;
     let backend = fallback.rust.unwrap().backend.unwrap();
     assert_eq!(backend.active, Cargo);
     assert!(backend.llvm_fallback && backend.fallback_reason.is_some());
@@ -502,6 +505,33 @@ async fn daemon_and_cli_enforce_rust_policy_lockfile_missing_inputs_and_separate
         assert_eq!(inspected["rust"]["compiler_cache"]["hits"], 0);
     }
 
+    daemon.shutdown().await;
+
+    // A crash after publishing storage but before persisting the create response must
+    // not erase the selected fallback or recompute it against today's installation.
+    {
+        use mitibox_daemon::{DaemonStateStore, PendingOpKind, PendingOperation};
+        use mitibox_protocol::{EnvironmentState, Request, RunGeneration};
+        let (mut store, mut persisted) = DaemonStateStore::open_persistent(&state_dir).unwrap();
+        let rec = persisted.environments.get_mut(&fallback.env_id).unwrap();
+        rec.state = EnvironmentState::Creating;
+        rec.rust_status = None;
+        rec.pending_operation = Some(PendingOperation {
+            operation_id: create.operation_id.clone(),
+            fingerprint: Request::CreateEnvironment(create.clone()).canonical_fingerprint(),
+            kind: PendingOpKind::Create,
+            target_generation: Some(RunGeneration::NEVER_STARTED),
+        });
+        persisted.operations.retain(|op| op.operation_id != create.operation_id);
+        store.save(&persisted).unwrap();
+    }
+    let daemon = MitiBoxDaemon::start(config(), runtime).await.unwrap();
+    let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let replay = client.create_environment(create).await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.environment.rust.unwrap().backend.unwrap(), backend);
+    let inspected = client.inspect_environment(fallback.env_id).await.unwrap();
+    assert_eq!(inspected.rust.unwrap().backend.unwrap(), backend);
     daemon.shutdown().await;
     // Cleanup read-only bundle inside tempdir before drop.
     let bundle_dir = state_dir

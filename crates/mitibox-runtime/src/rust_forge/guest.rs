@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use mitibox_protocol::{ApiError, ErrorCode};
 
@@ -45,7 +44,7 @@ test -d "$FORGE_STORE"
 pub(crate) fn probe(podman: &Path, image_id: &str, tools: &Path) -> Result<(), ApiError> {
     let mut args = crate::podman::extra_bench_podman_args();
     add_guest_args(&mut args, tools);
-    let result = Command::new(podman)
+    let result = super::local_podman(podman)
         .args([
             "run",
             "--rm",
@@ -75,7 +74,6 @@ pub(crate) fn probe(podman: &Path, image_id: &str, tools: &Path) -> Result<(), A
         ])
         .args(args)
         .args([image_id, "/bin/sh", "-c", CHECK])
-        .stdin(Stdio::null())
         .output()
         .map_err(|e| {
             ApiError::new(

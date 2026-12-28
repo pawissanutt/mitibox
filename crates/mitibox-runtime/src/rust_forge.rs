@@ -6,11 +6,12 @@ mod guest;
 mod tests;
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use mitibox_protocol::{ApiError, ErrorCode, RustBackendReport, RustBuildBackend};
 
-use crate::podman::{resolve_local_pinned_image, PinnedImageRef};
-use crate::rust_deps::{probe_rust_image_toolchain, RustToolchainRecord};
+use crate::podman::{find_local_pinned_image, PinnedImageRef};
+use crate::rust_deps::{probe_image_with_command, RustToolchainRecord};
 
 pub use files::{prepare_files, verify_files, BACKEND_SHA256, FORGE_SHA256};
 pub(crate) use guest::{add_guest_args, probe};
@@ -21,14 +22,38 @@ const COMMIT: &str = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf";
 const CARGO: &str = "cargo 1.100.1 (3acc79c0c 2026-11-05)";
 const LAUNCHER: &[u8] = b"#!/bin/sh\nexec /mitibox/rust/forge/forge \"$@\"\n";
 
+// A remote engine would bind files from the server, not the paths we verified.
+fn local_podman(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_remove("CONTAINER_HOST")
+        .env_remove("CONTAINER_CONNECTION")
+        .arg("--remote=false")
+        .stdin(Stdio::null());
+    cmd
+}
+
 /// Check both staged files and the loader in the selected local image, without a daemon.
 pub fn verify_for_image(
     state_dir: &Path,
     podman_bin: &Path,
     image: &PinnedImageRef,
 ) -> Result<RustBackendReport, ApiError> {
-    let id = resolve_local_pinned_image(podman_bin, image)?;
-    let toolchain = probe_rust_image_toolchain(podman_bin, &id)?.to_record(Some(TARGET))?;
+    let id = find_local_pinned_image(image, |args| {
+        local_podman(podman_bin).args(args).output().map_err(|e| {
+            ApiError::new(
+                ErrorCode::RuntimeUnavailable,
+                format!("Local Podman lookup failed: {e}"),
+            )
+        })
+    })?
+    .ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::RuntimeUnavailable,
+            format!("Rust image {} is not staged locally", image.as_str()),
+        )
+    })?;
+    let toolchain =
+        probe_image_with_command(local_podman(podman_bin), &id)?.to_record(Some(TARGET))?;
     let (report, tools) = resolve(state_dir, RustBuildBackend::Forge, &toolchain)?;
     probe(podman_bin, &id, &tools.expect("required Forge resolved"))?;
     Ok(*report)

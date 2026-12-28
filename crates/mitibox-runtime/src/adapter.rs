@@ -162,6 +162,19 @@ pub trait RuntimeAdapter: Send + Sync {
         ownership: &StorageOwnership,
     ) -> Result<StorageInspection, ApiError>;
 
+    /// Recover the original selection after storage was published but create was not journaled.
+    /// Called only after verifying storage ownership. Never resolve fallback a second time.
+    fn recover_rust_status(
+        &self,
+        _ownership: &StorageOwnership,
+        _config: &RustEnvironmentConfig,
+    ) -> Result<RustEnvironmentStatus, ApiError> {
+        Err(ApiError::new(
+            mitibox_protocol::ErrorCode::Conflict,
+            "Rust profile marker unavailable during recovery",
+        ))
+    }
+
     /// Clean up uncommitted staging storage for `env_id` after verifying it is not a symlink.
     fn cleanup_staging_storage(&self, env_id: &EnvironmentId) -> Result<(), ApiError>;
 

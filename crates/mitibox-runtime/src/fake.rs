@@ -185,6 +185,7 @@ impl FakeRuntimeConfig {
 struct FakeStorage {
     ownership: Option<StorageOwnership>,
     _snapshot_id: Option<SnapshotId>,
+    rust_status: Option<RustEnvironmentStatus>,
     files: BTreeMap<String, Vec<u8>>,
     staging_only: bool,
     ambiguous_reason: Option<String>,
@@ -458,6 +459,7 @@ impl FakeRuntime {
             FakeStorage {
                 ownership: None,
                 _snapshot_id: None,
+                rust_status: None,
                 files: BTreeMap::new(),
                 staging_only: true,
                 ambiguous_reason: None,
@@ -1301,6 +1303,7 @@ impl RuntimeAdapter for FakeRuntime {
             FakeStorage {
                 ownership: Some(ownership.clone()),
                 _snapshot_id: Some(snapshot.snapshot_id.clone()),
+                rust_status: rust_status.clone(),
                 files,
                 staging_only: false,
                 ambiguous_reason: None,
@@ -1337,6 +1340,18 @@ impl RuntimeAdapter for FakeRuntime {
                 reason: "storage ownership marker is missing".to_string(),
             }),
         }
+    }
+
+    fn recover_rust_status(
+        &self,
+        ownership: &StorageOwnership,
+        _config: &mitibox_protocol::RustEnvironmentConfig,
+    ) -> Result<RustEnvironmentStatus, ApiError> {
+        let state = self.state.lock().expect("fake state lock");
+        state.storage.get(&ownership.env_id)
+            .filter(|s| s.ownership.as_ref() == Some(ownership))
+            .and_then(|s| s.rust_status.clone())
+            .ok_or_else(|| ApiError::new(ErrorCode::Conflict, "missing Rust profile marker"))
     }
 
     fn cleanup_staging_storage(&self, env_id: &EnvironmentId) -> Result<(), ApiError> {
@@ -1679,6 +1694,7 @@ impl RuntimeAdapter for FakeRuntime {
                     owner_uid: 0,
                 }),
                 _snapshot_id: Some(snapshot.snapshot_id),
+                rust_status: None,
                 files: BTreeMap::new(),
                 staging_only: false,
                 ambiguous_reason: None,

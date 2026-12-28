@@ -718,6 +718,25 @@ impl LifecycleManager {
                 }
                 match storage {
                     StorageInspection::VerifiedOwned => {
+                        if let Some(cfg) = rec.rust_config.clone() {
+                            let ownership = rec.storage_ownership.clone();
+                            let requested = cfg.backend;
+                            let recovered = self.call_runtime(move |rt| {
+                                rt.recover_rust_status(&ownership, &cfg)
+                            }).await;
+                            match recovered {
+                                Ok(status) if status.backend.as_ref().map_or(
+                                    requested.is_cargo(), |report| report.requested == requested,
+                                ) => rec.rust_status = Some(status),
+                                _ => {
+                                    self.mark_uncertain(
+                                        rec, UncertainKind::AmbiguousStorage,
+                                        "could not recover the original Rust backend selection", false,
+                                    ).await;
+                                    return;
+                                }
+                            }
+                        }
                         let pending = rec.pending_operation.take();
                         rec.state = EnvironmentState::Stopped;
                         rec.capacity_reserved = false;

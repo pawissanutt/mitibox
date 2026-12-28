@@ -11,9 +11,9 @@ use crate::error::format_api_error;
 pub(crate) enum RustBackendArg {
     /// Use plain Cargo (default).
     Cargo,
-    /// Require the pinned Forge backend.
+    /// Require Forge. See `mitibox rust forge prepare`.
     Forge,
-    /// Allow Cargo at creation if Forge is absent or incompatible.
+    /// Use Cargo if Forge is absent or incompatible.
     ForgeOrCargo,
 }
 
@@ -31,10 +31,10 @@ impl From<RustBackendArg> for RustBuildBackend {
 pub(crate) enum ForgeAction {
     /// Store local Forge tools and test them in the pinned image.
     Prepare {
-        /// Forge 0.2.4 executable for Linux x86-64.
+        /// Path to the Linux x86-64 Forge 0.2.4 binary.
         #[arg(long)]
         binary: PathBuf,
-        /// Forge codegen library for Rust 1.100.1.
+        /// Path to the Forge plugin for Rust 1.100.1.
         #[arg(long)]
         backend: PathBuf,
         #[command(flatten)]
@@ -70,6 +70,7 @@ pub(crate) fn run(action: ForgeAction, json_output: bool) -> Result<(), String> 
         ForgeAction::Verify { image_args } => (image_args, None),
     };
     let image = PinnedImageRef::parse(args.image).map_err(|e| e.to_string())?;
+    crate::doctor::require_local_podman(&args.podman_bin)?;
     let state_dir = match args.state_dir {
         Some(path) => path,
         None => crate::default_state_dir()?,

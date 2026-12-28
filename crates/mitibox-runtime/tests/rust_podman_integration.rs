@@ -432,6 +432,15 @@ async fn two_fresh_rust_envs_build_locked_registry_and_git_deps_offline_without_
         warm_seed: None,
     };
 
+    // Only the explicit live Forge test inputs change A. B always exercises plain Cargo.
+    let mut config_a = rust_cfg.clone();
+    let forge_dir = std::env::var_os("MITIBOX_TEST_FORGE_BIN").map(|binary| {
+        let plugin = std::env::var_os("MITIBOX_TEST_FORGE_PLUGIN").expect("missing Forge plugin");
+        config_a.backend = mitibox_protocol::RustBuildBackend::Forge;
+        mitibox_runtime::rust_forge::prepare_files(
+            &state_dir, Path::new(&binary), Path::new(&plugin),
+        ).unwrap()
+    });
     let env_a = client
         .create_environment(CreateEnvironmentRequest {
             operation_id: OperationId::parse("op_rp_create_a").unwrap(),
@@ -440,7 +449,7 @@ async fn two_fresh_rust_envs_build_locked_registry_and_git_deps_offline_without_
             resources: profile.clone(),
             declared_services: vec![],
             profile: EnvironmentProfile::RustShell,
-            rust: Some(rust_cfg.clone()),
+            rust: Some(config_a),
         })
         .await
         .unwrap()
@@ -612,8 +621,31 @@ async fn two_fresh_rust_envs_build_locked_registry_and_git_deps_offline_without_
         .stop_environment(OperationId::parse("op_rp_stop_b").unwrap(), env_b.env_id.clone(), Some(RunGeneration::new(1)))
         .await
         .unwrap();
+    let mut generation_a = RunGeneration::new(1);
+    if let Some(dir) = forge_dir {
+        let resumed = client.resume_environment(
+            OperationId::parse("op_forge_resume").unwrap(), env_a.env_id.clone(),
+        ).await.unwrap().environment;
+        generation_a = resumed.run_generation;
+        let backend = resumed.rust.unwrap().backend.unwrap();
+        assert_eq!(backend.active, mitibox_protocol::RustBuildBackend::Forge);
+        assert!(!backend.llvm_fallback);
+        let check = runtime.exec_in_environment(&env_a.env_id, &["/bin/sh", "-ec", r#"
+            test "$(command -v cargo)" = /mitibox/rust/forge/cargo
+            test -d /data/forge/store
+            test -z "${RUSTC_WRAPPER:-}"
+            cargo build --offline --locked
+            /data/cargo-target/debug/demo-rust-app
+        "#]).unwrap();
+        assert_eq!(check.exit_code, 0, "{}", check.stderr);
+        assert_eq!(check.stdout.trim(), "A: reg-ok git-v1");
+        client.stop_environment(
+            OperationId::parse("op_forge_stop").unwrap(), env_a.env_id.clone(), Some(generation_a),
+        ).await.unwrap();
+        remove_readonly_tree(&dir).unwrap();
+    }
     client
-        .delete_environment(OperationId::parse("op_rp_del_a").unwrap(), env_a.env_id.clone(), env_a.env_id.clone(), Some(RunGeneration::new(1)))
+        .delete_environment(OperationId::parse("op_rp_del_a").unwrap(), env_a.env_id.clone(), env_a.env_id.clone(), Some(generation_a))
         .await
         .unwrap();
     client

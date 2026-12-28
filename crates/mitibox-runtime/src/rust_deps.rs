@@ -755,6 +755,13 @@ pub fn probe_rust_image_toolchain(
     podman_bin: &Path,
     image_id: &str,
 ) -> Result<VerifiedImageToolchain, ApiError> {
+    probe_image_with_command(Command::new(podman_bin), image_id)
+}
+
+pub(crate) fn probe_image_with_command(
+    mut command: Command,
+    image_id: &str,
+) -> Result<VerifiedImageToolchain, ApiError> {
     let script = r#"set -eu
 for f in /usr/local/cargo/credentials /usr/local/cargo/credentials.toml /usr/local/cargo/config /usr/local/cargo/config.toml; do
   if [ -e "$f" ]; then
@@ -797,7 +804,7 @@ done
         "-c".to_string(),
         script.to_string(),
     ]);
-    let out = Command::new(podman_bin)
+    let out = command
         .args(&probe_args)
         .stdin(Stdio::null())
         .output()

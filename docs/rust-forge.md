@@ -4,7 +4,7 @@
 
 ## Prepare the two files offline
 
-Use the [Forge 0.2.4 Linux x86-64 release](https://github.com/0xtlt/forge/releases/tag/v0.2.4) and its **1.100.1** plugin, not the default plugin for Rust 1.101.0. Stage the files and the [Rust profile image](rust-offline-deps.md) locally first. No online installer, `forge setup`, or daemon connection is needed. The supported image has `1.100.1-x86_64-unknown-linux-gnu`, rustc commit `20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`, and Cargo `1.100.1 (3acc79c0c 2026-11-05)`.
+Use the [Forge 0.2.4 Linux x86-64 release](https://github.com/0xtlt/forge/releases/tag/v0.2.4) and its **1.100.1** plugin, not the default plugin for Rust 1.101.0. Stage the files and the [Rust profile image](rust-offline-deps.md) locally first. Use local rootless Podman. The commands reject remote mode and require no online installer, `forge setup`, or daemon connection. The supported image has `1.100.1-x86_64-unknown-linux-gnu`, rustc commit `20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`, and Cargo `1.100.1 (3acc79c0c 2026-11-05)`.
 
 | File | Required SHA-256 |
 | --- | --- |
@@ -61,3 +61,5 @@ podman run --rm --pull=never --network=none --cpus=2 --memory=4g --pids-limit=25
 ```
 
 This exercises staging, the guest launcher, a real source edit, compiler flag invalidation, output comparison with two fresh Cargo targets and rejection after plugin removal. It does not measure startup time or test the daemon's quota mounts.
+
+For the daemon and quota-backed path, use a dedicated Linux runner with both local profile images, `mitibox-quotafs`, and a matching host Rust toolchain. On that runner only, set `MITIBOX_TEST_FORGE_BIN` and `MITIBOX_TEST_FORGE_PLUGIN` to the two release files and run `cargo test -p mitibox-runtime --test rust_podman_integration two_fresh_rust_envs -- --ignored --test-threads=1`. The test uses Forge for environment A and Cargo for B, builds with vendored registry and Git dependencies, edits each project and resumes A. Without the opt-in inputs it tests two Cargo environments.

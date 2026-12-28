@@ -38,6 +38,31 @@ fn forge_commands_accept_shared_flags_and_reject_unpinned_images_without_a_daemo
 }
 
 #[test]
+fn remote_podman_is_rejected_before_preparation_or_image_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let image = format!("localhost/rust@sha256:{}", "a".repeat(64));
+    for action in ["prepare", "verify"] {
+        let mut cmd = cli(tmp.path());
+        cmd.env("CONTAINER_HOST", "unix:///absent.sock").args([
+            "rust",
+            "forge",
+            action,
+            "--image",
+            &image,
+            "--podman-bin",
+            "/bin/false",
+        ]);
+        if action == "prepare" {
+            cmd.args(["--binary", "missing", "--backend", "missing"]);
+        }
+        assert_error(
+            cmd.output().unwrap(),
+            "Remote mode is configured by CONTAINER_HOST",
+        );
+    }
+}
+
+#[test]
 fn forge_prepare_requires_both_tool_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let output = cli(tmp.path())

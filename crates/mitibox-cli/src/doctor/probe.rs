@@ -277,6 +277,14 @@ fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, Stri
 /// Setting either of these turns on Podman's remote mode.
 const REMOTE_VARIABLES: [&str; 2] = ["CONTAINER_HOST", "CONTAINER_CONNECTION"];
 
+pub(crate) fn require_local_podman(requested: &Path) -> Result<(), String> {
+    let path = find_program(requested).unwrap_or_else(|| requested.to_path_buf());
+    if let Some(source) = remote_podman(&path)? {
+        return Err(format!("Use local Podman. Remote mode is configured by {source}."));
+    }
+    Ok(())
+}
+
 /// Why Podman would use a remote service, if it is configured to. Running it could contact that
 /// service, and loading an image would store it there.
 fn remote_podman(podman: &Path) -> Result<Option<String>, String> {

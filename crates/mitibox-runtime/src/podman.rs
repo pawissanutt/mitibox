@@ -2839,6 +2839,25 @@ impl RuntimeAdapter for PodmanRuntime {
         }
     }
 
+    fn recover_rust_status(
+        &self,
+        ownership: &StorageOwnership,
+        config: &RustEnvironmentConfig,
+    ) -> Result<RustEnvironmentStatus, ApiError> {
+        let path = self.env_dir_path(&ownership.env_id).join(PROFILE_MARKER_FILE);
+        let invalid = || ApiError::new(ErrorCode::Conflict, "invalid Rust profile marker");
+        let meta = fs::symlink_metadata(&path).map_err(|_| invalid())?;
+        if !meta.is_file() || meta.uid() != ownership.owner_uid {
+            return Err(invalid());
+        }
+        let bytes = read_file_nofollow(&path).map_err(|_| invalid())?;
+        let marker: EnvProfileMarker = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if marker.profile != EnvironmentProfile::RustShell || marker.rust.as_ref() != Some(config) {
+            return Err(invalid());
+        }
+        marker.rust_status.ok_or_else(invalid)
+    }
+
     fn cleanup_staging_storage(&self, env_id: &EnvironmentId) -> Result<(), ApiError> {
         let envs_root = self.config.state_dir.join("envs");
         ensure_private_dir(&envs_root)?;

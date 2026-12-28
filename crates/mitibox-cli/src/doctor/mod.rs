@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+pub(crate) use self::probe::require_local_podman;
 use self::report::{CheckStatus, OverallStatus, Report, Step};
 
 /// Distinct from 1 (the check itself could not run) and 2 (usage error).

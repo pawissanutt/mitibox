@@ -551,7 +551,7 @@ struct EnvCreateArgs {
     /// Rust build backend (`rust-shell` only).
     #[arg(long, value_enum)]
     rust_backend: Option<RustBackendArg>,
-    /// Enable the opt-in host-mediated read-only Rust compiler result cache (`rust-shell` only).
+    /// Enable the mediated compiler cache (`rust-shell`, Cargo only).
     #[arg(long, default_value_t = false)]
     rust_compiler_cache: bool,
     /// Optional trusted warm Cargo seed ID (`rseed_...`) to clone via copy-on-write.
