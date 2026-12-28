@@ -112,20 +112,24 @@ struct DaemonProcess {
 }
 
 impl DaemonProcess {
-    fn spawn(state_dir: &Path, socket: &Path, image: &str) -> Self {
+    fn spawn(state_dir: &Path, socket: &Path, image: &str, trusted_project: Option<&str>) -> Self {
         let mitiboxd = sibling_bin("mitiboxd");
         let quotafs = sibling_bin("mitibox-quotafs");
-        let child = Command::new(&mitiboxd)
-            .args([
-                "--image",
-                image,
-                "--state-dir",
-                state_dir.to_str().unwrap(),
-                "--socket",
-                socket.to_str().unwrap(),
-                "--quotafs-bin",
-                quotafs.to_str().unwrap(),
-            ])
+        let mut cmd = Command::new(&mitiboxd);
+        cmd.args([
+            "--image",
+            image,
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--quotafs-bin",
+            quotafs.to_str().unwrap(),
+        ]);
+        if let Some(project) = trusted_project {
+            cmd.args(["--trusted-dev-project", project]);
+        }
+        let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -346,53 +350,68 @@ fn assert_no_mounts_under(state_dir: &Path) {
 }
 
 struct EnvCleanupGuard {
-    state_dir: PathBuf,
+    socket: PathBuf,
     env_ids: Vec<String>,
 }
 
 impl Drop for EnvCleanupGuard {
     fn drop(&mut self) {
+        // Even during unwind, require the daemon's exact run and storage ownership checks.
         for env_id in &self.env_ids {
-            let out = Command::new("podman")
-                .args([
-                    "ps",
-                    "-a",
-                    "--filter",
-                    &format!("label=mitibox.env_id={env_id}"),
-                    "--format",
-                    "{{.ID}}",
-                ])
-                .output();
-            if let Ok(out) = out {
-                for id in String::from_utf8_lossy(&out.stdout).lines() {
-                    let id = id.trim();
-                    if !id.is_empty() {
-                        let _ = Command::new("podman").args(["rm", "-f", id]).output();
-                    }
-                }
-            }
-            let meta_path = self
-                .state_dir
-                .join("envs")
-                .join(env_id)
-                .join("quotafs.meta.json");
-            if let Ok(raw) = fs::read_to_string(&meta_path) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(pid) = v.get("pid").and_then(|p| p.as_i64()) {
-                        // SAFETY: clean up our own test helper process on panic unwind.
-                        unsafe {
-                            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                        }
-                    }
-                }
+            for args in [
+                vec!["env", "stop", env_id],
+                vec!["env", "delete", env_id, "--confirm", env_id],
+            ] {
+                let _ = Command::new(mitibox_bin())
+                    .arg("--socket")
+                    .arg(&self.socket)
+                    .args(args)
+                    .output();
             }
         }
     }
 }
 
+fn env_create_args<'a>(
+    source: [&'a str; 2],
+    name: &'a str,
+    trusted_project: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut args = vec!["env", "create"];
+    args.extend(source);
+    args.extend([
+        "--name",
+        name,
+        "--service",
+        "web:3000",
+        "--cpu-millicores",
+        "500",
+        "--memory-mib",
+        "128",
+        "--pids-max",
+        "64",
+        "--writable-disk-mib",
+        "64",
+    ]);
+    if let Some(project) = trusted_project {
+        args.extend(["--trusted-dev-project", project]);
+    }
+    args
+}
+
 #[test]
 #[ignore = "requires local rootless Podman and staged pinned profile image"]
 fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
+    run_two_port_3000_copies_journey(None);
+}
+
+#[test]
+#[ignore = "requires local rootless Podman and staged pinned profile image"]
+fn standalone_cli_trusted_two_port_3000_copies_end_to_end_journey() {
+    run_two_port_3000_copies_journey(Some("demo"));
+}
+
+fn run_two_port_3000_copies_journey(trusted_project: Option<&str>) {
     let image = resolve_test_pinned_image();
     let tmp = tempfile::tempdir().unwrap();
 
@@ -407,10 +426,6 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
             .unwrap();
     }
     let sock = sock_dir.join("mitiboxd.sock");
-    let mut cleanup_guard = EnvCleanupGuard {
-        state_dir: state_dir.clone(),
-        env_ids: Vec::new(),
-    };
 
     // Disposable copy of the offline project so we can prove zero source-tree mutation.
     let source_dir = tmp.path().join("source-offline-web");
@@ -418,7 +433,11 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     let source_manifest_before = hash_tree(&source_dir);
 
     // 1. Start standalone mitiboxd against rootless Podman.
-    let daemon1 = DaemonProcess::spawn(&state_dir, &sock, &image);
+    let mut daemon = DaemonProcess::spawn(&state_dir, &sock, &image, trusted_project);
+    let mut cleanup_guard = EnvCleanupGuard {
+        socket: sock.clone(),
+        env_ids: Vec::new(),
+    };
     let status = run_cli_json(&sock, &["status"]);
     assert_eq!(status["runtime"]["ready"], true);
     assert_eq!(status["runtime"]["is_test_runtime"], false);
@@ -427,24 +446,11 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     // 2. Create two copies of ONE offline project snapshot (never mounting source_dir).
     let created_a = run_cli_json(
         &sock,
-        &[
-            "env",
-            "create",
-            "--from-dir",
-            source_dir.to_str().unwrap(),
-            "--name",
+        &env_create_args(
+            ["--from-dir", source_dir.to_str().unwrap()],
             "copy-a",
-            "--service",
-            "web:3000",
-            "--cpu-millicores",
-            "500",
-            "--memory-mib",
-            "128",
-            "--pids-max",
-            "64",
-            "--writable-disk-mib",
-            "64",
-        ],
+            trusted_project,
+        ),
     );
     let env_a = created_a["environment"]["env_id"]
         .as_str()
@@ -458,30 +464,31 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
 
     let created_b = run_cli_json(
         &sock,
-        &[
-            "env",
-            "create",
-            "--snapshot",
-            &snap_id,
-            "--name",
-            "copy-b",
-            "--service",
-            "web:3000",
-            "--cpu-millicores",
-            "500",
-            "--memory-mib",
-            "128",
-            "--pids-max",
-            "64",
-            "--writable-disk-mib",
-            "64",
-        ],
+        &env_create_args(["--snapshot", &snap_id], "copy-b", trusted_project),
     );
     let env_b = created_b["environment"]["env_id"]
         .as_str()
         .unwrap()
         .to_string();
     cleanup_guard.env_ids.push(env_b.clone());
+    assert_eq!(created_b["environment"]["snapshot_id"], snap_id);
+    for created in [&created_a, &created_b] {
+        let report = &created["environment"]["development"];
+        assert_eq!(report["timings"]["snapshot_index_reused"], trusted_project.is_some());
+        assert!(report["enforcement"].is_null());
+    }
+    if trusted_project.is_some() {
+        let denied = run_cli(
+            &sock,
+            &env_create_args(["--snapshot", &snap_id], "denied", Some("unapproved")),
+        );
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && stderr.contains("not authorized for trusted development"),
+            "expected refusal of an unapproved project, got {}: {stderr}",
+            denied.status
+        );
+    }
 
     let listed = run_cli_json(&sock, &["env", "list"]);
     assert_eq!(listed.as_array().unwrap().len(), 2);
@@ -491,6 +498,25 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     assert_eq!(start_a["environment"]["run_generation"], 1);
     let start_b = run_cli_json(&sock, &["env", "start", &env_b]);
     assert_eq!(start_b["environment"]["run_generation"], 1);
+    if trusted_project.is_none() {
+        assert_eq!(start_a["environment"]["development"]["effective"], "standard");
+        assert_eq!(start_a["environment"]["development"]["timings"]["container_inspections"], 2);
+    } else {
+        for start in [&start_a, &start_b] {
+            let development = &start["environment"]["development"];
+            assert_eq!(development["requested"], "trusted");
+            assert_eq!(development["effective"], "trusted");
+            assert!(development["fallback_reason"].is_null());
+            assert_eq!(development["timings"]["container_inspections"], 1);
+            let enforced = &development["enforcement"];
+            assert_eq!(enforced["cpu_millicores"], 500);
+            assert_eq!(enforced["memory_mib"], 128);
+            assert_eq!(enforced["pids_max"], 64);
+            // The 64 MiB disk cap includes 8 MiB /tmp, 2 MiB /run, and 4 MiB /dev/shm.
+            assert_eq!(enforced["persistent_quota_bytes"], 50 * 1024 * 1024);
+            assert_eq!(enforced["tmpfs_mib"], 14);
+        }
+    }
 
     // 4. Open independent terminals, perform distinct writes, launch port-3000 servers, and detach.
     let shell_a1 = run_cli_json(&sock, &["shell", "open", &env_a, "--detach"])["shell_id"]
@@ -502,31 +528,48 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
         .unwrap()
         .to_string();
 
-    run_in_shell_and_detach(
-        &sock,
-        &env_a,
-        &shell_a1,
-        "printf 'copy-a\\n' > /workspace/instance.txt\n\
-         printf 'note-from-a\\n' > /data/note.txt\n\
-         printf 'home-a\\n' > /home/mitibox/.env-marker\n\
-         node /workspace/server.js\n",
-        "listening on http://127.0.0.1:3000",
-    );
+    std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            run_in_shell_and_detach(
+                &sock,
+                &env_a,
+                &shell_a1,
+                "printf 'copy-a\\n' > /workspace/instance.txt\n\
+                 printf 'note-from-a\\n' > /data/note.txt\n\
+                 printf 'home-a\\n' > /home/mitibox/.env-marker\n\
+                 node /workspace/server.js\n",
+                "listening on http://127.0.0.1:3000",
+            )
+        });
 
-    // In copy-b, start server.js in its own container session (detached: true) so it survives
-    // both terminal detach AND mitiboxd daemon restart (which closes daemon-held PTY bridges
-    // while adopting the running container intact).
-    run_in_shell_and_detach(
-        &sock,
-        &env_b,
-        &shell_b1,
-        "printf 'copy-b\\n' > /workspace/instance.txt\n\
-         printf 'note-from-b\\n' > /data/note.txt\n\
-         printf 'home-b\\n' > /home/mitibox/.env-marker\n\
-         node -e \"const fs=require('node:fs'),cp=require('node:child_process');const out=fs.openSync('/tmp/web.log','w');cp.spawn('node',['/workspace/server.js'],{detached:true,stdio:['ignore',out,out]}).unref();\"\n\
-         i=0; while ! grep -q 'listening on http://127.0.0.1:3000' /tmp/web.log 2>/dev/null; do i=$((i+1)); [ $i -gt 50 ] && break; sleep 0.1; done; cat /tmp/web.log\n",
-        "listening on http://127.0.0.1:3000",
-    );
+        // Give copy-b's server its own session so it survives the daemon closing its PTY bridge.
+        // Split the grep pattern so echoed shell input cannot satisfy the readiness check.
+        let b = s.spawn(|| {
+            run_in_shell_and_detach(
+                &sock,
+                &env_b,
+                &shell_b1,
+                "printf 'copy-b\\n' > /workspace/instance.txt\n\
+                 printf 'note-from-b\\n' > /data/note.txt\n\
+                 printf 'home-b\\n' > /home/mitibox/.env-marker\n\
+                 node -e \"const fs=require('node:fs'),cp=require('node:child_process');const out=fs.openSync('/tmp/web.log','w');cp.spawn('node',['/workspace/server.js'],{detached:true,stdio:['ignore',out,out]}).unref();\"\n\
+                 i=0; while ! grep -Fq 'listening on http://127.0.0.1:'3000 /tmp/web.log 2>/dev/null; do i=$((i+1)); [ $i -gt 50 ] && break; sleep 0.1; done; cat /tmp/web.log\n",
+                "listening on http://127.0.0.1:3000",
+            )
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    if trusted_project.is_some() {
+        for env_id in [&env_a, &env_b] {
+            let inspected = run_cli_json(&sock, &["env", "inspect", env_id]);
+            let first_shell_us = &inspected["development"]["timings"]["first_shell_us"];
+            assert!(
+                first_shell_us.is_u64(),
+                "expected first-shell timing for {env_id}: {inspected}"
+            );
+        }
+    }
 
     // Open a second independent terminal in copy-a while shell_a1 runs server.js, inspect files, then close it.
     let shell_a2 = run_cli_json(&sock, &["shell", "open", &env_a, "--detach"])["shell_id"]
@@ -650,6 +693,7 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     assert_eq!(body_b["home_marker"], "home-b");
     assert_eq!(body_b["data_note"], "note-from-b");
     assert_eq!(body_b["port"], 3000);
+    let pid_b = body_b["pid"].as_u64().unwrap();
     let hits_b_initial = body_b["hits"].as_u64().unwrap();
     assert!(hits_b_initial >= 1);
 
@@ -709,13 +753,23 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     assert_eq!(body_b2["instance"], "copy-b");
     assert_eq!(body_b2["hits"].as_u64().unwrap(), hits_b_initial + 1);
 
-    // Restart mitiboxd cleanly and confirm copy-b survives at generation 1 and copy-a stays stopped.
-    daemon1.stop_gracefully();
-    let daemon2 = DaemonProcess::spawn(&state_dir, &sock, &image);
+    // Restart without any trusted project opt-in. The running copy keeps its original profile.
+    daemon.stop_gracefully();
+    daemon = DaemonProcess::spawn(&state_dir, &sock, &image, None);
 
     let inspect_b_after_restart = run_cli_json(&sock, &["env", "inspect", &env_b]);
     assert_eq!(inspect_b_after_restart["state"]["state"], "running");
     assert_eq!(inspect_b_after_restart["run_generation"], 1);
+    if trusted_project.is_some() {
+        let retained = &inspect_b_after_restart["development"];
+        assert_eq!(retained["requested"], "trusted");
+        assert_eq!(retained["effective"], "trusted");
+        assert!(retained["fallback_reason"].is_null());
+        assert_eq!(
+            retained["enforcement"],
+            start_b["environment"]["development"]["enforcement"]
+        );
+    }
 
     let ws_b_after_restart = run_cli_json(
         &sock,
@@ -740,6 +794,12 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     let resume_a = run_cli_json(&sock, &["env", "resume", &env_a]);
     assert_eq!(resume_a["environment"]["state"]["state"], "running");
     assert_eq!(resume_a["environment"]["run_generation"], 2);
+    if trusted_project.is_some() {
+        let resumed = &resume_a["environment"]["development"];
+        assert_eq!(resumed["requested"], "trusted");
+        assert_eq!(resumed["effective"], "standard");
+        assert_eq!(resumed["fallback_reason"], "project_not_authorized");
+    }
 
     // Stale generation 1 shell attach refused.
     let stale_shell_gen1 = run_cli(
@@ -879,6 +939,7 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     assert_eq!(body_b_final["instance"], "copy-b");
     assert_eq!(body_b_final["home_marker"], "home-b");
     assert_eq!(body_b_final["data_note"], "note-from-b");
+    assert_eq!(body_b_final["pid"], pid_b);
     assert_eq!(body_b_final["hits"].as_u64().unwrap(), hits_b_initial + 2);
 
     let ws_b_final = run_cli_json(
@@ -913,7 +974,8 @@ fn standalone_cli_two_port_3000_copies_end_to_end_journey() {
     );
     assert_eq!(del_b["deleted"], true);
 
-    daemon2.stop_gracefully();
+    cleanup_guard.env_ids.clear();
+    daemon.stop_gracefully();
 
     assert_no_orphan_containers(&env_a);
     assert_no_orphan_containers(&env_b);

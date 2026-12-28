@@ -13,6 +13,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
+
+use mitibox_protocol::{DevelopmentMode, DevelopmentReport, DevelopmentTimings, ProjectId};
 
 use mitibox_protocol::{
     ApiError, Capability, CreateEnvironmentRequest, CreateEnvironmentResponse, DaemonStatus,
@@ -577,6 +580,18 @@ impl LifecycleManager {
         res
     }
 
+    async fn adopt_run(&self, rec: &mut PersistedEnvRecord, run: RunOwnership) -> Result<(), ApiError> {
+        let resources = rec.resources.clone();
+        let mut report = rec.development.clone();
+        rec.development = self
+            .call_runtime(move |rt| {
+                rt.adopt_profiled_container(&run, report.as_mut().map(|r| (&resources, r)))?;
+                Ok(report)
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn reconcile_one_env(
         &self,
         mut rec: PersistedEnvRecord,
@@ -619,11 +634,7 @@ impl LifecycleManager {
                                 .await;
                             return;
                         }
-                        let run_for_adopt = run.clone();
-                        match self
-                            .call_runtime(move |rt| rt.adopt_running_container(&run_for_adopt))
-                            .await
-                        {
+                        match self.adopt_run(&mut rec, run).await {
                             Ok(()) => {
                                 rec.capacity_reserved = true;
                                 rec.uncertain_kind = None;
@@ -749,11 +760,7 @@ impl LifecycleManager {
                                 .await;
                             return;
                         }
-                        let run_for_adopt = run.clone();
-                        match self
-                            .call_runtime(move |rt| rt.adopt_running_container(&run_for_adopt))
-                            .await
-                        {
+                        match self.adopt_run(&mut rec, run.clone()).await {
                             Ok(()) => {
                                 let pending_op = rec.pending_operation.take();
                                 rec.run_generation = run.generation;
@@ -1222,10 +1229,43 @@ impl LifecycleManager {
         res
     }
 
+    pub async fn create_development_environment(
+        &self,
+        req: CreateEnvironmentRequest,
+        project: ProjectId,
+        fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        let caps = self.runtime.info().capabilities;
+        let cap = Capability::TrustedDevelopmentV1;
+        if !caps.supports(cap) {
+            return Err(ApiError::unsupported_capability(
+                cap, caps.unsupported_reason(cap).unwrap_or("trusted development is disabled"),
+            ).with_operation_id(req.operation_id));
+        }
+        if !self.runtime.trusted_development_allowed(&project)
+            || req.rust.as_ref().is_some_and(|cfg| cfg.project_id != project)
+        {
+            return Err(ApiError::new(ErrorCode::Conflict,
+                "project is not authorized for trusted development")
+                .with_detail("reason", "project_not_authorized")
+                .with_operation_id(req.operation_id));
+        }
+        self.create_with_policy(req, fingerprint, Some(project)).await
+    }
+
     pub async fn create_environment(
         &self,
         req: CreateEnvironmentRequest,
         fingerprint: String,
+    ) -> Result<Response, ApiError> {
+        self.create_with_policy(req, fingerprint, None).await
+    }
+
+    async fn create_with_policy(
+        &self,
+        req: CreateEnvironmentRequest,
+        fingerprint: String,
+        project: Option<ProjectId>,
     ) -> Result<Response, ApiError> {
         let rt_info = self.runtime.info();
         if !rt_info.capabilities.supports(Capability::LifecycleV1) {
@@ -1274,7 +1314,7 @@ impl LifecycleManager {
         };
 
         let res = self
-            .create_environment_inner(req, fingerprint, rt_info.limits.max_environments)
+            .create_environment_inner(req, fingerprint, rt_info.limits.max_environments, project)
             .await;
         ticket.finish(&self.core, &res).await;
         res
@@ -1285,7 +1325,18 @@ impl LifecycleManager {
         req: CreateEnvironmentRequest,
         fingerprint: String,
         max_envs: u32,
+        project: Option<ProjectId>,
     ) -> Result<Response, ApiError> {
+        let started = Instant::now();
+        let mode = if project.is_some() { DevelopmentMode::Trusted } else { DevelopmentMode::Standard };
+        let mut report = DevelopmentReport {
+            project_id: project,
+            requested: mode,
+            effective: mode,
+            fallback_reason: None,
+            enforcement: None,
+            timings: DevelopmentTimings::default(),
+        };
         let op_id = req.operation_id;
         let snapshot_meta = {
             let snaps = self.call_runtime(|rt| rt.list_snapshots()).await?;
@@ -1329,6 +1380,7 @@ impl LifecycleManager {
                 declared_services: req.declared_services.clone(),
                 rust_config: req.rust.clone(),
                 rust_status: None,
+                development: Some(report.clone()),
                 storage_ownership: storage_ownership.clone(),
                 active_run: None,
                 pending_run: None,
@@ -1359,11 +1411,15 @@ impl LifecycleManager {
         };
         let own_for_rt = storage_ownership.clone();
         let provision_res = self
-            .call_runtime(move |rt| rt.provision_environment_storage(&own_for_rt, &rt_req))
+            .call_runtime(move |rt| {
+                let storage = rt.provision_profiled_storage(&own_for_rt, &rt_req, Some(&mut report))?;
+                report.timings.create_us = Some(started.elapsed().as_micros() as u64);
+                Ok((storage, report))
+            })
             .await;
 
         match provision_res {
-            Ok(provisioned) => {
+            Ok((provisioned, report)) => {
                 let mut core = self.core.lock().await;
                 let rec = core
                     .persisted
@@ -1373,6 +1429,7 @@ impl LifecycleManager {
                 rec.state = EnvironmentState::Stopped;
                 rec.pending_operation = None;
                 rec.rust_status = provisioned.rust_status;
+                rec.development = Some(report);
                 let detail = rec.to_detail();
                 let resp = Response::CreateEnvironment(CreateEnvironmentResponse {
                     environment: detail,
@@ -1447,6 +1504,19 @@ impl LifecycleManager {
         Ok(detail)
     }
 
+    pub async fn record_first_shell(&self, env_id: &EnvironmentId, generation: RunGeneration, us: u64) {
+        let mut core = self.core.lock().await;
+        let Some(report) = core.persisted.environments.get_mut(env_id)
+            .filter(|rec| rec.run_generation == generation && rec.state == EnvironmentState::Running)
+            .and_then(|rec| rec.development.as_mut()) else { return };
+        if report.timings.first_shell_us.is_none() {
+            report.timings.first_shell_us = Some(us);
+            if core.save().is_err() {
+                core.warnings.push(format!("could not persist first shell timing for {env_id}"));
+            }
+        }
+    }
+
     pub async fn start_environment(
         &self,
         op_id: OperationId,
@@ -1480,7 +1550,8 @@ impl LifecycleManager {
         env_id: EnvironmentId,
         fingerprint: String,
     ) -> Result<Response, ApiError> {
-        let (ownership, resources) = {
+        let started = Instant::now();
+        let (ownership, resources, rust, mut development) = {
             let mut core = self.core.lock().await;
             let instance_id = core.persisted.instance_id.clone();
             let rec = core
@@ -1534,6 +1605,23 @@ impl LifecycleManager {
                 RunOwnership::new(instance_id, env_id.clone(), target_gen, current_euid());
             let prev_snapshot = rec.clone();
             let mut starting = rec;
+            if let Some(report) = &mut starting.development {
+                report.enforcement = None;
+                report.timings = DevelopmentTimings {
+                    create_us: report.timings.create_us,
+                    snapshot_validation_us: report.timings.snapshot_validation_us,
+                    snapshot_index_reused: report.timings.snapshot_index_reused,
+                    ..Default::default()
+                };
+                if report.requested == DevelopmentMode::Trusted {
+                    let allowed = report.project_id.as_ref().is_some_and(|project| {
+                        self.runtime.trusted_development_allowed(project)
+                            && starting.rust_config.as_ref().map_or(true, |cfg| cfg.project_id == *project)
+                    });
+                    report.effective = if allowed { DevelopmentMode::Trusted } else { DevelopmentMode::Standard };
+                    report.fallback_reason = (!allowed).then(|| "project_not_authorized".to_string());
+                }
+            }
             starting.state = EnvironmentState::Starting;
             starting.pending_run = Some(ownership.clone());
             starting.pending_operation = Some(PendingOperation {
@@ -1551,17 +1639,24 @@ impl LifecycleManager {
                 core.persisted.environments.insert(env_id, prev_snapshot);
                 return Err(e.with_operation_id(op_id));
             }
-            (ownership, starting.resources)
+            (ownership, starting.resources, starting.rust_config, starting.development)
         };
 
         let own_for_rt = ownership.clone();
-        let res_for_rt = resources.clone();
         let start_res = self
-            .call_runtime_raw(move |rt| rt.start_owned_container(&own_for_rt, &res_for_rt))
+            .call_runtime_raw(move |rt| {
+                let cid = rt.start_profiled_container(
+                    &own_for_rt, &resources, rust.as_ref(), development.as_mut(),
+                )?;
+                if let Some(report) = &mut development {
+                    report.timings.start_us = Some(started.elapsed().as_micros() as u64);
+                }
+                Ok((cid, development))
+            })
             .await?;
 
         match start_res {
-            Ok(cid) => {
+            Ok((cid, development)) => {
                 let mut finalized = ownership;
                 finalized.container_id = Some(cid);
                 let mut core = self.core.lock().await;
@@ -1570,6 +1665,7 @@ impl LifecycleManager {
                     .environments
                     .get_mut(&env_id)
                     .expect("starting record exists");
+                rec.development = development;
                 rec.run_generation = finalized.generation;
                 rec.state = EnvironmentState::Running;
                 rec.active_run = Some(finalized);

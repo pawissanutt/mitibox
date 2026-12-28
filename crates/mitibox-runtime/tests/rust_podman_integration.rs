@@ -664,10 +664,9 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
 
     let policy =
         RustDependencyPolicy::with_allowed_projects(boundary.clone(), [project_id.clone()]);
-    let runtime = Arc::new(
-        PodmanRuntime::new(make_podman_config(&state_dir, node_image, rust_image.clone(), policy.clone()))
-            .unwrap(),
-    );
+    let mut config = make_podman_config(&state_dir, node_image, rust_image.clone(), policy.clone());
+    config.trusted_dev_projects.insert(project_id.clone());
+    let runtime = Arc::new(PodmanRuntime::new(config).unwrap());
     let daemon = MitiBoxDaemon::start(DaemonConfig::new(&sock_path), runtime.clone())
         .await
         .unwrap();
@@ -813,16 +812,24 @@ async fn rust_env_blocks_dependency_mutation_enforces_lockfile_change_denies_unr
     }
 
     // 4. Start valid env and attempt mutation of immutable deps & /.cargo/config.toml + in-guest lockfile change.
+    let create = CreateEnvironmentRequest {
+        operation_id: OperationId::parse("op_rm_create_ok").unwrap(),
+        snapshot_id: snap.snapshot.snapshot_id,
+        name: Some("mut-test".to_string()),
+        resources: profile,
+        declared_services: vec![],
+        profile: EnvironmentProfile::RustShell,
+        rust: Some(ok_cfg.clone()),
+    };
+    let mut mismatched = create.clone();
+    mismatched.rust.as_mut().unwrap().project_id = ProjectId::parse("different").unwrap();
+    let refused = client
+        .create_development_environment(mismatched, project_id.clone())
+        .await;
+    assert!(matches!(refused, Err(ClientError::Api(e))
+        if e.details.get("reason").map(String::as_str) == Some("project_not_authorized")));
     let env = client
-        .create_environment(CreateEnvironmentRequest {
-            operation_id: OperationId::parse("op_rm_create_ok").unwrap(),
-            snapshot_id: snap.snapshot.snapshot_id,
-            name: Some("mut-test".to_string()),
-            resources: profile,
-            declared_services: vec![],
-            profile: EnvironmentProfile::RustShell,
-            rust: Some(ok_cfg.clone()),
-        })
+        .create_development_environment(create, project_id.clone())
         .await
         .unwrap()
         .environment;

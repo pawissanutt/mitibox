@@ -37,6 +37,8 @@ pub enum Capability {
     RustWarmSeedV1,
     /// Bounded Rust cache storage governance, status accounting, active pin protection, and safe cleanup.
     RustCacheManagementV1,
+    /// Opt-in trusted development environment creation (protocol 1.1 and later).
+    TrustedDevelopmentV1,
 }
 
 impl Capability {
@@ -50,7 +52,24 @@ impl Capability {
         Capability::RustCompilerCacheV1,
         Capability::RustWarmSeedV1,
         Capability::RustCacheManagementV1,
+        Capability::TrustedDevelopmentV1,
     ];
+
+    /// Whether the capability is defined by the negotiated v1 protocol version.
+    pub const fn is_defined_in(self, version: ProtocolVersion) -> bool {
+        match self {
+            Self::LifecycleV1
+            | Self::SnapshotImportV1
+            | Self::ShellAttachV1
+            | Self::ServiceStreamV1
+            | Self::StreamCancellationV1
+            | Self::RustOfflineDepsV1
+            | Self::RustCompilerCacheV1
+            | Self::RustWarmSeedV1
+            | Self::RustCacheManagementV1 => true,
+            Self::TrustedDevelopmentV1 => version.minor >= 1,
+        }
+    }
 }
 
 impl fmt::Display for Capability {
@@ -65,6 +84,7 @@ impl fmt::Display for Capability {
             Self::RustCompilerCacheV1 => "rust_compiler_cache_v1",
             Self::RustWarmSeedV1 => "rust_warm_seed_v1",
             Self::RustCacheManagementV1 => "rust_cache_management_v1",
+            Self::TrustedDevelopmentV1 => "trusted_development_v1",
         };
         f.write_str(s)
     }
@@ -945,6 +965,13 @@ pub struct CapabilitySet {
 }
 
 impl CapabilitySet {
+    /// Hide capabilities that a strict client of the negotiated version cannot decode.
+    pub fn retain_for_version(&mut self, version: ProtocolVersion) {
+        self.supported.retain(|cap| cap.is_defined_in(version));
+        self.unsupported
+            .retain(|entry| entry.capability.is_defined_in(version));
+    }
+
     pub fn supports(&self, cap: Capability) -> bool {
         self.supported.contains(&cap)
     }
@@ -1170,6 +1197,51 @@ pub struct EnvironmentSummary {
     pub run_generation: RunGeneration,
 }
 
+/// Requested or effective development environment mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevelopmentMode {
+    Standard,
+    Trusted,
+}
+
+/// Limits enforced for the environment's development mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceEnforcement {
+    pub cpu_millicores: u32,
+    pub memory_mib: u32,
+    pub pids_max: u32,
+    pub persistent_quota_bytes: u64,
+    pub tmpfs_mib: u32,
+}
+
+/// Measured development lifecycle phases, in microseconds where applicable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DevelopmentTimings {
+    pub create_us: Option<u64>,
+    pub snapshot_validation_us: Option<u64>,
+    pub snapshot_index_reused: bool,
+    pub start_us: Option<u64>,
+    pub start_validation_us: Option<u64>,
+    pub quota_mount_us: Option<u64>,
+    pub first_shell_us: Option<u64>,
+    pub container_inspections: u32,
+}
+
+/// Requested and effective development mode, enforcement, and measured timings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentReport {
+    pub project_id: Option<ProjectId>,
+    pub requested: DevelopmentMode,
+    pub effective: DevelopmentMode,
+    pub fallback_reason: Option<String>,
+    pub enforcement: Option<ResourceEnforcement>,
+    pub timings: DevelopmentTimings,
+}
+
 /// Detailed view of an environment (contains no Podman container IDs or host paths).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1189,6 +1261,9 @@ pub struct EnvironmentDetail {
     pub active_service_streams: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust: Option<Box<RustEnvironmentStatus>>,
+    /// Development mode and diagnostics (protocol 1.1 and later).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development: Option<Box<DevelopmentReport>>,
 }
 
 /// Supported bounded snapshot archive formats.
@@ -1410,6 +1485,33 @@ pub fn validate_env_name(name: &str) -> Result<(), ValidationError> {
 mod tests {
     use super::*;
     use crate::frame::{Frame, FrameLimits};
+
+    #[test]
+    fn capability_set_hides_new_variants_from_v1_0() {
+        let trusted = Capability::TrustedDevelopmentV1;
+        for supported in [false, true] {
+            let mut capabilities = CapabilitySet::default();
+            capabilities.supported.insert(Capability::LifecycleV1);
+            if supported {
+                capabilities.supported.insert(trusted);
+            } else {
+                capabilities.unsupported.push(UnsupportedCapability {
+                    capability: trusted,
+                    reason: "unavailable".to_string(),
+                });
+            }
+            let mut modern = capabilities.clone();
+            modern.retain_for_version(ProtocolVersion::new(1, 1));
+            assert_eq!(modern, capabilities);
+
+            capabilities.retain_for_version(ProtocolVersion::new(1, 0));
+            assert_eq!(
+                capabilities.supported,
+                BTreeSet::from([Capability::LifecycleV1])
+            );
+            assert!(capabilities.unsupported.is_empty());
+        }
+    }
 
     #[test]
     fn shell_close_reason_round_trips_through_stream_reset_frame() {

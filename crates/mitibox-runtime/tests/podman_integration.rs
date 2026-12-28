@@ -1310,6 +1310,7 @@ async fn podman_interrupted_create_and_delete_cleanup() {
         mitibox_daemon::PersistedEnvRecord {
             env_id: staging_env_id.clone(),
             name: Some("partial-create".to_string()),
+            development: None,
             snapshot_id: snap.snapshot.snapshot_id,
             snapshot_digest: snap.snapshot.digest,
             state: EnvironmentState::Creating,

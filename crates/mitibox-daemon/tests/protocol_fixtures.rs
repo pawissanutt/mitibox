@@ -6,11 +6,11 @@ use mitibox_daemon::{DaemonConfig, MitiBoxDaemon};
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
 use mitibox_protocol::messages::ResponseOutcome;
 use mitibox_protocol::{
-    Capability, CreateEnvironmentRequest, DeclaredService, EnvironmentState, ErrorCode, Frame,
-    FrameLimits, FrameType, HelloRequest, ImportSnapshotRequest, OpenServiceStreamRequest,
-    OpenShellRequest, OperationId, ProtocolVersion, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ResourceProfile, RunGeneration, ShellMode, SnapshotDigest, SnapshotFormat,
-    CONTROL_STREAM_ID, PROTOCOL_VERSION,
+    Capability, CreateDevelopmentEnvironmentRequest, CreateEnvironmentRequest, DeclaredService,
+    DevelopmentMode, EnvironmentState, ErrorCode, Frame, FrameLimits, FrameType, HelloRequest,
+    ImportSnapshotRequest, OpenServiceStreamRequest, OpenShellRequest, OperationId, ProjectId,
+    ProtocolVersion, Request, RequestEnvelope, ResourceProfile, Response, ResponseEnvelope,
+    RunGeneration, ShellMode, SnapshotDigest, SnapshotFormat, CONTROL_STREAM_ID, PROTOCOL_VERSION,
 };
 use mitibox_runtime::{FakeRuntime, UstarBuilder};
 use serde_json::Value;
@@ -223,6 +223,155 @@ async fn fixture_client_compatibility_and_no_podman_handles_leaked() {
         ClientError::Api(api) => assert_eq!(api.code, ErrorCode::UnsupportedCapability),
         other => panic!("expected Api(UnsupportedCapability), got {other:?}"),
     }
+
+    daemon.shutdown().await;
+}
+
+async fn control_rpc(stream: &mut UnixStream, request_id: u64, request: Request) -> Value {
+    let frame = Frame::control_json(&RequestEnvelope {
+        request_id,
+        request,
+    })
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    let frame = read_frame(stream, FrameLimits::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.frame_type, FrameType::ControlJson);
+    assert_eq!(frame.stream_id, CONTROL_STREAM_ID);
+    let response: Value = serde_json::from_slice(&frame.payload).unwrap();
+    assert_eq!(response["request_id"], request_id);
+    response
+}
+
+#[tokio::test]
+async fn strict_v1_0_replies_hide_development_even_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("private/mitiboxd.sock");
+    let runtime = Arc::new(FakeRuntime::default_fake());
+    let daemon = MitiBoxDaemon::start(DaemonConfig::new(&sock), runtime)
+        .await
+        .unwrap();
+
+    let mut legacy = UnixStream::connect(daemon.socket_path()).await.unwrap();
+    let hello = control_rpc(
+        &mut legacy,
+        1,
+        Request::Hello(HelloRequest {
+            client_version: ProtocolVersion::new(1, 0),
+            client_name: "strict-legacy-client".to_string(),
+            client_impl_version: None,
+            required_capabilities: vec![Capability::LifecycleV1],
+        }),
+    )
+    .await;
+    assert_eq!(hello["response"]["data"]["negotiated_version"]["minor"], 0);
+    let status = control_rpc(&mut legacy, 2, Request::Status).await;
+    for (reply, kind) in [(hello, "hello"), (status, "status")] {
+        assert_eq!(reply["response"]["kind"], kind);
+        let capabilities = &reply["response"]["data"]["capabilities"];
+        assert!(capabilities["supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cap| cap == "lifecycle_v1"));
+        assert!(!capabilities.to_string().contains("trusted_development_v1"));
+    }
+
+    let mut modern = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    assert!(modern
+        .status()
+        .await
+        .unwrap()
+        .capabilities
+        .unsupported_reason(Capability::TrustedDevelopmentV1)
+        .is_some());
+    let archive = build_sample_archive(b"console.log('v1.0');\n");
+    let snap = modern
+        .import_snapshot(
+            OperationId::parse("op_wire_snapshot").unwrap(),
+            SnapshotFormat::UstarV1,
+            &archive,
+        )
+        .await
+        .unwrap();
+    let create = CreateEnvironmentRequest {
+        operation_id: OperationId::parse("op_wire_create").unwrap(),
+        snapshot_id: snap.snapshot.snapshot_id,
+        name: None,
+        resources: ResourceProfile::default(),
+        declared_services: vec![],
+        profile: mitibox_protocol::EnvironmentProfile::NodeShell,
+        rust: None,
+    };
+    let project_id = ProjectId::parse("wire-compatibility").unwrap();
+    let rejected = control_rpc(
+        &mut legacy,
+        3,
+        Request::CreateDevelopmentEnvironment(CreateDevelopmentEnvironmentRequest {
+            create: create.clone(),
+            project_id: project_id.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], "unsupported_capability");
+    assert_eq!(
+        rejected["error"]["operation_id"],
+        create.operation_id.as_str()
+    );
+    assert_eq!(
+        rejected["error"]["details"]["reason"],
+        "requires negotiated protocol version 1.1 or later"
+    );
+    assert!(matches!(
+        modern.create_development_environment(create.clone(), project_id).await,
+        Err(ClientError::Api(api)) if api.code == ErrorCode::UnsupportedCapability
+    ));
+
+    let created = modern.create_environment(create.clone()).await.unwrap();
+    assert_eq!(
+        created.environment.development.as_ref().unwrap().effective,
+        DevelopmentMode::Standard
+    );
+    let env_id = created.environment.env_id;
+    let start = Request::StartEnvironment {
+        operation_id: OperationId::parse("op_wire_start").unwrap(),
+        env_id: env_id.clone(),
+    };
+    let stop = Request::StopEnvironment {
+        operation_id: OperationId::parse("op_wire_stop").unwrap(),
+        env_id: env_id.clone(),
+        expected_generation: Some(RunGeneration::new(1)),
+    };
+    let cases = [
+        (
+            Request::CreateEnvironment(create.clone()),
+            "create_environment",
+            Some(true),
+        ),
+        (
+            Request::InspectEnvironment { env_id },
+            "inspect_environment",
+            None,
+        ),
+        (start.clone(), "start_environment", Some(false)),
+        (start, "start_environment", Some(true)),
+        (stop.clone(), "stop_environment", Some(false)),
+        (stop, "stop_environment", Some(true)),
+    ];
+    for (i, (request, kind, replayed)) in cases.into_iter().enumerate() {
+        let reply = control_rpc(&mut legacy, 4 + i as u64, request).await;
+        assert_eq!(reply["response"]["kind"], kind, "{reply}");
+        let data = &reply["response"]["data"];
+        assert_eq!(data["replayed"].as_bool(), replayed);
+        let detail = data["environment"].as_object().unwrap();
+        assert!(!detail.contains_key("development"), "{reply}");
+    }
+
+    let replay = modern.create_environment(create).await.unwrap();
+    assert!(replay.replayed);
+    assert!(replay.environment.development.is_some());
 
     daemon.shutdown().await;
 }

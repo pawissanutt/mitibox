@@ -142,6 +142,20 @@ pub trait RuntimeAdapter: Send + Sync {
         req: &RuntimeCreateEnv,
     ) -> Result<ProvisionedStorage, ApiError>;
 
+    /// Owner policy is runtime configuration, never part of a snapshot or client request.
+    fn trusted_development_allowed(&self, _project: &mitibox_protocol::ProjectId) -> bool {
+        false
+    }
+
+    fn provision_profiled_storage(
+        &self,
+        ownership: &StorageOwnership,
+        req: &RuntimeCreateEnv,
+        _report: Option<&mut mitibox_protocol::DevelopmentReport>,
+    ) -> Result<ProvisionedStorage, ApiError> {
+        self.provision_environment_storage(ownership, req)
+    }
+
     /// Inspect environment storage ownership without following symlinks.
     fn inspect_environment_storage(
         &self,
@@ -161,8 +175,27 @@ pub trait RuntimeAdapter: Send + Sync {
         resources: &ResourceProfile,
     ) -> Result<String, StartContainerError>;
 
+    fn start_profiled_container(
+        &self,
+        ownership: &RunOwnership,
+        resources: &ResourceProfile,
+        _rust: Option<&RustEnvironmentConfig>,
+        _report: Option<&mut mitibox_protocol::DevelopmentReport>,
+    ) -> Result<String, StartContainerError> {
+        self.start_owned_container(ownership, resources)
+    }
+
     /// Register an already-running container as active after verifying exact `ownership`.
     fn adopt_running_container(&self, ownership: &RunOwnership) -> Result<(), ApiError>;
+
+    /// Recheck observed limits when recovering a run, including an interrupted start.
+    fn adopt_profiled_container(
+        &self,
+        ownership: &RunOwnership,
+        _profile: Option<(&ResourceProfile, &mut mitibox_protocol::DevelopmentReport)>,
+    ) -> Result<(), ApiError> {
+        self.adopt_running_container(ownership)
+    }
 
     /// Stop an exactly verified owned container, wait for verified exit, and clean up its mount.
     fn stop_and_verify_owned_container(&self, ownership: &RunOwnership) -> Result<(), ApiError>;

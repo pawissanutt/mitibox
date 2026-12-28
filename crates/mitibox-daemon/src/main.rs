@@ -59,6 +59,10 @@ struct Cli {
     #[arg(long, env = "MITIBOX_PODMAN_BIN", default_value = "podman")]
     podman_bin: PathBuf,
 
+    /// Allow trusted development for this project (repeat for each project).
+    #[arg(long = "trusted-dev-project")]
+    trusted_dev_projects: Vec<String>,
+
     /// Opt-in digest-pinned offline Rust profile image (<repo>@sha256:<64 hex>).
     #[arg(long, env = "MITIBOX_RUST_IMAGE")]
     rust_image: Option<String>,
@@ -158,6 +162,10 @@ async fn main() -> ExitCode {
         &'static str,
         Option<PathBuf>,
     ) = if cli.fake_runtime {
+        if !cli.trusted_dev_projects.is_empty() {
+            eprintln!("error: --trusted-dev-project requires rootless Podman");
+            return ExitCode::from(2);
+        }
         (
             Arc::new(FakeRuntime::default_fake()),
             "fake-runtime",
@@ -189,6 +197,15 @@ async fn main() -> ExitCode {
             },
         };
         let mut cfg = PodmanRuntimeConfig::new(&state_dir, pinned_image);
+        for raw in cli.trusted_dev_projects {
+            match ProjectId::parse(raw) {
+                Ok(project) => { cfg.trusted_dev_projects.insert(project); }
+                Err(err) => {
+                    eprintln!("error: invalid --trusted-dev-project: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
         cfg.podman_bin = cli.podman_bin;
         cfg.quotafs_bin = cli.quotafs_bin;
         let mut cache_budgets = RustCacheBudgetConfig::default();

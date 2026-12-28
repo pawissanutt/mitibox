@@ -1,3 +1,4 @@
+mod development;
 mod error;
 mod service_cmd;
 mod shell_cmd;
@@ -514,6 +515,9 @@ struct EnvCreateArgs {
     /// Container profile (`node-shell` default, or opt-in `rust-shell`).
     #[arg(long, value_enum, default_value_t = ProfileArg::NodeShell)]
     profile: ProfileArg,
+    /// Request trusted development for a project allowed by mitiboxd.
+    #[arg(long, value_name = "PROJECT")]
+    trusted_dev_project: Option<String>,
     /// Authorized project identifier (required for `--profile rust-shell`).
     #[arg(long)]
     project: Option<String>,
@@ -912,6 +916,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         detail.resources.max_service_streams,
                         detail.resources.network,
                     );
+                    development::print_development(&detail);
                     println!("shells:     {} active shell(s)", detail.active_shells);
                     println!(
                         "streams:    {} active service stream(s)",
@@ -1008,6 +1013,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     from_dir,
                     from_archive,
                     name,
+                    trusted_dev_project,
                     profile,
                     project,
                     trust_boundary,
@@ -1036,6 +1042,18 @@ async fn run(cli: Cli) -> Result<i32, String> {
                     max_service_streams,
                     op_id,
                 } = *args;
+                let trusted_project = trusted_dev_project.map(ProjectId::parse)
+                    .transpose().map_err(|e| e.to_string())?;
+                if let Some(id) = &trusted_project {
+                    if project.as_deref().is_some_and(|p| p != id.as_str()) {
+                        return Err("--project and --trusted-dev-project must match".to_string());
+                    }
+                    let cap = mitibox_protocol::Capability::TrustedDevelopmentV1;
+                    if !client.capabilities().supports(cap) {
+                        return Err(client.capabilities().unsupported_reason(cap)
+                            .unwrap_or("this daemon does not support trusted development").to_string());
+                    }
+                }
                 let snapshot_id = if let Some(raw_snap) = snapshot {
                     SnapshotId::parse(raw_snap).map_err(|e| e.to_string())?
                 } else if let Some(dir_path) = from_dir {
@@ -1198,18 +1216,19 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         )
                     }
                 };
-                let resp = client
-                    .create_environment(CreateEnvironmentRequest {
-                        operation_id,
-                        snapshot_id,
-                        name,
-                        resources,
-                        declared_services,
-                        profile: env_profile,
-                        rust: rust_cfg,
-                    })
-                    .await
-                    .map_err(|e| format_client_error(&e, &socket_path))?;
+                let create = CreateEnvironmentRequest {
+                    operation_id,
+                    snapshot_id,
+                    name,
+                    resources,
+                    declared_services,
+                    profile: env_profile,
+                    rust: rust_cfg,
+                };
+                let resp = match trusted_project {
+                    Some(project) => client.create_development_environment(create, project).await,
+                    None => client.create_environment(create).await,
+                }.map_err(|e| format_client_error(&e, &socket_path))?;
                 if cli.json {
                     println!(
                         "{}",
@@ -1223,6 +1242,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         resp.environment.snapshot_id,
                         resp.replayed
                     );
+                    development::print_requested_development(&resp.environment);
                 }
                 Ok(0)
             }
@@ -1243,6 +1263,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         "started env_id={} generation={} replayed={}",
                         resp.environment.env_id, resp.environment.run_generation, resp.replayed
                     );
+                    development::print_requested_development(&resp.environment);
                 }
                 Ok(0)
             }
@@ -1263,6 +1284,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         "resumed env_id={} generation={} replayed={}",
                         resp.environment.env_id, resp.environment.run_generation, resp.replayed
                     );
+                    development::print_requested_development(&resp.environment);
                 }
                 Ok(0)
             }

@@ -138,6 +138,8 @@ pub struct PersistedEnvRecord {
     pub rust_config: Option<RustEnvironmentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_status: Option<RustEnvironmentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development: Option<mitibox_protocol::DevelopmentReport>,
     pub storage_ownership: StorageOwnership,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunOwnership>,
@@ -177,6 +179,12 @@ impl PersistedEnvRecord {
             active_shells: 0,
             active_service_streams: 0,
             rust: self.rust_status.clone().map(Box::new),
+            development: self.development.clone().map(|mut report| {
+                if self.state != EnvironmentState::Running {
+                    report.enforcement = None;
+                }
+                Box::new(report)
+            }),
         }
     }
 }
@@ -458,6 +466,7 @@ mod tests {
                 declared_services: Vec::new(),
                 rust_config: None,
                 rust_status: None,
+                development: None,
                 storage_ownership: StorageOwnership {
                     instance_id: inst.clone(),
                     env_id: env_id.clone(),

@@ -75,7 +75,10 @@ use crate::rust_warm_seed::{
     read_overlay_file, verify_rust_warm_seed_for_clone, verify_rust_warm_seed_integrity,
     OverlayStagingPlan, WarmSeedValidationOutcome, WorkspaceDiffStats,
 };
-use crate::snapshot::{extract_validated_ustar_snapshot, validate_ustar_snapshot, SnapshotEntryKind};
+use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind, SnapshotIndex};
+use mitibox_protocol::{DevelopmentMode, DevelopmentReport, ProjectId};
+
+mod enforcement;
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -272,6 +275,8 @@ pub struct PodmanRuntimeConfig {
     /// Optional explicit allowlist of approved pinned images. When non-empty, `image` must appear
     /// in this list.
     pub approved_images: Vec<PinnedImageRef>,
+    /// Explicit owner authorization for the trusted startup path. Empty by default.
+    pub trusted_dev_projects: BTreeSet<ProjectId>,
     /// Optional opt-in offline Rust profile configuration. When `None`, `rust_offline_deps_v1`
     /// is explicitly reported unsupported and the Node/web profile is unchanged.
     pub rust_profile: Option<RustProfileConfig>,
@@ -292,6 +297,7 @@ impl PodmanRuntimeConfig {
             state_dir: state_dir.into(),
             image,
             approved_images: Vec::new(),
+            trusted_dev_projects: BTreeSet::new(),
             rust_profile: None,
             cache_budgets: RustCacheBudgetConfig::default(),
             quotafs_bin: None,
@@ -1402,6 +1408,7 @@ impl StandaloneEnvRecord {
             active_shells: 0,
             active_service_streams: 0,
             rust: self.rust_status.clone().map(Box::new),
+            development: None,
         }
     }
 }
@@ -1425,6 +1432,7 @@ pub struct PodmanRuntime {
     preflight: PreflightReport,
     standalone_instance_id: RuntimeInstanceId,
     state: Mutex<PodmanState>,
+    snapshot_index: SnapshotIndex,
 }
 
 fn load_persisted_snapshots(
@@ -1485,6 +1493,7 @@ impl PodmanRuntime {
             config,
             preflight,
             standalone_instance_id: RuntimeInstanceId::generate(),
+            snapshot_index: SnapshotIndex::default(),
             state: Mutex::new(PodmanState {
                 next_seq: 0,
                 snapshots,
@@ -1670,6 +1679,9 @@ impl PodmanRuntime {
         set.insert(Capability::ServiceStreamV1);
         set.insert(Capability::ShellAttachV1);
         set.insert(Capability::StreamCancellationV1);
+        if !self.config.trusted_dev_projects.is_empty() {
+            set.insert(Capability::TrustedDevelopmentV1);
+        }
         if let Some(ref rp) = self.preflight.rust_profile {
             set.insert(Capability::RustOfflineDepsV1);
             set.insert(Capability::RustCacheManagementV1);
@@ -1710,6 +1722,7 @@ impl PodmanRuntime {
                     Capability::RustCacheManagementV1 => {
                         "bounded Rust cache storage management requires --rust-image <repo>@sha256:<digest>"
                     }
+                    Capability::TrustedDevelopmentV1 => "no project enabled with --trusted-dev-project",
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
                     Capability::StreamCancellationV1 => "stream cancellation disabled",
@@ -1735,6 +1748,23 @@ impl PodmanRuntime {
                 .unsupported_reason(cap)
                 .unwrap_or("not supported by Podman runtime");
             Err(ApiError::unsupported_capability(cap, reason))
+        }
+    }
+
+    fn authorize_development(
+        &self,
+        report: Option<&DevelopmentReport>,
+        rust: Option<&RustEnvironmentConfig>,
+    ) -> Result<bool, ApiError> {
+        let Some(report) = report.filter(|r| r.effective == DevelopmentMode::Trusted) else {
+            return Ok(false);
+        };
+        if report.requested == DevelopmentMode::Trusted && report.project_id.as_ref().is_some_and(|id| {
+            self.trusted_development_allowed(id) && rust.map_or(true, |cfg| cfg.project_id == *id)
+        }) {
+            Ok(true)
+        } else {
+            Err(ApiError::new(ErrorCode::Conflict, "project is not authorized for trusted development"))
         }
     }
 
@@ -1769,12 +1799,23 @@ impl PodmanRuntime {
         expected_id: Option<&str>,
         expected_name: Option<&str>,
     ) -> Result<Option<ObservedContainer>, ApiError> {
+        self.inspect_with_details(target, expected_id, expected_name)
+            .map(|(observed, _)| observed)
+    }
+
+    fn inspect_with_details(
+        &self,
+        target: &str,
+        expected_id: Option<&str>,
+        expected_name: Option<&str>,
+    ) -> Result<(Option<ObservedContainer>, Option<Vec<u8>>), ApiError> {
         let out = run_command(
             &self.config.podman_bin,
             &["inspect", "--format", "json", target],
         )?;
         if out.status.success() {
-            return parse_podman_inspect_json(&out.stdout).map(Some);
+            let observed = parse_podman_inspect_json(&out.stdout)?;
+            return Ok((Some(observed), Some(out.stdout)));
         }
         // Distinguish genuinely absent container from Podman backend errors by cross-checking
         // `podman ps -a --no-trunc --format json`.
@@ -1785,7 +1826,7 @@ impl PodmanRuntime {
                 || c.container_id == target
                 || c.container_name == target
         });
-        Ok(found)
+        Ok((found, None))
     }
 
     fn verify_env_dir_for_run(&self, ownership: &RunOwnership) -> Result<PathBuf, ApiError> {
@@ -1933,7 +1974,11 @@ impl PodmanRuntime {
                 ),
             ));
         }
-        let items: Vec<Value> = serde_json::from_slice(&out.stdout).map_err(|e| {
+        Self::netns_from_inspection(&out.stdout)
+    }
+
+    fn netns_from_inspection(bytes: &[u8]) -> Result<ContainerNetnsTarget, ApiError> {
+        let items: Vec<Value> = serde_json::from_slice(bytes).map_err(|e| {
             ApiError::new(
                 ErrorCode::ServiceUnavailable,
                 format!("invalid container inspect JSON: {e}"),
@@ -2210,6 +2255,10 @@ impl RuntimeAdapter for PodmanRuntime {
         )?;
 
         let snapshot_id = derive_opaque_snapshot_id(&validated.digest);
+        let validated = Arc::new(validated);
+        if !self.config.trusted_dev_projects.is_empty() {
+            self.snapshot_index.remember(&self.config.limits.snapshot, validated.clone());
+        }
         {
             let state = self.state.lock().expect("podman state lock");
             if let Some(existing_id) = state.snapshots_by_digest.get(&validated.digest) {
@@ -2237,12 +2286,26 @@ impl RuntimeAdapter for PodmanRuntime {
         Ok(state.snapshots.values().cloned().collect())
     }
 
+    fn trusted_development_allowed(&self, project: &ProjectId) -> bool {
+        self.config.trusted_dev_projects.contains(project)
+    }
+
     fn provision_environment_storage(
         &self,
         ownership: &StorageOwnership,
         req: &RuntimeCreateEnv,
     ) -> Result<ProvisionedStorage, ApiError> {
+        self.provision_profiled_storage(ownership, req, None)
+    }
+
+    fn provision_profiled_storage(
+        &self,
+        ownership: &StorageOwnership,
+        req: &RuntimeCreateEnv,
+        report: Option<&mut DevelopmentReport>,
+    ) -> Result<ProvisionedStorage, ApiError> {
         self.require_capability(Capability::LifecycleV1)?;
+        let trusted = self.authorize_development(report.as_deref(), req.rust.as_ref())?;
         req.resources.validate()?;
         if req.resources.network != NetworkMode::Offline {
             return Err(ApiError::new(
@@ -2334,6 +2397,18 @@ impl RuntimeAdapter for PodmanRuntime {
             let archive_bytes = read_file_nofollow(&snapshot_archive_path)
                 .map_err(|e| runtime_err(format!("failed to read stored snapshot archive: {e}")))?;
 
+            let validating = Instant::now();
+            let checked = self.snapshot_index.check(
+                &archive_bytes, &snapshot.digest, &self.config.limits.snapshot, trusted,
+            )?;
+            let validated_snap = &*checked.metadata;
+            if validated_snap.to_metadata(snapshot.snapshot_id.clone()) != snapshot {
+                return Err(ApiError::new(ErrorCode::SnapshotInvalid, "snapshot metadata mismatch"));
+            }
+            if let Some(report) = report {
+                report.timings.snapshot_validation_us = Some(validating.elapsed().as_micros() as u64);
+                report.timings.snapshot_index_reused = checked.reused;
+            }
             if req.profile == EnvironmentProfile::RustShell {
                 let rust_profile = self.preflight.rust_profile.as_ref().ok_or_else(|| {
                     ApiError::unsupported_capability(
@@ -2342,11 +2417,6 @@ impl RuntimeAdapter for PodmanRuntime {
                     )
                 })?;
                 let rust_cfg = req.rust.as_ref().expect("validated rust config");
-                let validated_snap = validate_ustar_snapshot(
-                    &archive_bytes,
-                    Some(&snapshot.digest),
-                    &self.config.limits.snapshot,
-                )?;
                 let lock_bytes_opt = validated_snap.entries.iter().find_map(|entry| {
                     if entry.path == "Cargo.lock" {
                         if let SnapshotEntryKind::File { size } = entry.kind {
@@ -2412,7 +2482,7 @@ impl RuntimeAdapter for PodmanRuntime {
                         &rust_profile.toolchain,
                         &self.preflight.cow_capabilities,
                         rust_cfg,
-                        &validated_snap,
+                        validated_snap,
                         &archive_bytes,
                         lock_str,
                     )? {
@@ -2526,7 +2596,7 @@ impl RuntimeAdapter for PodmanRuntime {
                                     let diff = apply_snapshot_diff_to_workspace(
                                         &backing.join("project"),
                                         &verified_seed.manifest,
-                                        &validated_snap,
+                                        validated_snap,
                                         &archive_bytes,
                                     )?;
                                     let delta = measure_env_private_delta_allocation(&staging_dir, false)?;
@@ -2567,12 +2637,7 @@ impl RuntimeAdapter for PodmanRuntime {
                                         self.preflight.cow_capabilities.filesystem_type.clone(),
                                     ));
                             }
-                            extract_validated_ustar_snapshot(
-                                &archive_bytes,
-                                &snapshot.digest,
-                                &self.config.limits.snapshot,
-                                &backing.join("project"),
-                            )?;
+                            checked.extract(&backing.join("project"))?;
                             status.warm_seed = Some(fallback_warm_seed_report(
                                 &ws_cfg.seed_id,
                                 ws_cfg.mode,
@@ -2583,12 +2648,7 @@ impl RuntimeAdapter for PodmanRuntime {
                         }
                     }
                 } else {
-                    extract_validated_ustar_snapshot(
-                        &archive_bytes,
-                        &snapshot.digest,
-                        &self.config.limits.snapshot,
-                        &backing.join("project"),
-                    )?;
+                    checked.extract(&backing.join("project"))?;
                 }
 
                 let profile_marker = EnvProfileMarker {
@@ -2606,12 +2666,7 @@ impl RuntimeAdapter for PodmanRuntime {
                 write_atomic_private(&staging_dir.join(PROFILE_MARKER_FILE), &profile_bytes)?;
                 rust_status = Some(status);
             } else {
-                extract_validated_ustar_snapshot(
-                    &archive_bytes,
-                    &snapshot.digest,
-                    &self.config.limits.snapshot,
-                    &backing.join("project"),
-                )?;
+                checked.extract(&backing.join("project"))?;
             }
 
             let marker_bytes = serde_json::to_vec(ownership).map_err(|e| {
@@ -2815,6 +2870,20 @@ impl RuntimeAdapter for PodmanRuntime {
         ownership: &RunOwnership,
         resources: &ResourceProfile,
     ) -> Result<String, StartContainerError> {
+        self.start_profiled_container(ownership, resources, None, None)
+    }
+
+    fn start_profiled_container(
+        &self,
+        ownership: &RunOwnership,
+        resources: &ResourceProfile,
+        expected_rust: Option<&RustEnvironmentConfig>,
+        mut report: Option<&mut DevelopmentReport>,
+    ) -> Result<String, StartContainerError> {
+        let validating = Instant::now();
+        let trusted = self.authorize_development(report.as_deref(), expected_rust)
+            .map_err(StartContainerError::FailedCleanedUp)?;
+        let requested = report.as_ref().is_some_and(|r| r.requested == DevelopmentMode::Trusted);
         if let Err(e) = self.require_capability(Capability::LifecycleV1) {
             return Err(StartContainerError::FailedCleanedUp(e));
         }
@@ -2864,6 +2933,13 @@ impl RuntimeAdapter for PodmanRuntime {
                         )));
                     }
                 };
+                if requested && (marker.profile != EnvironmentProfile::RustShell
+                    || marker.rust.as_ref() != expected_rust)
+                {
+                    return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                        ErrorCode::Conflict, "environment profile changed since creation",
+                    )));
+                }
                 if marker.profile == EnvironmentProfile::RustShell {
                     let rust_profile = match self.preflight.rust_profile.as_ref() {
                         Some(rp) => rp,
@@ -2911,6 +2987,16 @@ impl RuntimeAdapter for PodmanRuntime {
                                     )
                                     .with_detail("reason", "project_or_trust_boundary_denied"),
                                 ));
+                            }
+                            if requested && (seed_manifest.image_digest != rust_profile.image.digest()
+                                || rust_profile.toolchain.to_record(Some(&seed_manifest.toolchain.target)).as_ref().ok() != Some(&seed_manifest.toolchain)
+                                || Some(&seed_manifest.dep_bundle_id) != rust_cfg.dep_bundle_id.as_ref()
+                                || seed_manifest.build_settings != ws.build_settings
+                                || rust_cfg.warm_seed.as_ref().map(|s| &s.seed_id) != Some(&ws.seed_id))
+                            {
+                                return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                                    ErrorCode::Conflict, "warm seed inputs changed since creation",
+                                )));
                             }
                             let (spec_path, lock_res) = if ws.mechanism == CowMechanism::KernelOverlay {
                                 let spec_name = ws
@@ -3048,6 +3134,11 @@ impl RuntimeAdapter for PodmanRuntime {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if requested && expected_rust.is_some() {
+                    return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                        ErrorCode::Conflict, "Rust environment profile marker is missing",
+                    )));
+                }
                 (self.preflight.resolved_image_id.as_str(), None, None)
             }
             Err(e) => {
@@ -3057,6 +3148,10 @@ impl RuntimeAdapter for PodmanRuntime {
             }
         };
 
+        if let Some(r) = report.as_deref_mut() {
+            r.timings.start_validation_us = Some(validating.elapsed().as_micros() as u64);
+        }
+        let mounting = Instant::now();
         if let Err(e) = spawn_quotafs_persistent(
             &self.config.podman_bin,
             &self.preflight.quotafs_bin,
@@ -3069,6 +3164,9 @@ impl RuntimeAdapter for PodmanRuntime {
             return Err(self.rollback_failed_start(ownership, &env_dir, e));
         }
 
+        if let Some(r) = report.as_deref_mut() {
+            r.timings.quota_mount_us = Some(mounting.elapsed().as_micros() as u64);
+        }
         if fault == Some(StartFaultStage::AfterQuotaMount) {
             return Err(self.rollback_failed_start(
                 ownership,
@@ -3144,13 +3242,14 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
 
-        let observed = match self.inspect_container_exact(
+        let mut inspections = 1;
+        let (observed, details) = match self.inspect_with_details(
             target,
             owned_with_id.container_id.as_deref(),
             Some(owned_with_id.container_name.as_str()),
         ) {
-            Ok(Some(obs)) => obs,
-            Ok(None) => {
+            Ok((Some(obs), details)) => (obs, details),
+            Ok((None, _)) => {
                 return Err(self.rollback_failed_start(
                     &owned_with_id,
                     &env_dir,
@@ -3173,12 +3272,24 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
 
-        let netns_target = match self.resolve_container_netns_target(&observed.container_id) {
-            Ok(target) => target,
-            Err(e) => {
-                return Err(self.rollback_failed_start(&owned_with_id, &env_dir, e));
+        // Only reuse the exact inspect response whose run labels we just verified. A ps
+        // fallback has no namespace details and must still perform a fresh inspection.
+        let netns = match details.filter(|_| trusted) {
+            Some(bytes) => Self::netns_from_inspection(&bytes),
+            None => {
+                inspections += 1;
+                self.resolve_container_netns_target(&observed.container_id)
             }
         };
+        let netns_target = netns.map_err(|e| self.rollback_failed_start(&owned_with_id, &env_dir, e))?;
+        if let Some(r) = report {
+            r.timings.container_inspections = inspections;
+            match enforcement::measure(&netns_target, resources, split) {
+                Ok(limits) => r.enforcement = Some(limits),
+                Err(e) if requested => return Err(self.rollback_failed_start(&owned_with_id, &env_dir, e)),
+                Err(_) => r.enforcement = None,
+            }
+        }
 
         {
             let mut state = self.state.lock().expect("podman state lock");
@@ -3199,6 +3310,14 @@ impl RuntimeAdapter for PodmanRuntime {
     }
 
     fn adopt_running_container(&self, ownership: &RunOwnership) -> Result<(), ApiError> {
+        self.adopt_profiled_container(ownership, None)
+    }
+
+    fn adopt_profiled_container(
+        &self,
+        ownership: &RunOwnership,
+        profile: Option<(&ResourceProfile, &mut DevelopmentReport)>,
+    ) -> Result<(), ApiError> {
         let target = ownership
             .container_id
             .as_deref()
@@ -3229,6 +3348,15 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
         let netns_target = self.resolve_container_netns_target(&observed.container_id)?;
+        if let Some((resources, report)) = profile {
+            let split = WritableBudgetSplit::from_total_mib(resources.writable_disk_mib)?;
+            let measured = enforcement::measure(&netns_target, resources, split);
+            report.enforcement = if report.requested == DevelopmentMode::Trusted {
+                Some(measured?)
+            } else {
+                measured.ok()
+            };
+        }
         let cache_mediator = self.maybe_start_consumer_mediator_for_adoption(&ownership.env_id)?;
         let adopted_leases = self.acquire_running_cache_leases_for_adoption(&ownership.env_id);
         self.state.lock().expect("podman state lock").active_containers.insert(

@@ -2,16 +2,17 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
 use mitibox_protocol::messages::{ImportSnapshotUploadReady, ResponseOutcome};
 use mitibox_protocol::{
     negotiate_version, ApiError, CancelOperationResponse, Capability, EnvironmentId, ErrorCode,
     Frame, FrameLimits, FrameType, ImportSnapshotRequest, OpenServiceStreamRequest,
-    OpenServiceStreamResponse, OpenShellRequest, OpenShellResponse, Request, RequestEnvelope,
-    Response, ResponseEnvelope, RunGeneration, ServerHello, ShellCloseReason, ShellId, ShellMode,
-    ShellSignal, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
+    OpenServiceStreamResponse, OpenShellRequest, OpenShellResponse, ProtocolVersion, Request,
+    RequestEnvelope, Response, ResponseEnvelope, RunGeneration, ServerHello, ShellCloseReason,
+    ShellId, ShellMode, ShellSignal, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES,
+    MIN_SUPPORTED_MINOR, PROTOCOL_VERSION,
 };
 use mitibox_runtime::{
     RuntimeAdapter, RuntimeImportSnapshot, RuntimeInstanceId, RuntimeOpenServiceStream,
@@ -392,7 +393,7 @@ async fn handle_connection(
         return;
     };
 
-    match hello_env.request {
+    let negotiated = match hello_env.request {
         Request::Hello(hello) => {
             if let Err(err) = hello.validate() {
                 let _ = send_error(&mut stream, hello_env.request_id, err.into()).await;
@@ -408,12 +409,17 @@ async fn handle_connection(
                     }
                 };
             let rt_info = state.lifecycle.runtime().info();
+            let mut capabilities = rt_info.capabilities;
+            capabilities.retain_for_version(negotiated);
             for req_cap in &hello.required_capabilities {
-                if !rt_info.capabilities.supports(*req_cap) {
-                    let reason = rt_info
-                        .capabilities
-                        .unsupported_reason(*req_cap)
-                        .unwrap_or("not supported by active runtime");
+                if !capabilities.supports(*req_cap) {
+                    let reason = if req_cap.is_defined_in(negotiated) {
+                        capabilities
+                            .unsupported_reason(*req_cap)
+                            .unwrap_or("not supported by active runtime")
+                    } else {
+                        "not defined in the negotiated protocol version"
+                    };
                     let _ = send_error(
                         &mut stream,
                         hello_env.request_id,
@@ -435,7 +441,7 @@ async fn handle_connection(
                 server_version: PROTOCOL_VERSION,
                 daemon_version: status.daemon_version,
                 runtime: rt_info.health,
-                capabilities: rt_info.capabilities,
+                capabilities,
                 limits: rt_info.limits,
             };
             if send_ok(&mut stream, hello_env.request_id, Response::Hello(server_hello))
@@ -444,6 +450,7 @@ async fn handle_connection(
             {
                 return;
             }
+            negotiated
         }
         _ => {
             let _ = send_error(
@@ -457,7 +464,7 @@ async fn handle_connection(
             .await;
             return;
         }
-    }
+    };
 
     // 3. Split socket for multiplexed control RPCs, snapshot uploads, service streams, and shells.
     // Control frames (RPC responses, StreamReset, StreamWindowUpdate) have strict priority over
@@ -718,6 +725,7 @@ async fn handle_connection(
                 }
             }
             Request::CreateEnvironment(_)
+            | Request::CreateDevelopmentEnvironment(_)
             | Request::StartEnvironment { .. }
             | Request::StopEnvironment { .. }
             | Request::DeleteEnvironment { .. }
@@ -729,7 +737,7 @@ async fn handle_connection(
                 let req_id = env.request_id;
                 let req = env.request;
                 tokio::spawn(async move {
-                    match dispatch_request(&state_cl, req).await {
+                    match dispatch_request(&state_cl, req, negotiated).await {
                         Ok(resp) => {
                             let _ = queue_ok(&wtx, req_id, resp).await;
                         }
@@ -740,7 +748,7 @@ async fn handle_connection(
                 });
             }
             other => {
-                let send_res = match dispatch_request(&state, other).await {
+                let send_res = match dispatch_request(&state, other, negotiated).await {
                     Ok(resp) => queue_ok(&writer_tx, env.request_id, resp).await,
                     Err(err) => queue_error(&writer_tx, env.request_id, err).await,
                 };
@@ -1383,11 +1391,15 @@ async fn handle_import_snapshot_mux(
     Ok(())
 }
 
-async fn dispatch_request(state: &SharedState, request: Request) -> Result<Response, ApiError> {
+async fn dispatch_request(
+    state: &SharedState,
+    request: Request,
+    negotiated: ProtocolVersion,
+) -> Result<Response, ApiError> {
     let fingerprint = request.canonical_fingerprint();
     let lifecycle = state.lifecycle.clone();
 
-    match request {
+    let mut response = match request {
         Request::Hello(_) => Err(ApiError::new(
             ErrorCode::InvalidRequest,
             "handshake already completed on this connection",
@@ -1399,6 +1411,23 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
         })
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
+        Request::CreateDevelopmentEnvironment(req) => {
+            let capability = Capability::TrustedDevelopmentV1;
+            if !capability.is_defined_in(negotiated) {
+                return Err(ApiError::unsupported_capability(
+                    capability,
+                    "requires negotiated protocol version 1.1 or later",
+                )
+                .with_operation_id(req.create.operation_id));
+            }
+            tokio::spawn(async move {
+                lifecycle
+                    .create_development_environment(req.create, req.project_id, fingerprint)
+                    .await
+            })
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?
+        }
         Request::ListEnvironments => lifecycle
             .list_environments()
             .await
@@ -1500,7 +1529,23 @@ async fn dispatch_request(state: &SharedState, request: Request) -> Result<Respo
         })
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("task join error: {e}")))?,
+    }?;
+
+    // Strip newer fields only from the reply, so the operation journal retains full replay data.
+    if let Response::Status(status) = &mut response {
+        status.capabilities.retain_for_version(negotiated);
     }
+    if !Capability::TrustedDevelopmentV1.is_defined_in(negotiated) {
+        match &mut response {
+            Response::CreateEnvironment(result) => result.environment.development = None,
+            Response::StartEnvironment(result) | Response::StopEnvironment(result) => {
+                result.environment.development = None;
+            }
+            Response::InspectEnvironment { environment } => environment.development = None,
+            _ => {}
+        }
+    }
+    Ok(response)
 }
 
 async fn send_ok(stream: &mut UnixStream, request_id: u64, response: Response) -> Result<(), ()> {
@@ -1583,6 +1628,7 @@ async fn handle_open_shell_mux(
                 cols: req.cols,
                 rows: req.rows,
             };
+            let spawn_started = Instant::now();
             let pty = match tokio::task::spawn_blocking(move || rt.spawn_pty(spawn_req)).await {
                 Ok(Ok(pty)) => pty,
                 Ok(Err(err)) => return queue_error(control_tx, request_id, err).await,
@@ -1595,7 +1641,8 @@ async fn handle_open_shell_mux(
                     .await;
                 }
             };
-            shells.register_new_session(
+            let spawn_us = spawn_started.elapsed().as_micros() as u64;
+            let attached = shells.register_new_session(
                 slot_guard,
                 req.env_id,
                 req.expected_generation,
@@ -1606,7 +1653,12 @@ async fn handle_open_shell_mux(
                 conn_id,
                 stream_id,
                 req.mode,
-            )
+            );
+            state
+                .lifecycle
+                .record_first_shell(&attached.env_id, attached.generation, spawn_us)
+                .await;
+            attached
         }
         Some(ref existing_shell_id) => {
             let (att, resize_target) = match shells.attach_existing(

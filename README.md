@@ -6,7 +6,7 @@ MitiBox is a standalone local Linux development environment service, Rust client
 
 ## Workspace Layout
 
-- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
+- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.1`, compatible with `v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
 - [`docs/rust-compiler-cache.md`](docs/rust-compiler-cache.md): Opt-in host-mediated read-only Rust compiler result cache (`mediated_rustc_v1`), `mbx` evaluation, trust/HMAC boundary, and test results.
@@ -131,6 +131,24 @@ mitibox cache status --offline --state-dir "$HOME/.local/share/mitibox"
 ```
 
 Every control-plane, inspect, HTTP, and WebSocket subcommand accepts `--json` for scripting and `--socket <path>` / `MITIBOX_SOCKET` to target a specific daemon socket. Run `mitibox --help`, `mitibox env --help`, `mitibox shell --help`, `mitibox service --help`, or `mitibox cache --help` for full usage.
+
+### Trusted development (optional)
+
+The default remains standard startup. To allow faster startup for a project, add `--trusted-dev-project demo` to the **daemon** command above. Repeat the flag for each allowed project. Then request it when creating a new copy:
+
+```bash
+mitibox capabilities
+mitibox env create --from-dir ./examples/offline-node-web --trusted-dev-project demo
+mitibox env start <env_id>
+mitibox shell open <env_id> --detach
+mitibox env inspect <env_id> --json
+```
+
+Use the same ID for `--project` on a Rust copy. The Rust image, dependency policy, trust boundary and cache budgets still apply. Project IDs are names chosen by the local owner, not proof of a snapshot's origin. Only allow IDs for workloads you trust. A project file cannot enable this mode.
+
+Omit the create flag for a standard copy. To revoke permission, restart `mitiboxd` without that project's flag. New trusted requests for it fail. Running copies are not changed; a previously trusted copy resumes with standard startup and reports `project_not_authorized`. No environment is converted or deleted.
+
+Trusted startup reuses a digest-checked snapshot index and a single Podman inspection. It does **not** bypass the hard disk quota, share writable directories or skip Rust input checks on resume. See [development diagnostics](docs/api-v1.md#34-trusted-development) for timing boundaries and enforcement details.
 
 ### Running Against the Fake Runtime (No Podman Required)
 

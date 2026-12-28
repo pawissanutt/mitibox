@@ -82,7 +82,9 @@ fn hint_for_error(api: &mitibox_protocol::ApiError) -> Option<&'static str> {
             "run `mitibox env inspect <env_id>` to see the current run generation and re-run with `--generation <current>`",
         ),
         ErrorCode::Conflict => {
-            if api.details.contains_key("recovery") {
+            if api.details.get("reason").is_some_and(|r| r == "project_not_authorized") {
+                Some("check the project ID or omit --trusted-dev-project for standard startup")
+            } else if api.details.contains_key("recovery") {
                 Some("inspect the environment with `mitibox env inspect <env_id>` and follow the recovery guidance above")
             } else {
                 Some("inspect the environment state with `mitibox env inspect <env_id>` (stop running environments with `mitibox env stop <env_id>` before deleting)")

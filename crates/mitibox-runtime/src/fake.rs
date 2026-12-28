@@ -234,6 +234,7 @@ impl FakeEnvRecord {
             active_shells: 0,
             active_service_streams: 0,
             rust: self.rust_status.clone().map(Box::new),
+            development: None,
         }
     }
 }
@@ -332,6 +333,7 @@ impl FakeRuntime {
                     Capability::RustCacheManagementV1 => {
                         "bounded Rust cache storage management is not enabled in fake runtime config"
                     }
+                    Capability::TrustedDevelopmentV1 => "trusted development requires rootless Podman",
                     Capability::LifecycleV1 => "lifecycle disabled in fake runtime config",
                     Capability::SnapshotImportV1 => {
                         "snapshot import disabled in fake runtime config"

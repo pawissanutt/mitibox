@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex as StdMutex};
 use mitibox_protocol::frame::async_io::{read_frame, write_frame};
 use mitibox_protocol::messages::{LifecycleMutationResponse, ResponseOutcome};
 use mitibox_protocol::{
-    ApiError, CancelOperationResponse, Capability, CapabilitySet, CreateEnvironmentRequest,
-    CreateEnvironmentResponse, DaemonStatus, DeleteEnvironmentResponse, EnvironmentDetail,
-    EnvironmentId, EnvironmentSummary, ErrorCode, Frame, FrameError, FrameLimits, FrameType,
-    HelloRequest, ImportSnapshotRequest, ImportSnapshotResponse, OpenServiceStreamRequest,
-    OpenShellRequest, OpenShellResponse, OperationId, ProtocolVersion, Request, RequestEnvelope,
-    Response, ResponseEnvelope, RunGeneration, RustCacheCleanupRequest, RustCacheCleanupResponse,
-    RustCacheStatusReport, RustCacheStatusRequest, ServerHello, ServiceInfo, ShellId, ShellSignal,
-    SnapshotDigest, SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    ApiError, CancelOperationResponse, Capability, CapabilitySet,
+    CreateDevelopmentEnvironmentRequest, CreateEnvironmentRequest, CreateEnvironmentResponse,
+    DaemonStatus, DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentSummary,
+    ErrorCode, Frame, FrameError, FrameLimits, FrameType, HelloRequest, ImportSnapshotRequest,
+    ImportSnapshotResponse, OpenServiceStreamRequest, OpenShellRequest, OpenShellResponse,
+    OperationId, ProjectId, ProtocolVersion, Request, RequestEnvelope, Response, ResponseEnvelope,
+    RunGeneration, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheStatusReport,
+    RustCacheStatusRequest, ServerHello, ServiceInfo, ShellId, ShellSignal, SnapshotDigest,
+    SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
@@ -437,6 +438,43 @@ impl MitiBoxClient {
         req: CreateEnvironmentRequest,
     ) -> Result<CreateEnvironmentResponse, ClientError> {
         match self.rpc(Request::CreateEnvironment(req)).await? {
+            Response::CreateEnvironment(resp) => Ok(resp),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "create_environment",
+            }),
+        }
+    }
+
+    /// Request a trusted development environment for `project_id`.
+    pub async fn create_development_environment(
+        &mut self,
+        create: CreateEnvironmentRequest,
+        project_id: ProjectId,
+    ) -> Result<CreateEnvironmentResponse, ClientError> {
+        let capability = Capability::TrustedDevelopmentV1;
+        let negotiated = self.server_hello.negotiated_version;
+        let unsupported_reason = if !capability.is_defined_in(negotiated) {
+            Some("requires negotiated protocol version 1.1 or later")
+        } else if !self.supports(capability) {
+            Some(
+                self.capabilities()
+                    .unsupported_reason(capability)
+                    .unwrap_or("not supported by active runtime"),
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported_reason {
+            return Err(ApiError::unsupported_capability(capability, reason)
+                .with_operation_id(create.operation_id)
+                .into());
+        }
+
+        let request = CreateDevelopmentEnvironmentRequest { create, project_id };
+        match self
+            .rpc(Request::CreateDevelopmentEnvironment(request))
+            .await?
+        {
             Response::CreateEnvironment(resp) => Ok(resp),
             _ => Err(ClientError::UnexpectedResponse {
                 expected: "create_environment",

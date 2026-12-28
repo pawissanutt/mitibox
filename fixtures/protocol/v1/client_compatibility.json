@@ -31,12 +31,13 @@
           }
         }
       },
-      "expected_negotiated_version": { "major": 1, "minor": 0 }
+      "expected_negotiated_version": { "major": 1, "minor": 1 }
     }
   ],
   "required_unsupported_capabilities_on_fake_runtime": [
     "shell_attach_v1",
-    "service_stream_v1"
+    "service_stream_v1",
+    "trusted_development_v1"
   ],
   "forbidden_response_substrings": [
     "podman-internal-secret-handle",

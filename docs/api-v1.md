@@ -1,6 +1,6 @@
-# MitiBox Local API Specification (v1.0)
+# MitiBox Local API Specification (v1.1)
 
-Status: **v1.0 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
+Status: **v1.1 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
 
 This document defines the versioned local Unix-socket API, wire framing, opaque identifier model, bounded snapshot import format, runtime adapter boundary, and downstream client pinning rules for MitiBox.
 
@@ -70,7 +70,7 @@ Every message on the Unix socket uses a fixed 9-byte big-endian binary header fo
 The very first frame sent by a client after connecting MUST be `ControlJson` carrying `Request::Hello`. Any other method or frame type before handshake fails with `invalid_request` / `malformed_frame` and closes the connection. Handshakes must complete within the daemon's handshake timeout (default 5s).
 
 ### 3.2 Version Negotiation (`major.minor`)
-- Current protocol version: **`1.0`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 0`, `MIN_SUPPORTED_MINOR = 0`).
+- Current protocol version: **`1.1`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 1`, `MIN_SUPPORTED_MINOR = 0`).
 - `major` MUST match exactly. A client sending `0.x` or `2.x` receives `ErrorCode::ProtocolVersionMismatch` with `client_version`, `server_version`, and `server_min_version` in `error.details`, and the connection closes.
 - Within matching `major`, `negotiated_minor = min(client.minor, server.minor)` provided `client.minor >= server_min_minor`.
 
@@ -85,10 +85,27 @@ Capabilities are enumerated in `Capability`:
 - `rust_compiler_cache_v1` — opt-in host-mediated read-only Rust compiler result cache for fresh private targets
 - `rust_warm_seed_v1` — opt-in versioned immutable trusted warm Cargo build seeds cloned via copy-on-write (additive optional `warm_seed` fields on `RustEnvironmentConfig` and `RustEnvironmentStatus`; omitted when unset)
 - `rust_cache_management_v1` — opt-in unified Rust cache governance exposing allocated vs logical storage status, limits, reuse/fallback metrics, active pins, and safe bounded cleanup across `dependencies`, `compiler_cache`, and `warm_seeds`
+- `trusted_development_v1` — explicit per-project trusted startup on rootless Podman (protocol 1.1)
 
 `ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
 - If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.
 - If a client calls an RPC requiring an unsupported capability, the daemon returns `ErrorCode::UnsupportedCapability`.
+
+---
+
+### 3.4 Trusted development
+
+`create_development_environment` takes `{ "project_id": "demo", "create": <CreateEnvironmentRequest> }` and returns the normal `create_environment` response. The operation ID comes from `create`; the fingerprint covers both fields and the method. Ordinary `create_environment` always selects `standard`. Clients negotiating 1.0 see neither the new capability nor the `development` field, including on replay. They cannot request trusted creation.
+
+The capability is supported only when the owner starts rootless Podman mode with at least one `--trusted-dev-project`. It does not authorize every project. The daemon checks the exact project ID and requires it to match the Rust config if present. Disabled support returns `unsupported_capability`; an unauthorized or mismatched project returns `conflict` with `reason=project_not_authorized`. On resume, revoked permission selects standard startup and records this reason. This fallback never relaxes a requested resource limit or required Rust setting.
+
+New environment details include `development` in 1.1. Older records may lack it. `requested` and `effective` are `standard` or `trusted`. `project_id` names the trusted request, and `fallback_reason` is null unless startup fell back. `resources` is the request. `development.enforcement` records the running generation's limits checked at startup or adoption, not live usage. It is null while stopped, on the fake runtime, or when no verified measurement is available. Trusted requests fail startup if verification fails. CPU, memory, swap and PID controls are read from cgroup v2. The quota helper acknowledges the persistent budget (`persistent_quota_bytes`); mount inspection checks the three writable FUSE paths and the tmpfs ceilings (`tmpfs_mib` combined). No alternative disk accounting is offered.
+
+`development.timings` reports elapsed microseconds. Null means the phase has not been observed. Totals include their subphases, not client packaging, upload or final response persistence:
+
+- `create_us` includes storage provisioning; `snapshot_validation_us` covers the stored archive digest and index check. `snapshot_index_reused` marks reuse of parsed entries. The daemon retains at most one bounded index in memory. A hit requires the same limits and a fresh digest of the exact bytes being extracted. Restart discards the index.
+- `start_us` includes `start_validation_us` (storage, profile and Rust input checks), `quota_mount_us` (through helper readiness), Podman creation, launch and verification. `container_inspections` counts the post-launch inspection calls. Trusted startup uses the same verified inspection for run ownership and namespace lookup; it still checks the live process identity and private network namespace.
+- `first_shell_us` is the first successful new PTY spawn for the generation, not time waiting for user input, shell prompt readiness or a build. Reattaching does not replace it. Resume resets the start and first-shell fields.
 
 ---
 
@@ -149,7 +166,7 @@ Every error response carries `{ code, message, retryable, operation_id?, details
   - Destructive operations (`start`, `delete`, and unverified `stop` on ambiguous ownership) are blocked with `ErrorCode::Conflict` and structured `details` (`env_state`, `ownership_status: "ambiguous"`, `recovery`). Unrelated and foreign containers are never killed or removed, and internal host paths, raw container IDs, and ownership tokens are never leaked over the wire.
   - When external ambiguity is resolved cleanly (zero conflicting containers and verified-owned storage), restarting `mitiboxd` automatically reconciles the environment back to `stopped` and releases held capacity. (`missing_running_container` remains `uncertain` until confirmed via `stop`.)
 - **Duplicate `OperationId` handling**:
-  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`, `RustCacheCleanup`) carry an `OperationId`.
+  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `CreateDevelopmentEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`, `RustCacheCleanup`) carry an `OperationId`.
   - The daemon computes a canonical SHA-256 fingerprint of the request and checks its bounded durable operation journal and in-flight map:
     - Same `OperationId` + identical fingerprint (completed) -> returns the cached response with `replayed: true` without executing the runtime mutation again (including across daemon restarts).
     - Same `OperationId` + identical fingerprint (currently in flight) -> awaits the single active execution and returns its response with `replayed: true`.
@@ -254,7 +271,7 @@ Downstream Rust consumers (for example, a standalone tool or a Kithyard client a
    mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    mitibox-protocol = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    ```
-   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.0`) are locked reproducibly.
+   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.1`) are locked reproducibly.
 
 3. **Language-agnostic contract pinning via golden fixtures**:
-   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.0`.
+   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.1`.

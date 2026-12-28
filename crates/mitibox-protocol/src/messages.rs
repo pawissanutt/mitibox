@@ -211,6 +211,14 @@ impl CreateEnvironmentRequest {
     }
 }
 
+/// Explicitly request a trusted development environment for a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDevelopmentEnvironmentRequest {
+    pub create: CreateEnvironmentRequest,
+    pub project_id: ProjectId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateEnvironmentResponse {
@@ -435,6 +443,7 @@ pub enum Request {
     Status,
     ImportSnapshot(ImportSnapshotRequest),
     CreateEnvironment(CreateEnvironmentRequest),
+    CreateDevelopmentEnvironment(CreateDevelopmentEnvironmentRequest),
     ListEnvironments,
     InspectEnvironment {
         env_id: EnvironmentId,
@@ -498,6 +507,7 @@ impl Request {
         match self {
             Self::ImportSnapshot(r) => Some(&r.operation_id),
             Self::CreateEnvironment(r) => Some(&r.operation_id),
+            Self::CreateDevelopmentEnvironment(r) => Some(&r.create.operation_id),
             Self::StartEnvironment { operation_id, .. }
             | Self::StopEnvironment { operation_id, .. }
             | Self::DeleteEnvironment { operation_id, .. } => Some(operation_id),
@@ -638,6 +648,37 @@ mod tests {
         bad_cfg.toolchain = Some("1.100/bad".to_string());
         bad_tc.rust = Some(bad_cfg);
         assert!(bad_tc.validate(4).is_err());
+    }
+
+    #[test]
+    fn development_create_is_strict_and_fingerprints_project_scope() {
+        let create = sample_create_req(vec![]);
+        let mut params = CreateDevelopmentEnvironmentRequest {
+            create: create.clone(),
+            project_id: ProjectId::parse("project-a").unwrap(),
+        };
+        let request = Request::CreateDevelopmentEnvironment(params.clone());
+        assert_eq!(request.operation_id(), Some(&create.operation_id));
+        let fingerprint = request.canonical_fingerprint();
+        assert_ne!(
+            fingerprint,
+            Request::CreateEnvironment(create).canonical_fingerprint()
+        );
+        params.project_id = ProjectId::parse("project-b").unwrap();
+        assert_ne!(
+            fingerprint,
+            Request::CreateDevelopmentEnvironment(params).canonical_fingerprint()
+        );
+
+        let mut wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["method"], "create_development_environment");
+        assert_eq!(wire["params"]["project_id"], "project-a");
+        assert_eq!(
+            serde_json::from_value::<Request>(wire.clone()).unwrap(),
+            request
+        );
+        wire["params"]["host_bind_mount"] = serde_json::json!("/tmp/project");
+        assert!(serde_json::from_value::<Request>(wire).is_err());
     }
 
     #[test]

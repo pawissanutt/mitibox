@@ -682,6 +682,7 @@ async fn interrupted_create_and_delete_reconciliation() {
         PersistedEnvRecord {
             env_id: staging_env_id.clone(),
             name: Some("staging-only".to_string()),
+            development: None,
             snapshot_id: snap_id.clone(),
             snapshot_digest: env_create_done.snapshot_digest.clone(),
             state: EnvironmentState::Creating,

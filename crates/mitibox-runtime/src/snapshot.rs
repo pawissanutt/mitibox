@@ -658,7 +658,15 @@ pub fn extract_validated_ustar_snapshot(
     dest_dir: &Path,
 ) -> Result<ValidatedSnapshot, ApiError> {
     let validated = validate_ustar_snapshot(archive, Some(expected_digest), limits)?;
+    extract_entries(archive, &validated, dest_dir)?;
+    Ok(validated)
+}
 
+fn extract_entries(
+    archive: &[u8],
+    validated: &ValidatedSnapshot,
+    dest_dir: &Path,
+) -> Result<(), ApiError> {
     let dest_meta = fs::symlink_metadata(dest_dir).map_err(|e| {
         snapshot_err(format!(
             "extraction destination '{}' cannot be stat'd: {e}",
@@ -765,8 +773,11 @@ pub fn extract_validated_ustar_snapshot(
         }
     }
 
-    Ok(validated)
+    Ok(())
 }
+
+mod index;
+pub(crate) use index::SnapshotIndex;
 
 fn split_validated_components(rel: &str) -> Result<Vec<&str>, ApiError> {
     let mut parts = Vec::new();
