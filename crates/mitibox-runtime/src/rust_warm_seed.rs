@@ -57,7 +57,7 @@ use crate::rust_cache_store::{
 };
 use crate::rust_deps::{
     copy_sanitized_project, current_euid, parse_cargo_json_build_report,
-    probe_rust_image_toolchain, read_file_nofollow, remove_readonly_tree, sha256_hex,
+    probe_rust_image_toolchain, read_file_nofollow, remove_readonly_tree,
     verify_rust_dep_bundle, write_file_atomic, RustDependencyPolicy, RustToolchainRecord,
     VerifiedImageToolchain,
 };
@@ -471,7 +471,7 @@ fn walk_seed_tree(
             let bytes = read_file_nofollow(&path).map_err(|e| {
                 corrupt_seed_err(format!("failed to read '{rel_str}' in warm seed: {}", e.message))
             })?;
-            let digest_hex = sha256_hex(&bytes);
+            let digest_hex = crate::podman::verified_inputs::digest(&path, &bytes);
             *total_files += 1;
             *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             records.push((format!("f:{rel_str}"), bytes.len() as u64, format!("{mode:o}:{digest_hex}")));
@@ -665,6 +665,7 @@ fn build_seed(req: &BuildRustWarmSeedRequest, kind: SeedKind) -> Result<BuiltRus
     req.policy.authorize(&req.project_id, &req.trust_boundary)?;
     req.resources.validate()?;
     req.build_settings.validate()?;
+    target::validate_producer(&req.build_settings)?;
     if let Some(ref rev) = req.base_revision {
         if rev.is_empty()
             || rev.len() > 128
@@ -1627,22 +1628,13 @@ pub fn verify_rust_warm_seed_integrity(
     state_dir: &Path,
     seed_id: &RustWarmSeedId,
 ) -> Result<(PathBuf, RustWarmSeedManifest), ApiError> {
-    check_seed(state_dir, seed_id, false)
-}
-
-pub(crate) fn check_seed(
-    state_dir: &Path,
-    seed_id: &RustWarmSeedId,
-    payload_unchanged: bool,
-) -> Result<(PathBuf, RustWarmSeedManifest), ApiError> {
     let manifest = inspect_rust_warm_seed(state_dir, seed_id)?;
-    check_manifest(state_dir, manifest, payload_unchanged)
+    check_manifest(state_dir, manifest)
 }
 
 fn check_manifest(
     state_dir: &Path,
     manifest: RustWarmSeedManifest,
-    payload_unchanged: bool,
 ) -> Result<(PathBuf, RustWarmSeedManifest), ApiError> {
     if manifest.schema_version != RUST_WARM_SEED_SCHEMA_VERSION {
         return Err(corrupt_seed_err(format!(
@@ -1657,9 +1649,7 @@ fn check_manifest(
     }
 
     let seed_dir = warm_seed_dir_path(state_dir, &manifest.seed_id);
-    if !payload_unchanged {
-        verify_warm_seed_payload_integrity(&seed_dir, &manifest).map_err(corrupt_seed_err)?;
-    }
+    verify_warm_seed_payload_integrity(&seed_dir, &manifest).map_err(corrupt_seed_err)?;
     Ok((seed_dir, manifest))
 }
 
@@ -1850,13 +1840,15 @@ pub fn verify_rust_warm_seed_for_clone(
     }
 
     // Hard-refuse untrusted or corrupt seeds regardless of mode.
-    let (verified_seed_dir, verified_manifest) = check_manifest(state_dir, manifest, false)?;
+    let (verified_seed_dir, verified_manifest) = check_manifest(state_dir, manifest)?;
 
     let is_forge = verified_manifest.forge.is_some() || verified_manifest.forge_target.is_some();
     let expected_backend = if is_forge { RustBuildBackend::Forge } else { RustBuildBackend::Cargo };
     if rust_cfg.backend != expected_backend {
-        return Err(ApiError::new(ErrorCode::Conflict, "seed is for a different build backend")
-            .with_detail("reason", "seed_backend_mismatch"));
+        return Err(ApiError::new(ErrorCode::Conflict, format!(
+            "seed is for a different build backend: seed={expected_backend:?}, requested={:?}",
+            rust_cfg.backend,
+        )).with_detail("reason", "seed_backend_mismatch"));
     }
     if rust_cfg.dep_bundle_id.as_ref() != Some(&verified_manifest.dep_bundle_id) {
         return Ok(WarmSeedValidationOutcome::Incompatible {
@@ -1948,12 +1940,18 @@ pub fn verify_rust_warm_seed_for_clone(
     });
     let diffs = diff_build_settings(&effective_req_settings, &verified_manifest.build_settings);
     if !diffs.is_empty() {
+        let mut detail = format!("Warm seed settings differ: {}", diffs.join(", "));
+        if diffs.contains(&"incremental") {
+            let mode = |setting| match setting {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "Cargo profile",
+            };
+            detail.push_str(&format!(" (incremental: seed={}, requested={})",
+                mode(verified_manifest.build_settings.incremental), mode(effective_req_settings.incremental)));
+        }
         return Ok(WarmSeedValidationOutcome::Incompatible {
-            reason: "build_settings_mismatch".to_string(),
-            detail: format!(
-                "requested build settings differ from warm seed on: {}",
-                diffs.join(", ")
-            ),
+            reason: "build_settings_mismatch".to_string(), detail,
         });
     }
 
@@ -2590,7 +2588,7 @@ pub fn cloned_warm_seed_report(
 ) -> RustWarmSeedReport {
     RustWarmSeedReport {
         restore_us: None,
-        incremental: verified.manifest.build_settings.incremental,
+        incremental: verified.manifest.build_settings.incremental_override(),
         seed_id: verified.manifest.seed_id.clone(),
         schema_version: verified.manifest.schema_version,
         outcome: RustWarmSeedOutcome::Cloned,

@@ -256,13 +256,14 @@ impl From<IncrementalArg> for bool {
 enum RustSeedAction {
     /// Build and publish a trusted Cargo or Forge seed.
     Build {
-        /// Backend for a copy-on-write target seed. Forge requires prepared tools.
+        /// Compiler for the copy-on-write target.
         #[arg(long, value_enum, default_value_t = RustSeedBackendArg::Cargo)]
         rust_backend: RustSeedBackendArg,
         /// Override incremental compilation (default: Cargo profile).
         #[arg(long, value_enum)]
         incremental: Option<IncrementalArg>,
-        /// Save Forge units for private copying. Requires prepared Forge tools.
+        /// Save a Forge unit store instead of a target. Omit --rust-backend
+        /// and --incremental. Requires prepared Forge tools.
         #[arg(long, conflicts_with_all = ["rust_backend", "incremental"])]
         forge_store: bool,
         #[arg(long)]
@@ -606,7 +607,8 @@ struct EnvCreateArgs {
     /// Optional Cargo profile verified against the warm seed (default `dev` when settings passed).
     #[arg(long)]
     rust_cargo_profile: Option<String>,
-    /// Match the seed's incremental setting. Requires --rust-warm-seed and --rust-target.
+    /// Match the seed's incremental setting (default: Cargo profile).
+    /// Requires --rust-warm-seed and --rust-target.
     #[arg(long, value_enum)]
     rust_incremental: Option<IncrementalArg>,
     /// Optional Cargo features verified against the warm seed (repeatable).
@@ -2002,7 +2004,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                     println!("kind:           {}", seed_kind(&built.manifest));
                     println!(
                         "incremental:    {}",
-                        incremental_name(built.manifest.build_settings.incremental)
+                        incremental_name(built.manifest.build_settings.incremental_override())
                     );
                     println!("project:        {}", built.manifest.project_id);
                     println!("trust_boundary: {}", built.manifest.trust_boundary);
@@ -2036,9 +2038,10 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                 } else {
                     for s in seeds {
                         println!(
-                            "{}  {}  project={}  boundary={}  base={}  toolchain={}  alloc={}B",
+                            "{}  {}  incremental={}\n  project={}  boundary={}  base={}\n  toolchain={}  alloc={}B",
                             s.seed_id,
                             seed_kind(&s),
+                            incremental_name(s.build_settings.incremental_override()),
                             s.project_id,
                             s.trust_boundary,
                             s.base_revision.as_deref().unwrap_or("-"),
@@ -2067,7 +2070,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                     println!("kind:           {}", seed_kind(&manifest));
                     println!(
                         "incremental:    {}",
-                        incremental_name(manifest.build_settings.incremental)
+                        incremental_name(manifest.build_settings.incremental_override())
                     );
                     println!("schema_version: {}", manifest.schema_version);
                     println!("project:        {}", manifest.project_id);

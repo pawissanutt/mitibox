@@ -1618,7 +1618,8 @@ fn hash_dir_recursive(
             })?;
             *total_files += 1;
             *total_bytes += bytes.len() as u64;
-            records.push((rel_str.to_string(), bytes.len() as u64, sha256_hex(&bytes)));
+            let digest = crate::podman::verified_inputs::digest(&path, &bytes);
+            records.push((rel_str.to_string(), bytes.len() as u64, digest));
         } else {
             return Err(corrupt_bundle_err(format!(
                 "special file '{rel_str}' forbidden in immutable store"
@@ -2281,18 +2282,6 @@ pub fn verify_rust_dep_bundle(
     rust_cfg: &RustEnvironmentConfig,
     lockfile_contents: &str,
 ) -> Result<VerifiedRustBundleMount, ApiError> {
-    check_rust_dep_bundle(state_dir, policy, image_digest, image_toolchain, rust_cfg, lockfile_contents, false)
-}
-
-pub(crate) fn check_rust_dep_bundle(
-    state_dir: &Path,
-    policy: &RustDependencyPolicy,
-    image_digest: &str,
-    image_toolchain: &VerifiedImageToolchain,
-    rust_cfg: &RustEnvironmentConfig,
-    lockfile_contents: &str,
-    payload_unchanged: bool,
-) -> Result<VerifiedRustBundleMount, ApiError> {
     policy.authorize(&rust_cfg.project_id, &rust_cfg.trust_boundary)?;
 
     let Some(ref bundle_id) = rust_cfg.dep_bundle_id else {
@@ -2424,9 +2413,7 @@ pub(crate) fn check_rust_dep_bundle(
             .with_detail("action", action));
     }
 
-    if !payload_unchanged {
-        verify_dep_bundle_payload_integrity(&bundle_dir, &manifest).map_err(corrupt_bundle_err)?;
-    }
+    verify_dep_bundle_payload_integrity(&bundle_dir, &manifest).map_err(corrupt_bundle_err)?;
     let readonly_dir = bundle_dir.join(READONLY_SUBDIR);
     let dot_cargo_dir = readonly_dir.join(DOT_CARGO_SUBDIR);
 

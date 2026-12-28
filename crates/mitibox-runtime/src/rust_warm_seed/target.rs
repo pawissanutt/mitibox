@@ -51,6 +51,33 @@ pub(super) fn audit_label(m: &RustWarmSeedManifest) -> Result<&'static str, Stri
     }
 }
 
+/// Validate producer overrides separately from deserialization of retained v1 environments.
+pub(super) fn validate_producer(settings: &RustWarmBuildSettings) -> Result<(), ApiError> {
+    let args = &settings.cargo_args;
+    let targets = args.iter().enumerate().filter_map(|(index, arg)| {
+        if arg == "--target" {
+            Some(args.get(index + 1).map_or("", String::as_str))
+        } else {
+            arg.strip_prefix("--target=")
+        }
+    });
+    if targets
+        .chain(
+            settings
+                .build_env
+                .get("CARGO_BUILD_TARGET")
+                .map(String::as_str),
+        )
+        .any(|value| value != settings.target)
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "Cargo target overrides must match the pinned target",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_env(settings: &RustWarmBuildSettings) -> BTreeMap<String, String> {
     let mut env = settings.build_env.clone();
     if let Some(enabled) = settings.incremental {

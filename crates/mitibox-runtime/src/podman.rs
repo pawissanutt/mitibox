@@ -79,7 +79,7 @@ use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind, SnapshotIndex}
 use mitibox_protocol::{DevelopmentMode, DevelopmentReport, ProjectId};
 
 mod enforcement;
-mod verified_inputs;
+pub(crate) mod verified_inputs;
 
 const QUOTAFS_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUOTAFS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1470,7 +1470,7 @@ pub struct PodmanRuntime {
     standalone_instance_id: RuntimeInstanceId,
     state: Mutex<PodmanState>,
     snapshot_index: SnapshotIndex,
-    verified_inputs: Mutex<Option<verified_inputs::Receipt>>,
+    verified_inputs: Mutex<Option<(EnvironmentId, verified_inputs::Index)>>,
 }
 
 fn load_persisted_snapshots(
@@ -2437,6 +2437,9 @@ impl RuntimeAdapter for PodmanRuntime {
 
         let mut rust_status: Option<RustEnvironmentStatus> = None;
         let stage_res = (|| -> Result<(), ApiError> {
+            // Keep the clone lease until rename makes the retained lowerdir pin visible to cleanup.
+            let _seed_provision_lease;
+            let mut audit = None;
             create_dir_mode(&staging_dir, 0o700)?;
             let backing = staging_dir.join("backing");
             create_dir_mode(&backing, 0o700)?;
@@ -2499,7 +2502,7 @@ impl RuntimeAdapter for PodmanRuntime {
                     )?),
                     None => None,
                 };
-                let _seed_provision_lease = match rust_cfg.warm_seed.as_ref() {
+                _seed_provision_lease = match rust_cfg.warm_seed.as_ref() {
                     Some(ws) => Some(rust_profile.cache_manager.acquire_lease(
                         RustCacheStoreKind::WarmSeeds,
                         ws.seed_id.as_str(),
@@ -2508,13 +2511,9 @@ impl RuntimeAdapter for PodmanRuntime {
                     )?),
                     None => None,
                 };
-                let inputs = if trusted {
-                    rust_profile.policy.authorize(&rust_cfg.project_id, &rust_cfg.trust_boundary)?;
-                    verified_inputs::Inputs::begin(&self.config.state_dir, rust_cfg,
-                        &self.preflight.cow_capabilities.filesystem_type)
-                } else {
-                    None
-                };
+                if trusted && rust_cfg.warm_seed.is_some() {
+                    audit = self.audit(&ownership.env_id, true);
+                }
                 let verified = verify_rust_dep_bundle(
                     &self.config.state_dir,
                     &rust_profile.policy,
@@ -2747,11 +2746,9 @@ impl RuntimeAdapter for PodmanRuntime {
                     }
                     if let Some(report) = &mut status.warm_seed {
                         report.restore_us = Some(restoring.elapsed().as_micros() as u64);
-                        report.incremental = if rust_cfg.compiler_cache.is_enabled() {
-                            Some(false)
-                        } else {
-                            ws_cfg.build_settings.as_ref().and_then(|s| s.incremental)
-                        };
+                        report.incremental = ws_cfg.build_settings.as_ref()
+                            .and_then(RustWarmBuildSettings::incremental_override)
+                            .or_else(|| rust_cfg.compiler_cache.is_enabled().then_some(false));
                     }
                 } else {
                     checked.extract(&backing.join("project"))?;
@@ -2770,13 +2767,6 @@ impl RuntimeAdapter for PodmanRuntime {
                     )
                 })?;
                 write_atomic_private(&staging_dir.join(PROFILE_MARKER_FILE), &profile_bytes)?;
-                if let Some(inputs) = inputs.filter(|_| profile_marker.warm_seed_storage.is_some()) {
-                    *self.verified_inputs.lock().expect("verified inputs") = Some(verified_inputs::Receipt {
-                        env: ownership.env_id.clone(),
-                        marker: SnapshotDigest::from_bytes(&profile_bytes),
-                        inputs,
-                    });
-                }
                 rust_status = Some(status);
             } else {
                 checked.extract(&backing.join("project"))?;
@@ -2794,6 +2784,9 @@ impl RuntimeAdapter for PodmanRuntime {
                 .map_err(|e| runtime_err(format!("failed to finalize environment storage: {e}")))?;
             if let Ok(dir) = fs::File::open(&envs_root) {
                 let _ = dir.sync_all();
+            }
+            if let Some(audit) = audit {
+                audit.remember();
             }
             Ok(())
         })();
@@ -2993,6 +2986,11 @@ impl RuntimeAdapter for PodmanRuntime {
             .expect("podman state lock")
             .retained_cache_reports
             .remove(&ownership.env_id);
+        if let Ok(mut slot) = self.verified_inputs.try_lock() {
+            if slot.as_ref().is_some_and(|(id, _)| *id == ownership.env_id) {
+                *slot = None;
+            }
+        }
         remove_readonly_tree(&env_dir)
             .map_err(|e| runtime_err(format!("failed to remove environment private storage: {e}")))
     }
@@ -3099,7 +3097,11 @@ impl RuntimeAdapter for PodmanRuntime {
                             ErrorCode::Conflict, "Forge seeds require an approved trusted development project",
                         )));
                     }
-                    let unchanged = trusted && self.take_receipt(ownership, &bytes);
+                    let _audit = if trusted && ownership.generation.value() == 1 {
+                        self.audit(&ownership.env_id, false)
+                    } else {
+                        None
+                    };
                     let saved = marker.rust_status.as_ref();
                     if saved.and_then(|s| s.warm_seed.as_ref()).and_then(|s| s.cow_mechanism)
                         != marker.warm_seed_storage.as_ref().map(|ws| ws.mechanism)
@@ -3111,8 +3113,8 @@ impl RuntimeAdapter for PodmanRuntime {
                     let (build_rustflags, build_env, overlay_spec_opt, lock_bytes_res) =
                         if let Some(ref ws) = marker.warm_seed_storage {
                             let (seed_dir, seed_manifest) =
-                                match crate::rust_warm_seed::check_seed(
-                                    &self.config.state_dir, &ws.seed_id, unchanged,
+                                match crate::rust_warm_seed::verify_rust_warm_seed_integrity(
+                                    &self.config.state_dir, &ws.seed_id,
                                 ) {
                                     Ok(v) => v,
                                     Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
@@ -3182,7 +3184,7 @@ impl RuntimeAdapter for PodmanRuntime {
                             // Do not import a rejected seed's build environment.
                             let settings = rust_cfg.warm_seed.as_ref().and_then(|ws| ws.build_settings.as_ref());
                             let mut env = BTreeMap::new();
-                            if let Some(enabled) = settings.and_then(|s| s.incremental) {
+                            if let Some(enabled) = settings.and_then(RustWarmBuildSettings::incremental_override) {
                                 env.insert("CARGO_INCREMENTAL".into(), u8::from(enabled).to_string());
                             }
                             (
@@ -3214,14 +3216,13 @@ impl RuntimeAdapter for PodmanRuntime {
                             )));
                         }
                     };
-                    let verified = match crate::rust_deps::check_rust_dep_bundle(
+                    let verified = match verify_rust_dep_bundle(
                         &self.config.state_dir,
                         &rust_profile.policy,
                         rust_profile.image.digest(),
                         &rust_profile.toolchain,
                         rust_cfg,
                         lock_str,
-                        unchanged,
                     ) {
                         Ok(v) => v,
                         Err(e) => return Err(StartContainerError::FailedCleanedUp(e)),
@@ -3249,14 +3250,9 @@ impl RuntimeAdapter for PodmanRuntime {
                     let tc = rust_profile.toolchain.to_record(Some(&verified.manifest.toolchain.target))
                         .map_err(StartContainerError::FailedCleanedUp)?;
                     let backend = saved.and_then(|s| s.backend.as_deref());
-                    let forge_dir = if unchanged && !rust_cfg.backend.is_cargo()
-                        && backend == Some(&crate::rust_forge::pinned_report())
-                    {
-                        Some(self.config.state_dir.join("rust-forge"))
-                    } else {
-                        crate::rust_forge::resume(&self.config.state_dir, rust_cfg.backend, &tc, backend)
-                            .map_err(StartContainerError::FailedCleanedUp)?
-                    };
+                    let forge_dir = crate::rust_forge::resume(
+                        &self.config.state_dir, rust_cfg.backend, &tc, backend,
+                    ).map_err(StartContainerError::FailedCleanedUp)?;
                     let cache_sock_dir = if rust_cfg.compiler_cache.is_enabled() {
                         let backend = match rust_profile.cache_backend.as_ref() {
                             Some(b) if rust_profile.compiler_cache_enabled => b.clone(),

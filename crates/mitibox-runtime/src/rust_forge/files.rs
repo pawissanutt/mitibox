@@ -136,7 +136,21 @@ fn verify_install(path: &Path, meta: Metadata) -> io::Result<()> {
         return Err(invalid("Forge cargo launcher mismatch"));
     }
     for tool in [FORGE, BACKEND] {
-        check_tool(&path.join(tool.0), tool, true, io::sink())?;
+        let file = path.join(tool.0);
+        if crate::podman::verified_inputs::active() {
+            let (_, mode, size, pin) = tool;
+            let mut bytes = Vec::with_capacity(size as usize + 1);
+            open_regular(&file, size, Some(mode))?
+                .take(size + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != size
+                || crate::podman::verified_inputs::digest(&file, &bytes) != pin
+            {
+                return Err(invalid(format!("SHA-256 pin mismatch: {}", tool.0)));
+            }
+        } else {
+            check_tool(&file, tool, true, io::sink())?;
+        }
     }
     Ok(())
 }

@@ -299,6 +299,7 @@ pub fn retained_seed_pin(
     active: bool,
 ) -> Option<String> {
     if config.is_some_and(|c| c.backend == mitibox_protocol::RustBuildBackend::Forge)
+        && (status.is_some() || !active)
         && status.and_then(|s| s.warm_seed.as_ref()).and_then(|ws| ws.cow_mechanism).is_none()
     {
         return None;

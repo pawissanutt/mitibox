@@ -104,6 +104,11 @@ fn private_target_has_distinct_immutable_inputs_and_requires_cow() {
         )
     };
     cfg.validate().unwrap();
+    assert_eq!(
+        crate::rust_cache_store::retained_seed_pin(Some(&cfg), None, true),
+        Some(m.seed_id.to_string()),
+        "an in-progress Forge creation has not established that it is a unit copy"
+    );
     let WarmSeedValidationOutcome::Compatible(verified) = check(&cfg, true).unwrap() else {
         panic!("expected a Forge target")
     };
@@ -151,5 +156,46 @@ fn private_target_has_distinct_immutable_inputs_and_requires_cow() {
         check(&cfg, true).unwrap_err().details["reason"],
         "corrupt_warm_seed"
     );
+    remove_readonly_tree(&state).unwrap();
+}
+
+#[test]
+fn legacy_cargo_target_with_build_env_overrides_survives_resume_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let settings: RustWarmBuildSettings = serde_json::from_value(serde_json::json!({
+        "cargo_profile":"dev", "target":"x86_64-unknown-linux-gnu",
+        "build_env":{"CARGO_INCREMENTAL":"1", "CARGO_BUILD_TARGET":"x86_64-unknown-linux-gnu"}
+    }))
+    .unwrap();
+    let tc = RustToolchainRecord {
+        toolchain: "old".into(),
+        rustc_release: "old".into(),
+        rustc_commit_hash: "old".into(),
+        cargo_version: "cargo".into(),
+        target: settings.target.clone(),
+    };
+    let (manifest, _, _) = tests::make_synthetic_seed(
+        &state,
+        "demo",
+        "local-trusted",
+        &RustDepBundleId::parse("rdep_0123456789abcdef").unwrap(),
+        &format!("sha256:{}", "1".repeat(64)),
+        &tc,
+        settings.clone(),
+        true,
+        None,
+    );
+    let saved: RustEnvironmentConfig = serde_json::from_value(serde_json::json!({
+        "project_id":"demo", "trust_boundary":"local-trusted", "dep_bundle_id":manifest.dep_bundle_id,
+        "warm_seed":{"mode":"require", "seed_id":manifest.seed_id, "build_settings":settings}
+    })).unwrap();
+    saved.validate().unwrap();
+    let (_, verified) = verify_rust_warm_seed_integrity(&state, &manifest.seed_id).unwrap();
+    assert_eq!(verified.build_settings.incremental_override(), Some(true));
+    assert_eq!(build_env(&verified.build_settings), settings.build_env);
+    let mut wrong = settings;
+    wrong.cargo_args = vec!["build".into(), "--target=another".into()];
+    assert!(target::validate_producer(&wrong).is_err());
     remove_readonly_tree(&state).unwrap();
 }

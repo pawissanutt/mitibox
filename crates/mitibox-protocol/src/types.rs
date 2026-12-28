@@ -192,8 +192,6 @@ fn is_forbidden_build_env_key(key: &str) -> bool {
         "TMPDIR",
         "CARGO_HOME",
         "CARGO_TARGET_DIR",
-        "CARGO_BUILD_TARGET",
-        "CARGO_INCREMENTAL",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
         "CARGO_NET_OFFLINE",
@@ -272,6 +270,11 @@ impl RustWarmBuildSettings {
             ],
             build_env: BTreeMap::new(),
         }
+    }
+
+    /// Before protocol 1.3 Cargo seeds could pin this through the build environment.
+    pub fn incremental_override(&self) -> Option<bool> {
+        self.incremental.or_else(|| self.build_env.get("CARGO_INCREMENTAL").map(|v| v == "1"))
     }
 
     /// Return a canonicalized copy with deduplicated sorted features and default `cargo_args` if empty.
@@ -381,18 +384,7 @@ impl RustWarmBuildSettings {
                     ),
                 });
             }
-            for (index, arg) in self.cargo_args.iter().enumerate() {
-                let target = if arg == "--target" {
-                    Some(self.cargo_args.get(index + 1).map_or("", String::as_str))
-                } else {
-                    arg.strip_prefix("--target=")
-                };
-                if target.is_some_and(|value| value != self.target) {
-                    return Err(ValidationError::OutOfBounds {
-                        field: "warm_seed.build_settings.cargo_args",
-                        reason: "Cargo --target must match the pinned target".into(),
-                    });
-                }
+            for arg in &self.cargo_args {
                 if arg.is_empty() || arg.len() > 256 || arg.bytes().any(|b| b.is_ascii_control()) {
                     return Err(ValidationError::OutOfBounds {
                         field: "warm_seed.build_settings.cargo_args",
@@ -423,6 +415,12 @@ impl RustWarmBuildSettings {
                     });
                 }
             }
+        }
+        if self.incremental.is_some() && self.build_env.contains_key("CARGO_INCREMENTAL") {
+            return Err(ValidationError::OutOfBounds {
+                field: "warm_seed.build_settings.incremental",
+                reason: "Set incremental mode only once, not also through CARGO_INCREMENTAL".into(),
+            });
         }
         if self.build_env.len() > 32 {
             return Err(ValidationError::OutOfBounds {
@@ -1688,8 +1686,13 @@ mod tests {
         settings.incremental = Some(false);
         assert_ne!(settings.canonical_sha256(), settings2.canonical_sha256());
 
+        settings.build_env.insert("CARGO_INCREMENTAL".into(), "1".into());
+        assert!(settings.validate().is_err());
+        settings.incremental = None;
+        settings.validate().unwrap();
+        assert_eq!(settings.incremental_override(), Some(true));
+
         for bad_key in [
-            "CARGO_INCREMENTAL",
             "HOME",
             "PATH",
             "RUSTFLAGS",
@@ -1714,7 +1717,7 @@ mod tests {
             assert!(s.validate().is_err(), "expected env key '{bad_key}' to be rejected");
         }
 
-        for bad_arg in ["--target", "--target=wasm32-unknown-unknown", "--target-dir", "--target-dir=/tmp/x", "--manifest-path", "--config=a", "-Zunstable-options", "--offline=false"] {
+        for bad_arg in ["--target-dir", "--target-dir=/tmp/x", "--manifest-path", "--config=a", "-Zunstable-options", "--offline=false"] {
             let mut s = RustWarmBuildSettings::default_for_target("x86_64-unknown-linux-gnu");
             s.cargo_args = vec!["build".to_string(), bad_arg.to_string()];
             assert!(s.validate().is_err(), "expected cargo arg '{bad_arg}' to be rejected");
