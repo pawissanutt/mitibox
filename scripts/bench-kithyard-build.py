@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -13,6 +14,23 @@ import sys
 IMAGE = "localhost/mitibox-rust-shell@sha256:e8df40785f58dceebc98a2965bd74c41f8aa626aa6921321e1bc3b7e19ceff3d"
 PODMAN = ["/usr/bin/podman", "--remote=false"]
 SCRIPTS = Path(__file__).resolve().parent
+
+
+def podman_env():
+    # Use Podman's built-in defaults, not user overrides (including implicit
+    # volumes and remote connections). mounts.conf is loaded independently.
+    env = {key: os.environ[key] for key in ("HOME", "XDG_RUNTIME_DIR") if key in os.environ}
+    return {**env, "PATH": "/usr/bin:/bin", "CONTAINERS_CONF": "/dev/null"}
+
+
+def reject_default_mounts():
+    for base in (Path("/usr/share"), Path("/etc"), Path.home() / ".config"):
+        path = base / "containers/mounts.conf"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError(f"cannot guarantee only benchmark mounts with {path} present")
 
 
 def inputs(args):
@@ -27,7 +45,8 @@ def inputs(args):
 
 
 def command(args, label):
-    cmd = [*PODMAN, "run", "--rm", "--pull=never", "--network=none", "--cap-drop=ALL",
+    cmd = [*PODMAN, "run", "--rm", "--pull=never", "--network=none", "--privileged=false",
+           "--cap-drop=ALL", "--image-volume=ignore", "--memory-swap=6144m",
            "--security-opt=no-new-privileges:true", "--userns=keep-id:uid=1000,gid=1000",
            "--user=1000:1000", "--cpus=4", "--memory=6144m", "--pids-limit=512",
            "--label", label, "--entrypoint=/usr/bin/env"]
@@ -42,7 +61,7 @@ def command(args, label):
 
 
 def inspect_podman(*args):
-    result = subprocess.run([*PODMAN, *args], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([*PODMAN, *args], env=podman_env(), capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise RuntimeError(f"podman {args[0]} failed: {result.stderr[-1000:]}")
     return result.stdout.strip()
@@ -63,13 +82,14 @@ def cleanup(label):
 def launch(args):
     label = "mitibox.bench_run_id=build-" + secrets.token_hex(16)
     try:
+        reject_default_mounts()
         cmd = command(args, label)
         if inspect_podman("info", "--format", "{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}") != "true v2":
             raise ValueError("rootless Podman with cgroup v2 is required")
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         return 3, {"status": "blocked", "reason": str(exc)}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, env=podman_env(), capture_output=True, text=True)
     finally:
         cleanup(label)
     if proc.stderr:

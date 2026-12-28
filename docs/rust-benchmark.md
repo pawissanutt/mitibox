@@ -27,8 +27,10 @@ python3 -B scripts/bench-kithyard-build.py "${inputs[@]}" --trials 3 >build-only
 ```
 
 Each command uses one `--rm` container with no network, no capabilities, no new privileges,
-UID 1000, four CPUs, 6 GiB of memory and 512 PIDs. The guest checks the effective caps before
-exporting, hashing or staging. Only Git objects, the crates.io index and archives, the two Forge
+UID 1000, four CPUs, 6 GiB of memory, no swap and 512 PIDs. The launcher uses Podman's built-in
+container defaults and refuses hosts with a system or user `containers/mounts.conf` file. The
+guest checks the effective caps before exporting, hashing or staging. Only Git objects, the
+crates.io index and archives, the two Forge
 files and the benchmark scripts are mounted, all read-only. `git archive` runs against a new bare
 repository. The guest checks the sanitized tree and lockfile digests, verifies all 629 archives
 and their index entries, and uses a private local registry. Cargo and rustc come directly from
@@ -178,10 +180,15 @@ isolation evidence is missing, report `blocked` and stop. Do not run a local sub
    [dependency preparation](rust-offline-deps.md). Use the same run ID on all producers and guests.
    Record [cache seeding and mediation](rust-compiler-cache.md), budget scans and
    [warm seed build, verification and sealing](rust-warm-seeds.md) separately. Require the selected
-   backend in the runtime profile; if Forge is unavailable, do not report a Forge runtime result
-   or stack it with `--rust-compiler-cache`.
-4. Replay the matched edits below via `mitibox env create` and `env start`, with private writable
-   targets and quota mounts. Time import, verification, restore, build and teardown. Check outputs
+   backend in the runtime profile. The current warm seed producer invokes Cargo, not Forge. Mark
+   Forge runtime modes blocked until the runtime and producer both support the pinned backend.
+   Never stack Forge with `--rust-compiler-cache`.
+4. Use `mitibox env create` and `env start` for bundle-backed modes. `cold-private` has no bundle:
+   follow `run_cold_private_trial` in `bench-kithyard-rust.py` inside the approved VM. Use a
+   run-labeled rootless Podman guest with a read-only local registry and a private project, empty
+   Cargo home and target under `mitibox-quotafs`. If that baseline is not permitted, mark the
+   complete comparison blocked. Never invoke individual harness methods to skip the guard.
+5. Time import, verification, restore, build and teardown. Check outputs
    against clean references and report setup plus build separately from one-time costs. Inspect
    cache and disk use, stop and delete only this job's environments, stop its daemon, verify no
    owned mounts or containers remain, collect logs and destroy the VM even on cancellation.

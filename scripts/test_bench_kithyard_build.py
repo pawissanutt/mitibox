@@ -29,6 +29,9 @@ class LauncherTests(unittest.TestCase):
             (self.root / name).mkdir(parents=True)
         for name in ("forge", "backend"):
             (self.root / name).touch()
+        no_defaults = patch.object(Path, "lstat", side_effect=FileNotFoundError)
+        self.mounts = no_defaults.start()
+        self.addCleanup(no_defaults.stop)
         self.calls = []
         self.live = False
         self.leak = False
@@ -37,6 +40,8 @@ class LauncherTests(unittest.TestCase):
 
     def podman(self, cmd, **kwargs):
         self.assertEqual(cmd[:2], ["/usr/bin/podman", "--remote=false"])
+        self.assertEqual(kwargs["env"]["CONTAINERS_CONF"], "/dev/null")
+        self.assertNotIn("CONTAINERS_CONF_OVERRIDE", kwargs["env"])
         self.calls.append(cmd)
         action = cmd[2]
         if action == "info":
@@ -66,12 +71,14 @@ class LauncherTests(unittest.TestCase):
         return rc, json.loads(stdout.getvalue())
 
     def test_one_capped_container_only_read_only_inputs_and_no_host_shims(self):
-        rc, report = self.run_cli("--check-prereqs")
+        with patch.dict(os.environ, {"CONTAINERS_CONF_OVERRIDE": "/host/override.conf"}):
+            rc, report = self.run_cli("--check-prereqs")
         self.assertEqual((rc, report["mode"], report["status"]), (0, "build-only", "ready"))
         self.assertNotIn("trials", report)
         self.assertEqual([c[2] for c in self.calls], ["info", "run", "ps", "rm", "ps"])
         cmd = self.calls[1]
         for flag in ("--rm", "--network=none", "--pull=never", "--user=1000:1000", "--cap-drop=ALL",
+                     "--privileged=false", "--image-volume=ignore", "--memory-swap=6144m",
                      "--security-opt=no-new-privileges:true", "--cpus=4", "--memory=6144m", "--pids-limit=512"):
             self.assertIn(flag, cmd)
         self.assertEqual(cmd[-2:], ["check", "3"])
@@ -81,6 +88,12 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(mount.endswith(":ro"))
             self.assertNotEqual(mount.split(":")[0], str(self.root))
         self.assertRegex(self.label, r"^mitibox.bench_run_id=build-[0-9a-f]{32}$")
+
+    def test_default_mounts_block_before_podman(self):
+        self.mounts.side_effect = [FileNotFoundError, FileNotFoundError, object()]
+        rc, report = self.run_cli()
+        self.assertEqual((rc, report["status"], self.calls), (3, "blocked", []))
+        self.assertIn("mounts.conf", report["reason"])
 
     def test_failure_interruption_and_cleanup_failure_do_not_publish_timings(self):
         for result in (None, (1, {"mode": "build-only", "status": "failed", "reason": "mismatch"}),
@@ -120,6 +133,20 @@ class GuestTests(unittest.TestCase):
             code, report = guest.main(False, 3)
         self.assertEqual((code, report["status"]), (3, "blocked"))
         self.assertIn("container", report["reason"])
+
+    def test_limits_must_be_effective_including_zero_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            caps = {"cpu.max": "400000 100000", "memory.max": "6442450944",
+                    "memory.swap.max": "0", "pids.max": "512"}
+            for name, value in caps.items():
+                (root / name).write_text(value)
+            self.assertEqual(guest.check_caps(root), caps)
+            for name, value in caps.items():
+                (root / name).write_text("max 100000" if name == "cpu.max" else "max")
+                with self.assertRaisesRegex(RuntimeError, "unexpected cgroup limits"):
+                    guest.check_caps(root)
+                (root / name).write_text(value)
 
     def test_wrong_backend_stops_before_execution(self):
         with patch.object(guest.legacy, "sha256_file", side_effect=[guest.FORGE_SHA, "incorrect"]), \

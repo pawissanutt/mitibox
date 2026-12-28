@@ -28,12 +28,18 @@ def check_boundary(cgroup=Path("/sys/fs/cgroup")):
     if not legacy.is_running_in_container() or os.geteuid() != 1000:
         raise RuntimeError("requires the unprivileged build container")
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
-    if int(status["CapEff"], 16) or int(status["NoNewPrivs"]) != 1:
-        raise RuntimeError("requires dropped capabilities and no-new-privileges")
-    caps = {name: (cgroup / name).read_text().strip() for name in ("cpu.max", "memory.max", "pids.max")}
+    if (int(status["CapEff"], 16) or int(status["CapBnd"], 16)
+            or int(status["NoNewPrivs"]) != 1 or int(status["Seccomp"]) != 2):
+        raise RuntimeError("requires dropped capabilities, no-new-privileges and seccomp filtering")
+    return check_caps(cgroup)
+
+
+def check_caps(cgroup):
+    names = ("cpu.max", "memory.max", "memory.swap.max", "pids.max")
+    caps = {name: (cgroup / name).read_text().strip() for name in names}
     quota, period = caps["cpu.max"].split()
     if (quota == "max" or int(quota) != 4 * int(period) or caps["memory.max"] != str(6 << 30)
-            or caps["pids.max"] != "512"):
+            or caps["memory.swap.max"] != "0" or caps["pids.max"] != "512"):
         raise RuntimeError(f"unexpected cgroup limits: {caps}")
     return caps
 
