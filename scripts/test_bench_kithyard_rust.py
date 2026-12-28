@@ -48,6 +48,8 @@ class BenchHarnessTests(unittest.TestCase):
                 rc_prereq = bench.main(["--kithyard-repo", "/tmp/repo", "--check-prereqs"])
             self.assertEqual(rc_prereq, 2)
             doc = json.loads(out.getvalue())
+            self.assertEqual((doc["mode"], doc["status"]), ("end-to-end", "blocked"))
+            self.assertNotIn("trials", doc)
             self.assertFalse(doc["prerequisites_ok"])
             self.assertFalse(doc["single_container_isolation_available"])
             self.assertEqual(doc["reason"], "single_capped_container_isolation_unavailable")

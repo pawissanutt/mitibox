@@ -202,6 +202,8 @@ def check_single_container_isolation_gap(
         )
 
     return {
+        "mode": "end-to-end",
+        "status": "blocked",
         "prerequisites_ok": False,
         "single_container_isolation_available": False,
         "reason": "single_capped_container_isolation_unavailable",

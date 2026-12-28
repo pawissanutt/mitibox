@@ -1,9 +1,71 @@
 # Reproducible Opt-In Rust Build Benchmark (Kithyard Workload)
 
-MitiBox ships an **opt-in** benchmark harness ([`scripts/bench-kithyard-rust.py`](../scripts/bench-kithyard-rust.py))
-for measuring how close a **fresh isolated MitiBox container** gets to an **existing warm private
-incremental build** (versus a cold private build) on a real, pinned, disposable Kithyard source
-export, and what actual disk allocation each acceleration layer saves or costs.
+Use [`bench-kithyard-build.py`](../scripts/bench-kithyard-build.py) for a **build-only** Cargo versus
+Prism Forge comparison. It runs without a MitiBox daemon. The [end-to-end benchmark](#end-to-end-isolation)
+includes MitiBox setup and is **blocked on the shared host**. Neither measures a whole Kithyard gate.
+
+## Build-only comparison
+
+Use Linux x86-64, rootless `/usr/bin/podman` with cgroup v2, a full Kithyard clone containing
+`dd25b3f047c3412a4731e6f4ea7301ccc2216c2e`, and an offline crates.io sparse index and archive cache.
+The local T-2759 image must be available as
+`localhost/mitibox-rust-shell@sha256:e8df40785f58dceebc98a2965bd74c41f8aa626aa6921321e1bc3b7e19ceff3d`.
+Use the Linux x86-64 [Forge v0.2.4 release](https://github.com/0xtlt/forge/releases/tag/v0.2.4)
+with its **1.100.1** backend, not the default 1.101.0 plugin. The guest checks both binary SHA-256
+pins in [`bench_build_guest.py`](../scripts/bench_build_guest.py) before executing Forge, runs
+`forge doctor`, and requires `--no-llvm-fallback`. The individually mounted plugin has no setup
+marker; the doctor warning is preserved in the report. No installation or downloads are attempted.
+
+```bash
+inputs=(--kithyard-repo /path/to/kithyard --cargo-home "$HOME/.cargo"
+        --forge-bin "$HOME/.forge/bin/forge"
+        --forge-backend "$HOME/.forge/backend/1.100.1/librustc_codegen_forge.so")
+python3 -B scripts/bench-kithyard-build.py "${inputs[@]}" --check-prereqs
+# A measurement rechecks the inputs in its own container. Allow space for a full
+# dev build plus its store in Podman's writable layer, and time for all rounds.
+python3 -B scripts/bench-kithyard-build.py "${inputs[@]}" --trials 3 >build-only.json
+```
+
+Each command uses one `--rm` container with no network, no capabilities, no new privileges,
+UID 1000, four CPUs, 6 GiB of memory and 512 PIDs. The guest checks the effective caps before
+exporting, hashing or staging. Only Git objects, the crates.io index and archives, the two Forge
+files and the benchmark scripts are mounted, all read-only. `git archive` runs against a new bare
+repository. The guest checks the sanitized tree and lockfile digests, verifies all 629 archives
+and their index entries, and uses a private local registry. Cargo and rustc come directly from
+the image's Rust 1.100.1 toolchain, not rustup or a host wrapper. The host checks for leftovers
+by the invocation's random label before publishing results.
+
+Three clean Cargo builds establish the base and both edits' references. Each round rotates the
+starting mode through `cold-cargo`, `cold-forge`, `primed-forge-fresh-target`, `retained-cargo`
+and `retained-forge`. Cold trials start empty. Retained trials build the unedited base first.
+The primed trial keeps **only** that base's Forge store, recreating even the project and Cargo
+home. Each trial applies `edit-a`, then replaces it with `edit-b` on the same private target.
+No edited output survives into another trial. The shared OS page cache is not flushed.
+
+Read the JSON `mode` and `status` as well as the process exit code:
+
+| Command | Exit | Meaning |
+| --- | ---: | --- |
+| Build-only preflight | 0 | `ready`: inputs and limits checked, no trials |
+| Build-only measurement | 0 | `complete`: all rounds verified and cleaned up |
+| Build-only | 3 | `blocked`: prerequisite missing or incompatible |
+| Build-only | 1 | `failed`: execution, verification or cleanup failed; discard timings |
+| End-to-end preflight or run here | 2 | `blocked`: no supported single-container runtime isolation |
+
+`build-only.json` records `inputs`, `caps`, `toolchain`, `cargo_args`, clean `references`, and
+`trials` in execution order. For each `round` and `mode`, keep `prime` separate from the two
+`observations`. `build_s` times the build command only, including any unpacking and store reuse;
+`prepare_s` is outside that interval. Compare `edit-a` across modes and `edit-b` as the next edit.
+Check `verification.matches_clean_reference` for exact help and both versions. `forge_diagnostics`
+contains Forge's own store summary; a primed store does not guarantee hits. Disk figures use
+inode-deduplicated bytes per tree; `private_disk_including_store` already includes the project,
+home, store and target. Do not sum overlapping trees or infer exclusive extents on reflink storage.
+These results omit MitiBox preparation, snapshot import, quota, daemon and cache mediation.
+
+## End-to-end isolation
+
+[`bench-kithyard-rust.py`](../scripts/bench-kithyard-rust.py) compares a fresh isolated MitiBox
+container with warm incremental and cold private builds.
 
 This benchmark is strictly opt-in and read-only with respect to Kithyard:
 - **Never modifies Kithyard**, its worktree, its `scripts/gate.sh` policy, or any live Cargo/MitiBox
@@ -86,16 +148,48 @@ Verify prerequisites and inspect the single-container isolation gap without gene
 ```bash
 python3 -B scripts/bench-kithyard-rust.py \
   --kithyard-repo /path/to/kithyard \
-  --kithyard-rev <40-hex-commit-sha> \
+  --kithyard-rev dd25b3f047c3412a4731e6f4ea7301ccc2216c2e \
   --check-prereqs
 ```
 (Exits `2` with `"prerequisites_ok": false` and `"single_container_isolation_available": false`
 listing each host-bound component.)
 
-Run the fast zero-load harness regression suite:
+### Approved isolated runner route
+
+The executable preflight above is authoritative for this checkout. It reports the components
+outside the guest and stops **before** reading the repo or starting Podman. There is no approved
+runner connected to this script. Moving it into a VM does not unlock the guard. Never use a flag,
+environment variable, host cgroup alone, forwarded Podman socket or privileged nesting to bypass it.
+
+For a complete measurement, use the native MitiBox CLI on a **separately provisioned, single-use
+Linux VM** outside the shared host, only where the runner operator explicitly permits that boundary
+for the entire job. If policy still requires one unprivileged container there, or approval or
+isolation evidence is missing, report `blocked` and stop. Do not run a local substitute.
+
+1. Have the runner allocate at most four vCPUs for the VM, including all control-plane work. Record
+   approval, VM identity, enforced limits and destruction policy. Stage the pinned inputs, release
+   binaries and digest-pinned images there. Use a fresh unprivileged account, private Podman storage,
+   state, socket and scratch disk. Keep a 6 GiB, 512 PID guest limit and one running environment.
+2. Before timing, verify rootless cgroup v2 (`podman info`), matching direct Cargo and image tools,
+   `podman unshare mitibox-quotafs --probe --probe-dir <scratch>` and overlay or reflink support.
+   Require working quotas, offline images, the verified locked registry and adequate disk. Use the
+   VM's own kernel and FUSE, not a device passed through an outer container.
+3. Inside that VM, time the export and registry preparation, `mitiboxd` startup and
+   [dependency preparation](rust-offline-deps.md). Use the same run ID on all producers and guests.
+   Record [cache seeding and mediation](rust-compiler-cache.md), budget scans and
+   [warm seed build, verification and sealing](rust-warm-seeds.md) separately. Require the selected
+   backend in the runtime profile; if Forge is unavailable, do not report a Forge runtime result
+   or stack it with `--rust-compiler-cache`.
+4. Replay the matched edits below via `mitibox env create` and `env start`, with private writable
+   targets and quota mounts. Time import, verification, restore, build and teardown. Check outputs
+   against clean references and report setup plus build separately from one-time costs. Inspect
+   cache and disk use, stop and delete only this job's environments, stop its daemon, verify no
+   owned mounts or containers remain, collect logs and destroy the VM even on cancellation.
+
+Run the fast fixture tests without running benchmarks:
 
 ```bash
-python3 -B -m unittest scripts/test_bench_kithyard_rust.py -v
+python3 -B -m unittest discover -s scripts -p 'test_bench*.py' -v
 ```
 
 ---
@@ -156,12 +250,14 @@ cargo build -j <jobs> --offline --locked \
 
 ---
 
-## 3. Running the Benchmark
+## 3. End-to-end workload settings
+
+This invocation documents the runtime settings. It exits `2` under the current isolation guard.
 
 ```bash
 python3 scripts/bench-kithyard-rust.py \
   --kithyard-repo /path/to/kithyard \
-  --kithyard-rev <40-hex-commit-sha> \
+  --kithyard-rev dd25b3f047c3412a4731e6f4ea7301ccc2216c2e \
   --output-dir ./bench-results/kithyard-run-1 \
   --cpu-millicores 4000 \
   --memory-mib 6144 \
