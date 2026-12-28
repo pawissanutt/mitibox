@@ -1,0 +1,40 @@
+{
+  "schema": "mitibox.daemon.v1",
+  "action": "update",
+  "outcome": "preview",
+  "state": "healthy",
+  "pid": 1234,
+  "runtime_ready": true,
+  "running_environments": 2,
+  "detail": null,
+  "plan": {
+    "prefix": "/home/user/.local",
+    "state_dir": "/home/user/.local/share/mitibox",
+    "socket": "/run/user/1000/mitibox/mitiboxd.sock",
+    "unit": null,
+    "mode": "manual",
+    "enable_at_login": false,
+    "downloads": [],
+    "bundle": "/home/user/update",
+    "archive": null,
+    "installed": {
+      "build": "0.1.0-aaaaaaaaaaaa",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "version": "0.1.0",
+      "image": "localhost/mitibox-node-shell@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "target": {
+      "build": "0.1.0-bbbbbbbbbbbb",
+      "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "version": "0.1.0",
+      "image": "localhost/mitibox-node-shell@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "install": true,
+    "start": true,
+    "stop": true,
+    "disconnect_sessions": true,
+    "recover_update": false
+  },
+  "approval": "2580068785a8270c21fbcb0e5c7f01604fe178555b81433e8940ac17bc219ee6",
+  "error": null
+}

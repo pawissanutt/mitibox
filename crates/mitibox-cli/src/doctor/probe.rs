@@ -82,7 +82,7 @@ pub async fn collect(
     })
 }
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -92,7 +92,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Resolve a program the way `mitiboxd` will when it runs it.
-fn find_program(name: &Path) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &Path) -> Option<PathBuf> {
     if name.components().count() > 1 {
         return is_executable_file(name).then(|| name.to_path_buf());
     }
@@ -163,7 +163,10 @@ fn probe_binaries(bin_dir: &Path, manifest: &ManifestFacts) -> Vec<BinaryFacts> 
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    sha256_reader(File::open(path)?)
+}
+
+pub(crate) fn sha256_reader(mut file: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -211,14 +214,19 @@ fn other_installations(bin_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Run a program without a terminal. At the deadline, kills it and everything it started.
-fn run_until(program: &Path, args: &[&str], deadline: Instant) -> Result<Output, String> {
+pub(crate) fn run_until(program: &Path, args: &[&str], deadline: Instant) -> Result<Output, String> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    run_command_until(command, deadline)
+}
+
+/// As `run_until`, but accepts a command with an explicitly configured stdin and environment.
+pub(crate) fn run_command_until(mut command: Command, deadline: Instant) -> Result<Output, String> {
     let late = || "it did not answer in time".to_string();
     if Instant::now() >= deadline {
         return Err(late());
     }
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -287,7 +295,7 @@ pub(crate) fn require_local_podman(requested: &Path) -> Result<(), String> {
 
 /// Why Podman would use a remote service, if it is configured to. Running it could contact that
 /// service, and loading an image would store it there.
-fn remote_podman(podman: &Path) -> Result<Option<String>, String> {
+pub(crate) fn remote_podman(podman: &Path) -> Result<Option<String>, String> {
     // Podman checks only that these are set, not that they have a value.
     if let Some(name) = REMOTE_VARIABLES
         .into_iter()
@@ -474,7 +482,7 @@ fn parse_podman_info(info: &Value) -> PodmanInfo {
 }
 
 /// Even `podman info` creates storage on first use, so look for it before running Podman.
-fn podman_storage_exists() -> bool {
+pub(crate) fn podman_storage_exists() -> bool {
     podman_graph_root()
         .is_some_and(|root| root.join("libpod").is_dir() || root.join("storage.lock").is_file())
 }
@@ -754,7 +762,7 @@ fn probe_quota_mount(podman: &Path, quotafs: &Path) -> QuotaProbe {
 
 /// The process that holds `mitiboxd`'s lock on this file. Read from the kernel's table, because
 /// trying to take the lock could make a daemon that is just starting fail.
-fn lock_holder(lock: &Path) -> Option<u32> {
+pub(crate) fn lock_holder(lock: &Path) -> Option<u32> {
     let meta = fs::metadata(lock).ok()?;
     let device = format!("{:02x}:{:02x}", libc::major(meta.dev()), libc::minor(meta.dev()));
     let same_file = |pid: u32, found_device: &str| {

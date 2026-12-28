@@ -7,7 +7,7 @@ Rust tools, Kithyard, network access or administrator rights.
 The host still has to provide rootless Podman, crun, FUSE and cgroup v2. `mitibox doctor` checks all of them and names the
 next step; see [`doctor.md`](doctor.md) (`DOCTOR.md` in the bundle).
 
-## Install
+## Set up a per-user daemon
 
 Bundles run on Linux on the architecture in their name. The binaries are statically linked and do not depend on the
 distribution's C library.
@@ -16,10 +16,81 @@ distribution's C library.
 sha256sum --check mitibox-0.1.0-x86_64-linux.tar.gz.sha256
 tar -xzf mitibox-0.1.0-x86_64-linux.tar.gz
 cd mitibox-0.1.0-x86_64-linux
-./install.sh --check     # optional: shows what is installed and what would change
-./install.sh
-~/.local/bin/mitibox doctor
+./bin/mitibox doctor
+./bin/mitibox daemon setup --bundle .
 ```
+
+Check the preview, including the source, image digest, startup mode and paths. If you trust the bundle, repeat that
+last command with `--approve` and the hash it prints. Setup checks the files, installs the programs, loads the local
+node-shell image if missing, starts the daemon and checks its socket and runtime. Nothing is downloaded. If the bundle
+has no archive, Podman must already have the exact pinned image. Setup does not change Podman permissions, install
+host prerequisites or enable optional Rust profiles. The bundle checksums detect damage, not who built it.
+
+```bash
+~/.local/bin/mitibox daemon status
+~/.local/bin/mitibox daemon restart   # preview; repeat with --approve HASH to apply
+~/.local/bin/mitibox daemon stop
+~/.local/bin/mitibox daemon start
+```
+
+Use `daemon status` to check ownership, including when the daemon is down. Plain `status` still queries a live daemon,
+and `service` still connects to services inside an environment. A compatible external daemon can be used as it is.
+The manager will not stop it, adopt an existing state directory or overwrite someone else's programs or unit.
+
+Setup defaults to `mitibox.service` under the systemd user manager when available. This starts MitiBox at login,
+not necessarily at boot or after logout. Stopping it does not disable the next login. Setup never changes linger.
+Otherwise setup starts a detached process and writes `mitiboxd.log` in the data directory. Start it again after
+logout or reboot if needed. Stopping a manual process safely requires Linux pidfds (kernel 5.3 or newer).
+Select `--mode manual` or `--mode systemd` at setup to require that mode.
+
+The default prefix is `~/.local`. For a different installation, use the same absolute `--prefix DIR` on every command.
+At setup you can choose an empty private `--state-dir DIR` and `--socket PATH` in a private directory. Defaults are
+`$XDG_DATA_HOME/mitibox` (otherwise `~/.local/share/mitibox`) and `$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock`.
+The manager remembers both paths. For ordinary CLI commands on a custom socket, set `MITIBOX_SOCKET`.
+
+### Update and recover
+
+```bash
+mitibox daemon update --bundle /absolute/path/to/unpacked-bundle
+mitibox daemon repair
+```
+
+As with setup, review the preview and repeat with `--approve HASH`. The approval is for that plan only. Repeating
+setup with the same healthy installation does not restart it. `start` and `stop` also do nothing when already in
+the requested state. Restart, stop and a build switch disconnect live shells and service streams. Running containers
+stay in place for the daemon to reconcile. Stopped environments stay stopped. The manager keeps data, caches and old
+builds, and does not delete images. When updating a stopped daemon it starts the candidate for a health check, then
+stops it again.
+
+A failed update tries to restore the previous verified build and its running or stopped state. If the command was
+interrupted, `daemon status` reports the pending update. Use `daemon repair` without a bundle to restore the previous
+build. For damaged files outside an update, run `daemon repair --bundle DIR` with an intact copy of the registered
+build. If the installed CLI itself is damaged, run the CLI in that unpacked copy. Use only releases compatible with
+your data format: switching programs does not undo data migrations. Do not mix installer-only switches with managed
+updates.
+
+### Launcher contract: `mitibox.daemon.v1`
+
+Add `--json` to any `daemon` action. After argument parsing the CLI prints one report to stdout, including on failure.
+Examples are in `fixtures/daemon/v1/` in the source repository. Ignore extra fields; reject an unknown schema. Do not
+parse `detail` or `error` to decide whether to act.
+
+- `action` is `setup`, `start`, `stop`, `restart`, `status`, `update` or `repair`.
+- `outcome` is `status`, `unchanged`, `preview` or `applied` on exit 0. On exit 1 it is `rolled_back` (the update
+  failed but recovery succeeded) or `error`. Argument errors use exit 2 and ordinary CLI help.
+- `state` is `stopped`, `starting`, `healthy`, `incompatible`, `external` or `conflict`. Only `healthy` denotes a
+  ready daemon owned by this installation. Do not control an external or conflicting daemon. `pid` and
+  `running_environments` are nullable. `runtime_ready` is true only after a successful readiness response.
+- `plan` is nullable on failure. It records the paths, mode, whether to enable login startup, installed and target
+  builds (including manifest and image digests), any archive to load if missing, and the effects on sessions.
+  `downloads` is empty. `recover_update` marks a pending switch. On apply, `plan` is the reviewed plan; the
+  top-level state describes the result.
+- For `preview` only, show the plan and obtain approval before repeating the same arguments with `--approve` and
+  the opaque `approval` value. A changed plan needs a new preview. Never automatically approve a new hash.
+
+## Install only the binaries
+
+For an unmanaged daemon, run `./install.sh --check` and then `./install.sh` instead of `daemon setup`.
 
 If `~/.local/bin` is on your `PATH`, plain `mitibox` works too. To add it for the current shell, run
 `export PATH="$HOME/.local/bin:$PATH"`; put the same line in your shell's startup file to keep it.
@@ -61,7 +132,7 @@ by links, because the repair could then change another build; delete the links i
 A daemon started from another installation can stay in use: `mitibox doctor` reports it as `compatible_external_daemon`
 when this `mitibox` can work with it.
 
-## Update and roll back
+## Update and roll back an unmanaged installation
 
 Install a newer bundle the same way. The version it replaces stays on disk as `previous`:
 

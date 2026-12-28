@@ -2,6 +2,7 @@ mod development;
 mod doctor;
 mod error;
 mod forge;
+mod manager;
 mod service_cmd;
 mod shell_cmd;
 
@@ -47,6 +48,8 @@ use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
         any host TCP listener or installing Kithyard.",
     after_help = "Examples:\n  \
         mitibox doctor\n  \
+        mitibox daemon setup --bundle .\n  \
+        mitibox daemon status\n  \
         mitibox status\n  \
         mitibox env create --from-dir ./examples/offline-node-web --name copy-a --service web:3000\n  \
         mitibox env start <env_id>\n  \
@@ -59,11 +62,11 @@ use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
         mitibox env stop <env_id> && mitibox env delete <env_id> --confirm <env_id>"
 )]
 struct Cli {
-    /// Path to the MitiBox Unix domain socket (defaults to $XDG_RUNTIME_DIR/mitibox/mitiboxd.sock).
+    /// Private socket (default: $XDG_RUNTIME_DIR/mitibox/mitiboxd.sock).
     #[arg(long, global = true, env = "MITIBOX_SOCKET")]
     socket: Option<PathBuf>,
 
-    /// Emit machine-readable JSON output for control-plane, inspect, HTTP, and WebSocket commands.
+    /// Print machine-readable JSON for supported commands.
     #[arg(long, global = true)]
     json: bool,
 
@@ -80,6 +83,8 @@ enum Command {
     /// Installs, starts and repairs nothing. Exits 0 when MitiBox is ready or ready to start, and
     /// 3 when a step is required first.
     Doctor(DoctorArgs),
+    /// Set up, update or control your MitiBox daemon.
+    Daemon(manager::Args),
     /// Display supported and explicitly unsupported capabilities advertised by the daemon.
     Capabilities,
     /// Import immutable project snapshots (ustar archives or packed local directories).
@@ -783,6 +788,9 @@ fn resolve_local_image_id(podman_bin: &std::path::Path, image: &PinnedImageRef) 
 }
 
 async fn run(cli: Cli) -> Result<i32, String> {
+    if let Command::Daemon(args) = cli.command {
+        return manager::run(args, cli.socket, cli.json).await;
+    }
     if let Command::Doctor(args) = cli.command {
         return doctor::run(args, resolve_socket(cli.socket).ok(), cli.json).await;
     }
@@ -1427,7 +1435,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
             Ok(0)
         }
         Command::Rust { .. } => unreachable!("handled before daemon connect"),
-        Command::Doctor(_) => unreachable!("handled before daemon connect"),
+        Command::Doctor(_) | Command::Daemon(_) => unreachable!("handled before daemon connect"),
         Command::Cache { action } => match action {
             CacheAction::Status {
                 store,

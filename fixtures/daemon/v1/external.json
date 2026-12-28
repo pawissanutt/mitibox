@@ -1,0 +1,30 @@
+{
+  "schema": "mitibox.daemon.v1",
+  "action": "status",
+  "outcome": "status",
+  "state": "external",
+  "pid": 1234,
+  "runtime_ready": true,
+  "running_environments": 2,
+  "detail": "Another daemon is listening. Manage it from its own installation.",
+  "plan": {
+    "prefix": "/home/user/.local",
+    "state_dir": "/home/user/.local/share/mitibox",
+    "socket": "/run/user/1000/mitibox/mitiboxd.sock",
+    "unit": null,
+    "mode": "manual",
+    "enable_at_login": false,
+    "downloads": [],
+    "bundle": null,
+    "archive": null,
+    "installed": null,
+    "target": null,
+    "install": false,
+    "start": false,
+    "stop": false,
+    "disconnect_sessions": false,
+    "recover_update": false
+  },
+  "approval": null,
+  "error": null
+}

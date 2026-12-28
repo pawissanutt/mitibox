@@ -6,7 +6,7 @@ MitiBox is a standalone local Linux development environment service, Rust client
 
 ## Install
 
-Install a prebuilt Linux bundle with its `install.sh`, then run `~/.local/bin/mitibox doctor`. No source checkout, Rust tools or Kithyard are needed. See [`docs/install.md`](docs/install.md) for installing, detecting an existing installation, rolling back and building a bundle.
+From a verified, unpacked Linux bundle, run `./bin/mitibox daemon setup --bundle .` to preview installation and startup. Review the paths and image, then repeat the command with the printed `--approve` value. No source checkout, Rust tools or Kithyard are needed. See [`docs/install.md`](docs/install.md) for prerequisites, service controls, updates and recovery.
 
 ---
 
@@ -28,6 +28,7 @@ Install a prebuilt Linux bundle with its `install.sh`, then run `~/.local/bin/mi
 - [`examples/offline-rust-app/`](examples/offline-rust-app/): Minimal offline Rust app template and dependency preparation guide.
 - [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`).
 - [`fixtures/doctor/v1/`](fixtures/doctor/v1/): One golden `mitibox doctor --json` report per setup problem.
+- [`fixtures/daemon/v1/`](fixtures/daemon/v1/): Launcher examples of `mitibox daemon --json` status, approval and rollback reports.
 - [`fixtures/rust-warm-seed/`](fixtures/rust-warm-seed/): Self-contained multi-crate Rust regression fixture (local path crate, build script file/env tracking, removable module) for warm seed CoW tests.
 - [`scripts/package-bundle.sh`](scripts/package-bundle.sh): Reproducible standalone bundle with static binaries, pinned profile images, checksums and `install.sh` (nothing is published).
 - [`scripts/package-client.sh`](scripts/package-client.sh): Reproducible local packaging script producing versioned `.crate` archives, an offline Cargo directory-source bundle, `fixtures/protocol/v1/`, and `SHA256SUMS` (no external publishing, zero relative path dependencies).

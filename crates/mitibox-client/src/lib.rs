@@ -84,6 +84,7 @@ impl Default for ClientConfig {
 pub struct MitiBoxClient {
     conn: Arc<ClientConn>,
     server_hello: ServerHello,
+    peer_pid: Option<u32>,
 }
 
 impl MitiBoxClient {
@@ -101,8 +102,10 @@ impl MitiBoxClient {
             .await
             .map_err(ClientError::Connect)?;
 
+        let mut peer_pid = None;
         if config.verify_server_uid {
             let cred = stream.peer_cred().map_err(ClientError::Connect)?;
+            peer_pid = cred.pid().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0);
             // SAFETY: `geteuid` has no preconditions and cannot fail on POSIX/Linux.
             let expected_uid = unsafe { libc::geteuid() };
             if cred.uid() != expected_uid {
@@ -263,7 +266,13 @@ impl MitiBoxClient {
         Ok(Self {
             conn,
             server_hello,
+            peer_pid,
         })
+    }
+
+    /// Kernel peer PID on the same connection as Hello, when UID verification was enabled.
+    pub fn peer_pid(&self) -> Option<u32> {
+        self.peer_pid
     }
 
     pub fn server_hello(&self) -> &ServerHello {

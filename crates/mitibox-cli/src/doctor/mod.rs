@@ -1,8 +1,8 @@
 //! `mitibox doctor`: a setup check that needs no daemon and changes nothing.
 
 mod evaluate;
-mod facts;
-mod probe;
+pub(crate) mod facts;
+pub(crate) mod probe;
 mod report;
 #[cfg(test)]
 mod scenarios;

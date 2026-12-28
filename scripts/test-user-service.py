@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Run the installed ExecStart with a disposable user-manager and Podman stand-in."""
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from manager_fixture import Fixture, host_tool  # noqa: E402
+
+# Keep the systemctl boundary fake, but launch the actual installed CLI with the
+# argv from its unit. The kernel supplies the PID observed through the Unix socket.
+SYSTEMCTL = r'''
+import os, shlex, signal, subprocess, sys
+from pathlib import Path
+home = Path.home()
+unit = home / '.config/systemd/user/mitibox.service'
+link = unit.parent / 'default.target.wants/mitibox.service'
+record = home / 'main-pid'
+pid = int(record.read_text()) if record.exists() else 0
+args = sys.argv[4:]
+if args[0] == '--job-mode=fail':
+    args.pop(0)
+if args[0] == 'show':
+    if '--property=Version' in args:
+        print('259')
+        sys.exit(0)
+    print('Id=mitibox.service\nSourcePath=\nDropInPaths=\nTransient=no\nNeedDaemonReload=no')
+    print('Type=exec\nKillMode=process\nRestart=no')
+    print('MainPID=' + str(pid))
+    print('ActiveState=' + ('active' if pid else 'inactive'))
+    if unit.exists():
+        print('LoadState=loaded\nFragmentPath=' + str(unit))
+        print('UnitFileState=' + ('enabled' if link.exists() else 'disabled'))
+        argv = shlex.split(unit.read_text().split('ExecStart=')[1].splitlines()[0])
+        argv[0] = argv[0].removeprefix(':')
+        start = '{ path=' + argv[0] + ' ; argv[]=' + ' '.join(argv) + ' ; '
+        print('ExecStart=' + start + 'ignore_errors=no ; start_time=[n/a] ; ... }')
+        print('ExecStartEx=' + start + 'flags=no-env-expand ; start_time=[n/a] ; ... }')
+    else:
+        print('LoadState=not-found\nFragmentPath=\nUnitFileState=')
+elif args[0] == 'enable':
+    assert args[2] == str(unit)
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(unit)
+elif args[0] == 'start':
+    assert not pid and link.resolve() == unit
+    service = link.read_text()
+    assert 'WantedBy=default.target' in service
+    cmd = shlex.split(service.split('ExecStart=')[1].splitlines()[0])
+    cmd[0] = cmd[0].removeprefix(':')
+    assert cmd[0] == str(home / '.local/bin/mitibox')
+    with (home / 'journal').open('a') as log:
+        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True)
+    record.write_text(str(child.pid))
+elif args[0] == 'stop':
+    fd = os.pidfd_open(pid)
+    path = Path(f'/proc/{pid}/exe').readlink()
+    assert path.is_relative_to(home) and path.name == 'mitiboxd'
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    record.unlink()
+else:
+    assert args == ['daemon-reload']
+'''
+
+
+def exercise(f):
+    ctl = f.root / 'tools/systemctl'
+    ctl.write_text(f'#!{host_tool("python3")}\n' + SYSTEMCTL)
+    bundle, _ = f.bundle('login')
+
+    def daemon(*args, success=True):
+        code, out, err = f.invoke(f.cli, 'daemon', *args, '--json')
+        assert (code == 0) == success, (out, err)
+        return json.loads(out)
+
+    def apply(*args):
+        plan = daemon(*args)
+        assert plan['plan']['mode'] == 'systemd', plan
+        return daemon(*args, '--approve', plan['approval'])
+
+    first = apply('setup', '--bundle', bundle)
+    assert first['state'] == 'healthy', first
+    assert daemon('setup')['outcome'] == 'unchanged'
+    assert apply('stop')['state'] == 'stopped'
+    # At the next login the previous runtime directory is gone. Only the
+    # persistent default.target.wants link and the installation remain.
+    f.socket.parent.rmdir()
+    f.invoke(ctl, '--user', '--no-pager', '--no-ask-password', 'start', check=True)
+    deadline = time.monotonic() + 15
+    while True:
+        status = daemon('status')
+        if status['state'] == 'healthy':
+            break
+        assert status['state'] == 'starting' and time.monotonic() < deadline, status
+        time.sleep(0.1)
+    assert status['pid'] != first['pid'] and status['runtime_ready']
+    unit = f.home / '.config/systemd/user/mitibox.service'
+    original = unit.read_text()
+    unit.write_text(original + '# replacement\n')
+    assert daemon('stop', success=False)['state'] == 'conflict'
+    unit.write_text(original)
+    assert daemon('status')['pid'] == status['pid']
+    assert apply('stop')['state'] == 'stopped'
+    print('ok: installed user unit, simulated next login, real daemon readiness and foreign unit refusal')
+
+
+if __name__ == '__main__':
+    if not __debug__ or os.geteuid() == 0:
+        sys.exit('Run as a non-root user with Python assertions enabled')
+    with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+        fixture = Fixture(Path(directory))
+        try:
+            exercise(fixture)
+        except BaseException:
+            journal = fixture.home / 'journal'
+            if journal.exists():
+                print(journal.read_text()[-4000:], file=sys.stderr)
+            raise
+        finally:
+            fixture.cleanup()
