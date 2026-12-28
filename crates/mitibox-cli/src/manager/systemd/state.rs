@@ -3,11 +3,13 @@ use std::path::Path;
 
 use super::{Systemctl, Unit, NAME};
 
-const PROPERTIES: &str = "--property=Id,LoadState,ActiveState,FragmentPath,SourcePath,DropInPaths,NeedDaemonReload,Transient,MainPID,UnitFileState,Type,KillMode,Restart,ExecStart,ExecStartEx,ExecCondition,ExecStartPre,ExecStartPost,ExecStopPre,ExecStop,ExecStopPost";
+const PROPERTIES: &str = "--property=Id,LoadState,ActiveState,FragmentPath,SourcePath,DropInPaths,NeedDaemonReload,Transient,MainPID,UnitFileState,Type,KillMode,Restart,Result,ExecMainStatus,ExecStart,ExecStartEx,ExecCondition,ExecStartPre,ExecStartPost,ExecStopPre,ExecStop,ExecStopPost";
 
 pub(super) struct State {
     load: String,
     active: String,
+    result: Option<String>,
+    exit_status: Option<i32>,
     fragment: String,
     source: String,
     drop_ins: String,
@@ -79,6 +81,10 @@ impl State {
         Ok(Self {
             load: load.into(),
             active: property("ActiveState")?.into(),
+            result: properties.get("Result").map(|s| (*s).into()),
+            exit_status: properties
+                .get("ExecMainStatus")
+                .and_then(|s| s.parse().ok()),
             fragment: property("FragmentPath")?.into(),
             source: property("SourcePath")?.into(),
             drop_ins: property("DropInPaths")?.into(),
@@ -110,6 +116,26 @@ impl State {
         })
     }
 
+    pub(super) fn startup_exit(&self) -> String {
+        let reason = match (self.result.as_deref(), self.exit_status) {
+            (Some("exit-code"), Some(code)) => format!("exit status {code}"),
+            (Some(value), _) if !value.is_empty() && value != "success" => value.into(),
+            _ => self.active.clone(),
+        };
+        format!("{NAME} stopped during startup ({reason}).")
+    }
+
+    // Distribution defaults such as Fedora's timeout policy apply to every
+    // service. They do not exempt the unit from the effective settings checks.
+    fn has_specific_drop_ins(&self) -> bool {
+        self.drop_ins.split_ascii_whitespace().any(|entry| {
+            let path = Path::new(entry);
+            !path.is_absolute()
+                || path.extension().and_then(|s| s.to_str()) != Some("conf")
+                || !path.parent().is_some_and(|dir| dir.ends_with("service.d"))
+        })
+    }
+
     pub(super) fn absent(&self) -> Result<bool, String> {
         if self.load != "not-found" {
             return Ok(false);
@@ -118,7 +144,7 @@ impl State {
             || self.pid.is_some()
             || !self.fragment.is_empty()
             || !self.source.is_empty()
-            || !self.drop_ins.is_empty()
+            || self.has_specific_drop_ins()
             || !self.unit_file_state.is_empty()
             || !self.exec_start.is_empty()
             || self.exec_start_ex.as_ref().is_some_and(|ex| !ex.is_empty())
@@ -143,8 +169,8 @@ impl State {
             )
         } else if !self.source.is_empty() || self.transient {
             "user manager is using a generated or transient unit".into()
-        } else if !self.drop_ins.is_empty() {
-            "user manager is using drop-ins".into()
+        } else if self.has_specific_drop_ins() {
+            "user manager is using unit-specific drop-ins".into()
         } else if self.stale {
             "user manager reports stale configuration (daemon-reload needed)".into()
         } else if self.kind != "exec"

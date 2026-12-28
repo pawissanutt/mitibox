@@ -13,6 +13,7 @@ use command::Systemctl;
 use state::State;
 
 const NAME: &str = "mitibox.service";
+const JOURNAL: &str = "Check the log: journalctl --user -u mitibox.service";
 const SYSTEMCTL: Systemctl<'static> = Systemctl("systemctl");
 
 pub fn available() -> bool {
@@ -58,6 +59,17 @@ impl Unit {
 
     pub fn start(&self) -> Result<(), String> {
         self.start_with(&SYSTEMCTL)
+            .map_err(|e| format!("{e}\n{JOURNAL}"))
+    }
+
+    // A synchronous Type=exec start job has already completed. If the process
+    // disappeared before readiness, waiting for a socket cannot help.
+    pub fn check_started(&self) -> Result<(), String> {
+        match self.checked_state(&SYSTEMCTL)? {
+            Some(state) if state.pid.is_some() => Ok(()),
+            Some(state) => Err(format!("{}\n{JOURNAL}", state.startup_exit())),
+            None => Err(format!("{NAME} is no longer loaded.\n{JOURNAL}")),
+        }
     }
 
     pub fn stop(&self, expected_pid: u32) -> Result<(), String> {

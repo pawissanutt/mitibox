@@ -193,7 +193,8 @@ async fn inspect(socket: &Path, state_dir: &Path, cfg: Option<&Config>) -> Resul
             ) =>
         {
             if let Some(pid) = owner {
-                if ours(pid) || (main == Some(pid) && cfg.is_some_and(|c| c.launching(pid))) {
+                // Exec can replace the launcher with the daemon between these reads.
+                if (main == Some(pid) && cfg.is_some_and(|c| c.launching(pid))) || ours(pid) {
                     return Ok(Observation::new(
                         State::Starting,
                         Some(pid),

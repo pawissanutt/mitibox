@@ -119,7 +119,8 @@ impl Config {
         if before.state == State::Healthy {
             return Ok(before);
         }
-        let mut child = if let Some(unit) = self.unit() {
+        let unit = self.unit();
+        let mut child = if let Some(unit) = &unit {
             self.verify()?;
             unit.start()?;
             None
@@ -137,12 +138,16 @@ impl Config {
                 }
             }
             let observed = self.observe().await;
-            if observed.state == State::Healthy
-                && child
-                    .as_ref()
-                    .map_or(true, |c| Some(c.id()) == observed.pid)
-            {
+            let same_child = child
+                .as_ref()
+                .map_or(true, |c| Some(c.id()) == observed.pid);
+            if observed.state == State::Healthy && same_child {
                 return Ok(observed);
+            }
+            if let Some(unit) = &unit {
+                if matches!(observed.state, State::Stopped | State::Conflict) {
+                    unit.check_started()?;
+                }
             }
             if Instant::now() >= deadline
                 || !matches!(observed.state, State::Starting | State::Stopped)
@@ -151,7 +156,7 @@ impl Config {
                     // The unreaped child is exactly the attempt we just launched.
                     let _ = child.kill();
                     let _ = child.wait();
-                } else if let (Some(unit), Some(pid)) = (self.unit(), observed.pid) {
+                } else if let (Some(unit), Some(pid)) = (&unit, observed.pid) {
                     if self.matches(pid) || self.launching(pid) {
                         unit.stop(pid)?;
                     }
@@ -181,12 +186,7 @@ impl Config {
             expected.can_change()?;
         }
         let Some(pid) = expected.pid else {
-            let observed = self.observe().await;
-            return if observed.state == State::Stopped {
-                Ok(observed)
-            } else {
-                Err("Daemon state changed".into())
-            };
+            return self.confirm_stopped().await;
         };
         // Open before rechecking the peer, so PID reuse cannot redirect SIGTERM.
         let handle = if self.unit_path.is_none() {

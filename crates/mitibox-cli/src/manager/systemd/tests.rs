@@ -28,10 +28,11 @@ case "$verb" in
     pid=0; enabled=; kind=simple; kill=control-group; restart=no
     if [ -e "$base/loaded" ]; then
       load=loaded; fragment=$unit; enabled=disabled; kind=exec; kill=process
+      drops=/usr/lib/systemd/user/service.d/10-timeout-abort.conf
       [ ! -L "$link" ] || enabled=enabled
     fi
     if [ -e "$base/foreign" ]; then load=loaded; fragment="$base/other/mitibox.service"; fi
-    if [ -e "$base/drop-in" ]; then drops="$unit.d/foreign.conf"; fi
+    if [ -e "$base/drop-in" ]; then drops="$drops $unit.d/foreign.conf"; fi
     if [ -e "$base/stale" ]; then stale=yes; fi
     if [ -e "$base/bad-kill-mode" ]; then kill=control-group; fi
     if [ -e "$base/pid" ]; then pid=$(cat "$base/pid"); active=active; fi
@@ -139,7 +140,7 @@ fn available_requires_a_responsive_user_manager() {
 }
 
 #[test]
-fn setup_is_idempotent_and_enabled_unit_can_start_at_next_login() {
+fn setup_and_next_login_accept_type_wide_service_defaults() {
     let fake = Fake::new();
     let ctl = fake.systemctl();
     let unit = &fake.unit;
@@ -205,7 +206,7 @@ fn refuses_foreign_disk_fragment_and_symlink_to_an_exact_copy() {
 }
 
 #[test]
-fn refuses_drop_ins_stale_manager_and_changed_effective_settings() {
+fn refuses_specific_drop_ins_stale_manager_and_changed_effective_settings() {
     for marker in ["drop-in", "stale", "bad-kill-mode", "foreign-exec"] {
         let fake = Fake::new();
         let ctl = fake.systemctl();

@@ -49,7 +49,7 @@ impl Operation {
 }
 
 impl Config {
-    async fn confirm_stopped(&self) -> Result<Observation> {
+    pub(super) async fn confirm_stopped(&self) -> Result<Observation> {
         let after = self.observe().await;
         if after.state == State::Stopped {
             Ok(after)

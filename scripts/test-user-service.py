@@ -28,10 +28,18 @@ if args[0] == 'show':
     if '--property=Version' in args:
         print('259')
         sys.exit(0)
-    print('Id=mitibox.service\nSourcePath=\nDropInPaths=\nTransient=no\nNeedDaemonReload=no')
+    print('Id=mitibox.service\nSourcePath=\nTransient=no\nNeedDaemonReload=no')
+    defaults = '/usr/lib/systemd/user/service.d/10-timeout-abort.conf'
+    print('DropInPaths=' + (defaults if unit.exists() else ''))
     print('Type=exec\nKillMode=process\nRestart=no')
     print('MainPID=' + str(pid))
-    print('ActiveState=' + ('active' if pid else 'inactive'))
+    exit_file = home / 'exited'
+    if exit_file.exists():
+        print('ActiveState=' + exit_file.read_text())
+        if exit_file.read_text() == 'failed':
+            print('Result=exit-code\nExecMainStatus=2')
+    else:
+        print('ActiveState=' + ('active' if pid else 'inactive'))
     if unit.exists() and (home / 'reloaded').exists():
         print('LoadState=loaded\nFragmentPath=' + str(unit))
         print('UnitFileState=' + ('enabled' if link.exists() else 'disabled'))
@@ -48,6 +56,9 @@ elif args[0] == 'enable':
     link.symlink_to(unit)
 elif args[0] == 'start':
     assert not pid and link.resolve() == unit
+    if (home / 'exit-on-start').exists():
+        (home / 'exit-on-start').rename(home / 'exited')
+        sys.exit(0)  # Type=exec job succeeded but the process has already exited.
     service = link.read_text()
     assert 'WantedBy=default.target' in service
     cmd = shlex.split(service.split('ExecStart=')[1].splitlines()[0])
@@ -98,8 +109,23 @@ def exercise(f):
     interrupt.unlink()
     first = apply(*flags)
     assert first['state'] == 'healthy', first
+    for directory in (f.prefix / 'bin', f.current.parent / 'versions'):
+        assert not (directory.stat().st_mode & 0o022), directory
+    assert daemon('repair')['outcome'] == 'unchanged'
+    print('ok: setup and repair under umask 0002 with a distribution-wide service.d drop-in')
     assert daemon('setup')['outcome'] == 'unchanged'
     assert apply('stop')['state'] == 'stopped'
+    for state in ('failed', 'inactive'):
+        (f.home / 'exit-on-start').write_text(state)
+        plan = daemon('start')
+        started = time.monotonic()
+        result = daemon('start', '--approve', plan['approval'], success=False)
+        elapsed = time.monotonic() - started
+        assert elapsed < 15 and result['state'] == 'stopped', (elapsed, result)
+        assert 'journalctl --user -u mitibox.service' in result['error'], result
+        assert ('exit status 2' if state == 'failed' else 'inactive') in result['error'], result
+        (f.home / 'exited').unlink()
+        print(f'ok: {state} after start reported in {elapsed:.2f} s with journal command')
     # At the next login the previous runtime directory is gone. Only the
     # persistent default.target.wants link and the installation remain.
     f.socket.parent.rmdir()
@@ -168,6 +194,7 @@ if (ROOT / 'login-now').exists():
 if __name__ == '__main__':
     if not __debug__ or os.geteuid() == 0:
         sys.exit('Run as a non-root user with Python assertions enabled')
+    os.umask(0o002)
     with tempfile.TemporaryDirectory(dir='/tmp') as directory:
         fixture = Fixture(Path(directory))
         try:
