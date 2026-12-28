@@ -3091,7 +3091,7 @@ impl RuntimeAdapter for PodmanRuntime {
                             )));
                         }
                     };
-                    rust_cfg.validate().map_err(|e| StartContainerError::FailedCleanedUp(e.into()))?;
+                    rust_cfg.validate_retained().map_err(|e| StartContainerError::FailedCleanedUp(e.into()))?;
                     if !rust_cfg.backend.is_cargo() && rust_cfg.warm_seed.is_some() && !trusted {
                         return Err(StartContainerError::FailedCleanedUp(ApiError::new(
                             ErrorCode::Conflict, "Forge seeds require an approved trusted development project",
@@ -3184,7 +3184,9 @@ impl RuntimeAdapter for PodmanRuntime {
                             // Do not import a rejected seed's build environment.
                             let settings = rust_cfg.warm_seed.as_ref().and_then(|ws| ws.build_settings.as_ref());
                             let mut env = BTreeMap::new();
-                            if let Some(enabled) = settings.and_then(RustWarmBuildSettings::incremental_override) {
+                            if let Some(enabled) = settings.filter(|_| !rust_cfg.compiler_cache.is_enabled())
+                                .and_then(RustWarmBuildSettings::incremental_override)
+                            {
                                 env.insert("CARGO_INCREMENTAL".into(), u8::from(enabled).to_string());
                             }
                             (

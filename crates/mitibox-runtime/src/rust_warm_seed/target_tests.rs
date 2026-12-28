@@ -190,7 +190,11 @@ fn legacy_cargo_target_with_build_env_overrides_survives_resume_validation() {
         "project_id":"demo", "trust_boundary":"local-trusted", "dep_bundle_id":manifest.dep_bundle_id,
         "warm_seed":{"mode":"require", "seed_id":manifest.seed_id, "build_settings":settings}
     })).unwrap();
-    saved.validate().unwrap();
+    saved.validate_retained().unwrap();
+    let mut combined = saved.clone();
+    combined.compiler_cache = RustCompilerCacheMode::ReadOnly;
+    combined.validate_retained().unwrap();
+    assert!(combined.validate().is_err());
     let (_, verified) = verify_rust_warm_seed_integrity(&state, &manifest.seed_id).unwrap();
     assert_eq!(verified.build_settings.incremental_override(), Some(true));
     assert_eq!(build_env(&verified.build_settings), settings.build_env);

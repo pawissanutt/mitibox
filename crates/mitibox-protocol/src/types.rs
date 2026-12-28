@@ -598,6 +598,16 @@ pub struct RustEnvironmentConfig {
 
 impl RustEnvironmentConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.check_settings(false)
+    }
+
+    /// Older Cargo environments could override CARGO_INCREMENTAL through build_env.
+    /// Keep their stored configuration startable without admitting new conflicts.
+    pub fn validate_retained(&self) -> Result<(), ValidationError> {
+        self.check_settings(true)
+    }
+
+    fn check_settings(&self, retained: bool) -> Result<(), ValidationError> {
         if let Some(ref tc) = self.toolchain {
             validate_rust_ident_field("rust.toolchain", tc)?;
         }
@@ -612,9 +622,10 @@ impl RustEnvironmentConfig {
         }
         if let Some(ref ws) = self.warm_seed {
             ws.validate()?;
-            if self.compiler_cache.is_enabled()
-                && ws.build_settings.as_ref().and_then(|s| s.incremental) == Some(true)
-            {
+            let incremental = ws.build_settings.as_ref().and_then(|s| {
+                if retained { s.incremental } else { s.incremental_override() }
+            });
+            if self.compiler_cache.is_enabled() && incremental == Some(true) {
                 return Err(ValidationError::OutOfBounds {
                     field: "rust.compiler_cache",
                     reason: "The mediated compiler cache requires incremental compilation off".into(),

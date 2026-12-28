@@ -3996,6 +3996,29 @@ impl RustCacheStoreManager {
                 Err(_) => continue,
             };
 
+            // A clone can start and publish its retained pin between the inventory
+            // scan and this lock. Recheck durable ownership while new clones are
+            // excluded, including for offline cleanup and budget-driven eviction.
+            if e.store == RustCacheStoreKind::WarmSeeds && !e.is_incomplete_artifact {
+                let (pins, uncertain) = self.collect_environment_pins(&[]);
+                let mut reasons: Vec<_> = pins.iter()
+                    .filter(|p| p.warm_seed_id.as_deref() == Some(e.entry_id.as_str()))
+                    .map(|p| format!("{}:{}", p.state_label, p.env_id))
+                    .collect();
+                if uncertain {
+                    reasons.push("unreadable_environment_ownership_state".to_string());
+                }
+                if !reasons.is_empty() {
+                    res.skipped.push(RustCacheSkippedEntry {
+                        store: e.store,
+                        entry_id: e.entry_id.clone(),
+                        project_id: e.project_id.clone(),
+                        allocated_bytes: e.allocated_bytes,
+                        pin_reasons: reasons,
+                    });
+                    continue;
+                }
+            }
             let reason = match e.health {
                 RustCacheEntryHealth::Incomplete => "incomplete_write_reclaimed",
                 RustCacheEntryHealth::Corrupt => "corrupt_entry_reclaimed",
@@ -5536,6 +5559,9 @@ fn bound_cleanup_response_wire_size(resp: &mut RustCacheCleanupResponse) {
         }
     }
 }
+
+#[cfg(test)]
+mod clone_handoff;
 
 fn eviction_priority(health: RustCacheEntryHealth) -> u8 {
     match health {
