@@ -4,8 +4,16 @@ MitiBox is a standalone local Linux development environment service, Rust client
 
 ---
 
+## Install
+
+Install a prebuilt Linux bundle with its `install.sh`, then run `mitibox doctor`. No source checkout, Rust tools or Kithyard are needed. See [`docs/install.md`](docs/install.md) for installing, detecting an existing installation, rolling back and building a bundle.
+
+---
+
 ## Workspace Layout
 
+- [`docs/install.md`](docs/install.md): Standalone bundle installation, existing-installation detection, rollback, and how to build a bundle.
+- [`docs/doctor.md`](docs/doctor.md): The versioned `mitibox doctor --json` setup check: statuses, codes and steps.
 - [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.1`, compatible with `v1.0`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
@@ -18,7 +26,9 @@ MitiBox is a standalone local Linux development environment service, Rust client
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
 - [`examples/offline-rust-app/`](examples/offline-rust-app/): Minimal offline Rust app template and dependency preparation guide.
 - [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`).
+- [`fixtures/doctor/v1/`](fixtures/doctor/v1/): One golden `mitibox doctor --json` report per setup problem.
 - [`fixtures/rust-warm-seed/`](fixtures/rust-warm-seed/): Self-contained multi-crate Rust regression fixture (local path crate, build script file/env tracking, removable module) for warm seed CoW tests.
+- [`scripts/package-bundle.sh`](scripts/package-bundle.sh): Reproducible standalone bundle with static binaries, pinned profile images, checksums and `install.sh` (nothing is published).
 - [`scripts/package-client.sh`](scripts/package-client.sh): Reproducible local packaging script producing versioned `.crate` archives, an offline Cargo directory-source bundle, `fixtures/protocol/v1/`, and `SHA256SUMS` (no external publishing, zero relative path dependencies).
 
 ---
@@ -26,6 +36,8 @@ MitiBox is a standalone local Linux development environment service, Rust client
 ## Prerequisites & Image Preparation
 
 ### Host Prerequisites (Rootless Podman Mode)
+Run `mitibox doctor` to check all of these and get the next step for anything missing. It works before the daemon has started.
+
 `mitiboxd` verifies every runtime prerequisite during preflight and fails explicitly with `runtime_unavailable` if any control is missing (never falling back to the host):
 
 1. **Linux kernel >= 4.18** with unprivileged user-namespace FUSE support and read/write `/dev/fuse`.
@@ -237,6 +249,8 @@ cargo test -p mitibox-daemon --test rust_warm_seeds             # Opt-in warm Ca
 cargo test -p mitibox-runtime --test rust_cache_storage         # Bounded Rust cache budgets, pins, concurrency, crash recovery, versions
 cargo test -p mitibox-daemon --test rust_cache_governance       # Local API cache status/cleanup, restart reconciliation, disabled stores
 cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, cache, errors
+cargo test -p mitibox-cli doctor                                # Setup check verdicts and golden reports
+cargo test -p mitibox-cli --test doctor_install                 # Bundle install, repair, rollback and doctor in a disposable home
 cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check
 ```
 

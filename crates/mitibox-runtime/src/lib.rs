@@ -39,7 +39,8 @@ pub use ownership::{
     StorageToken,
 };
 pub use podman::{
-    build_podman_create_args, build_podman_create_args_with_rust, locate_quotafs_bin,
+    build_podman_create_args, build_podman_create_args_with_rust, find_local_pinned_image,
+    locate_quotafs_bin,
     parse_podman_inspect_json, parse_podman_ps_json, resolve_local_pinned_image, ExecOutput,
     PinnedImageRef, PodmanRuntime, PodmanRuntimeConfig, PreflightReport, RustContainerMounts,
     RustProfileConfig, StartFaultStage, VerifiedRustProfile, WritableBudgetSplit,

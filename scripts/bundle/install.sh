@@ -1,0 +1,219 @@
+#!/bin/sh
+# Install, inspect or roll back MitiBox for the current user from an unpacked bundle.
+# Needs only a POSIX shell and coreutils. Never uses root, the network or Podman, never starts or
+# stops a daemon, and never touches the state directory. See INSTALL.md.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: ./install.sh [--prefix DIR] [--check | --rollback]
+
+  (no option)    Verify this bundle, install it and make it the current version
+  --check        Report what is installed and what installing would do; changes nothing
+  --rollback     Make the previously installed version current again
+  --prefix DIR   Install under DIR (default: ~/.local)
+EOF
+}
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+ACTION=install
+PREFIX="${HOME:+$HOME/.local}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) ACTION=check ;;
+        --rollback) ACTION=rollback ;;
+        --prefix)
+            [ $# -ge 2 ] || die "--prefix needs a directory"
+            PREFIX="$2"
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+[ -n "$PREFIX" ] || die "HOME is not set; pass --prefix DIR"
+case "$PREFIX" in
+    /*) ;;
+    *) PREFIX="$(pwd)/$PREFIX" ;;
+esac
+
+BUNDLE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
+LIB="$PREFIX/lib/mitibox"
+BIN="$PREFIX/bin"
+PROGRAMS="mitibox mitiboxd mitibox-quotafs"
+
+# bundle.json is written one key per line, so no JSON tool is needed here.
+manifest_value() {
+    sed -n "s/^  \"$1\": \"\([^\"]*\)\",\{0,1\}\$/\1/p" "$BUNDLE/bundle.json"
+}
+
+verify_tree() {
+    [ -f "$1/SHA256SUMS" ] && [ -f "$1/bundle.json" ] || return 1
+    for name in $PROGRAMS; do
+        [ -x "$1/bin/$name" ] || return 1
+        grep -q "  bin/$name\$" "$1/SHA256SUMS" || return 1
+    done
+    grep -q '  bundle.json$' "$1/SHA256SUMS" || return 1
+    (cd "$1" && sha256sum --check --strict --quiet SHA256SUMS) >/dev/null 2>&1
+}
+
+verify_bundle() {
+    [ -f "$BUNDLE/bundle.json" ] || die "$BUNDLE is not an unpacked MitiBox bundle"
+    schema="$(manifest_value schema)"
+    [ "$schema" = "mitibox.bundle.v1" ] ||
+        die "this installer does not support bundle format '$schema'"
+    target="$(manifest_value target)"
+    [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "${target%%-*}" ] ||
+        die "this bundle is for $target, not $(uname -s) $(uname -m)"
+    verify_tree "$BUNDLE" || die "the bundle is incomplete or damaged; unpack it again"
+    VERSION="$(manifest_value version)"
+    digest="$(sha256sum "$BUNDLE/bundle.json")"
+    # The manifest holds every binary and image checksum, so its digest identifies the build.
+    ID="$VERSION-$(printf %.12s "$digest")"
+}
+
+link_target() {
+    [ -L "$LIB/$1" ] && basename -- "$(readlink "$LIB/$1")" || true
+}
+
+# Replace a symlink in one step, so a program lookup never sees it missing.
+switch_link() {
+    ln -s "$1" "$2.new.$$"
+    mv -fT "$2.new.$$" "$2"
+}
+
+# Programs in the bin directory that this installer did not put there.
+unmanaged_programs() {
+    for name in $PROGRAMS; do
+        if [ -e "$BIN/$name" ] || [ -L "$BIN/$name" ]; then
+            [ "$(readlink "$BIN/$name" || true)" = "../lib/mitibox/current/bin/$name" ] ||
+                echo "$BIN/$name"
+        fi
+    done
+}
+
+programs_linked() {
+    for name in $PROGRAMS; do
+        [ -x "$BIN/$name" ] || return 1
+    done
+}
+
+programs_on_path() {
+    old_ifs="$IFS"
+    IFS=:
+    for dir in $PATH; do
+        [ "$dir" != "$BIN" ] || continue
+        for name in mitibox mitiboxd; do
+            [ ! -x "$dir/$name" ] || echo "$dir/$name"
+        done
+    done
+    IFS="$old_ifs"
+}
+
+lock() {
+    mkdir -p "$LIB/versions"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LIB/.lock"
+        flock -n 9 || die "another MitiBox installation is in progress"
+    fi
+}
+
+check() {
+    verify_bundle
+    current="$(link_target current)"
+    unmanaged="$(unmanaged_programs)"
+    if [ -n "$unmanaged" ]; then
+        state=unmanaged action=refuse
+    elif [ -z "$current" ]; then
+        state=none action=install
+    elif ! verify_tree "$LIB/versions/$current" || ! programs_linked; then
+        state=damaged action=install
+    elif [ "$current" = "$ID" ]; then
+        state=installed action=none
+    else
+        state=installed action=switch
+    fi
+    echo "state=$state"
+    echo "action=$action"
+    echo "bundle=$ID"
+    echo "current=$current"
+    echo "previous=$(link_target previous)"
+    printf '%s\n' "$unmanaged" | sed -n 's/^\(..*\)$/unmanaged=\1/p'
+    programs_on_path | sed 's/^/also_on_path=/'
+}
+
+install_bundle() {
+    verify_bundle
+    unmanaged="$(unmanaged_programs)"
+    [ -z "$unmanaged" ] || die "these files were not installed from a bundle and are left alone:
+$unmanaged
+Move them away, or choose another location with --prefix DIR."
+    lock
+    current="$(link_target current)"
+    dest="$LIB/versions/$ID"
+    if ! verify_tree "$dest"; then
+        STAGE="$LIB/versions/.staging.$$"
+        trap 'rm -rf "$STAGE"' EXIT
+        trap 'exit 1' HUP INT TERM
+        mkdir "$STAGE"
+        cp -a "$BUNDLE/." "$STAGE/"
+        verify_tree "$STAGE" || die "the copy in $STAGE does not match the bundle"
+        if [ -e "$dest" ]; then
+            mv -T "$dest" "$STAGE.damaged"
+        fi
+        mv -T "$STAGE" "$dest"
+        rm -rf "$STAGE.damaged"
+    fi
+    if [ "$current" != "$ID" ]; then
+        # A damaged version is not worth going back to.
+        if [ -n "$current" ] && verify_tree "$LIB/versions/$current"; then
+            switch_link "versions/$current" "$LIB/previous"
+        fi
+        switch_link "versions/$ID" "$LIB/current"
+    fi
+    mkdir -p "$BIN"
+    for name in $PROGRAMS; do
+        switch_link "../lib/mitibox/current/bin/$name" "$BIN/$name"
+    done
+    echo "Installed MitiBox $ID in $LIB"
+    finish
+}
+
+rollback() {
+    [ -L "$LIB/previous" ] || die "there is no previous version to go back to"
+    lock
+    current="$(link_target current)"
+    previous="$(link_target previous)"
+    verify_tree "$LIB/versions/$previous" ||
+        die "the previous version $previous is incomplete or damaged; the current one is unchanged"
+    switch_link "versions/$previous" "$LIB/current"
+    switch_link "versions/$current" "$LIB/previous"
+    echo "MitiBox $previous is current again; run --rollback once more to return to $current"
+    finish
+}
+
+finish() {
+    echo "A daemon that is already running keeps its old version until you restart it."
+    case ":$PATH:" in
+        *":$BIN:"*) next="mitibox doctor" ;;
+        *) next="$BIN/mitibox doctor" ;;
+    esac
+    echo "Next: $next"
+}
+
+case "$ACTION" in
+    install) install_bundle ;;
+    check) check ;;
+    rollback) rollback ;;
+esac

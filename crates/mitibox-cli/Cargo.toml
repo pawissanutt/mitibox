@@ -12,15 +12,16 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+hex.workspace = true
 libc.workspace = true
 mitibox-client.workspace = true
 mitibox-protocol.workspace = true
 mitibox-runtime.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 mitibox-daemon.workspace = true
-sha2.workspace = true
-hex.workspace = true
 tempfile.workspace = true

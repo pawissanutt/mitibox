@@ -549,11 +549,27 @@ fn run_command(bin: &Path, args: &[&str]) -> Result<std::process::Output, ApiErr
 }
 
 pub fn resolve_local_pinned_image(podman_bin: &Path, image: &PinnedImageRef) -> Result<String, ApiError> {
+    find_local_pinned_image(podman_bin, image)?.ok_or_else(|| {
+        runtime_err(format!(
+            "approved pinned image '{}' is not present in local rootless Podman storage; \
+             silent image pulls are disabled",
+            image.as_str()
+        ))
+    })
+}
+
+/// Look up a pinned image in local Podman storage without ever pulling it.
+///
+/// `Ok(None)` means Podman answered and the image is absent; `Err` means Podman could not answer.
+pub fn find_local_pinned_image(
+    podman_bin: &Path,
+    image: &PinnedImageRef,
+) -> Result<Option<String>, ApiError> {
     // Attempt direct inspect by full `@sha256:` reference first.
     let out = run_command(podman_bin, &["image", "inspect", "--format", "json", image.as_str()])?;
     if out.status.success() {
         if let Some(id) = match_inspected_image_id(&out.stdout, image) {
-            return Ok(id);
+            return Ok(Some(id));
         }
     }
 
@@ -595,16 +611,12 @@ pub fn resolve_local_pinned_image(podman_bin: &Path, image: &PinnedImageRef) -> 
         let inspect_out = run_command(podman_bin, &["image", "inspect", "--format", "json", id])?;
         if inspect_out.status.success() {
             if let Some(matched_id) = match_inspected_image_id(&inspect_out.stdout, image) {
-                return Ok(matched_id);
+                return Ok(Some(matched_id));
             }
         }
     }
 
-    Err(runtime_err(format!(
-        "approved pinned image '{}' is not present in local rootless Podman storage; \
-         silent image pulls are disabled",
-        image.as_str()
-    )))
+    Ok(None)
 }
 
 fn match_inspected_image_id(stdout: &[u8], image: &PinnedImageRef) -> Option<String> {

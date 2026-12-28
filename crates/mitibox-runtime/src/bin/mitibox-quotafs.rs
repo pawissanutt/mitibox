@@ -22,6 +22,10 @@ fn main() -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--version" => {
+                println!("mitibox-quotafs {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             "--probe" => {
                 probe = true;
                 i += 1;
@@ -128,7 +132,8 @@ fn main() -> ExitCode {
                 "usage: mitibox-quotafs --backing <dir> --mountpoint <dir> --budget-bytes <bytes> [--persist] [--pid-file <path>] [--overlay-spec <path>]\n\
                  \x20      mitibox-quotafs --probe --probe-dir <dir>\n\
                  \x20      mitibox-quotafs --probe-overlay --probe-dir <dir>\n\
-                 \x20      mitibox-quotafs --stage-overlay-diff <plan-json-path>"
+                 \x20      mitibox-quotafs --stage-overlay-diff <plan-json-path>\n\
+                 \x20      mitibox-quotafs --version"
             );
             return ExitCode::from(2);
         };

@@ -255,6 +255,7 @@ dependencies = [
  "mitibox-daemon",
  "mitibox-protocol",
  "mitibox-runtime",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

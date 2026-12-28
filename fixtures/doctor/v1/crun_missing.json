@@ -1,0 +1,170 @@
+{
+  "checks": [
+    {
+      "blocking": false,
+      "code": "bundle_compatible",
+      "details": {
+        "target": "x86_64-unknown-linux-gnu"
+      },
+      "id": "bundle",
+      "message": "Bundle 0.1.0 matches this mitibox",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "binaries_match",
+      "details": {
+        "paths": {
+          "mitibox": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitibox",
+          "mitibox-quotafs": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitibox-quotafs",
+          "mitiboxd": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitiboxd"
+        },
+        "verified_by": "sha256"
+      },
+      "id": "binaries",
+      "message": "mitibox, mitiboxd and mitibox-quotafs belong together",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "podman_rootless",
+      "details": {
+        "path": "/usr/bin/podman",
+        "version": "5.7.0"
+      },
+      "id": "podman",
+      "message": "Rootless Podman 5.7.0 is available",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": true,
+      "code": "crun_missing",
+      "details": {},
+      "id": "crun",
+      "message": "The crun container runtime was not found",
+      "status": "failed",
+      "steps": [
+        {
+          "argv": null,
+          "id": "install_crun",
+          "params": {
+            "programs": [
+              "crun"
+            ]
+          },
+          "requires_admin": true,
+          "summary": "Install crun with your distribution's package manager"
+        }
+      ]
+    },
+    {
+      "blocking": false,
+      "code": "subordinate_ids_configured",
+      "details": {},
+      "id": "subordinate_ids",
+      "message": "Subordinate UID and GID ranges are configured",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "cgroup_delegated",
+      "details": {
+        "controllers": [
+          "cpu",
+          "memory",
+          "pids"
+        ]
+      },
+      "id": "cgroup",
+      "message": "The cpu, memory and pids controllers are delegated",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "fuse_available",
+      "details": {},
+      "id": "fuse",
+      "message": "/dev/fuse can be opened",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "storage_supported",
+      "details": {
+        "available_bytes": 107374182400,
+        "filesystem": "ext4",
+        "state_dir_exists": true
+      },
+      "id": "storage",
+      "message": "Quota-enforced storage can be mounted",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "image_present",
+      "details": {
+        "reference": "localhost/mitibox-node-shell@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "required": true
+      },
+      "id": "image.node-shell",
+      "message": "The node-shell image is in local Podman storage",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "image_present",
+      "details": {
+        "reference": "localhost/mitibox-rust-shell@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "required": false
+      },
+      "id": "image.rust-shell",
+      "message": "The rust-shell image is in local Podman storage",
+      "status": "ok",
+      "steps": []
+    },
+    {
+      "blocking": false,
+      "code": "daemon_not_running",
+      "details": {},
+      "id": "daemon",
+      "message": "No daemon is running",
+      "status": "skipped",
+      "steps": []
+    }
+  ],
+  "cli_version": "0.1.0",
+  "installation": {
+    "bin_dir": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin",
+    "bundle_version": "0.1.0",
+    "kind": "bundle",
+    "others_on_path": [],
+    "source_revision": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "next_step": {
+    "argv": null,
+    "id": "install_crun",
+    "params": {
+      "programs": [
+        "crun"
+      ]
+    },
+    "requires_admin": true,
+    "summary": "Install crun with your distribution's package manager"
+  },
+  "protocol_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "schema": "mitibox.doctor.v1",
+  "socket_path": "/run/user/1000/mitibox/mitiboxd.sock",
+  "state_dir": "/home/user/.local/share/mitibox",
+  "status": "action_required"
+}

@@ -1,4 +1,5 @@
 mod development;
+mod doctor;
 mod error;
 mod service_cmd;
 mod shell_cmd;
@@ -28,6 +29,7 @@ use mitibox_runtime::{
     RustDependencyPolicy, SeedRustCacheRequest,
 };
 
+use crate::doctor::DoctorArgs;
 use crate::error::format_client_error;
 use crate::service_cmd::{handle_service, print_service_list, ServiceAction};
 use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
@@ -42,6 +44,7 @@ use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
         run interactive container shells, and reach private internal loopback web services without opening\n\
         any host TCP listener or installing Kithyard.",
     after_help = "Examples:\n  \
+        mitibox doctor\n  \
         mitibox status\n  \
         mitibox env create --from-dir ./examples/offline-node-web --name copy-a --service web:3000\n  \
         mitibox env start <env_id>\n  \
@@ -70,6 +73,11 @@ struct Cli {
 enum Command {
     /// Negotiate with the local daemon and display health, version, and capabilities.
     Status,
+    /// Check the installation and host prerequisites; works before the daemon starts.
+    ///
+    /// Installs, starts and repairs nothing. Exits 0 when MitiBox is ready or ready to start, and
+    /// 3 when a step is required first.
+    Doctor(DoctorArgs),
     /// Display supported and explicitly unsupported capabilities advertised by the daemon.
     Capabilities,
     /// Import immutable project snapshots (ustar archives or packed local directories).
@@ -745,6 +753,9 @@ fn resolve_local_image_id(podman_bin: &std::path::Path, image: &PinnedImageRef) 
 }
 
 async fn run(cli: Cli) -> Result<i32, String> {
+    if let Command::Doctor(args) = cli.command {
+        return doctor::run(args, resolve_socket(cli.socket).ok(), cli.json).await;
+    }
     if let Command::Rust { action } = cli.command {
         return run_rust_local_command(*action, cli.json).map(|()| 0);
     }
@@ -1370,6 +1381,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
             Ok(0)
         }
         Command::Rust { .. } => unreachable!("handled before daemon connect"),
+        Command::Doctor(_) => unreachable!("handled before daemon connect"),
         Command::Cache { action } => match action {
             CacheAction::Status {
                 store,
