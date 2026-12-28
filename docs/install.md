@@ -48,13 +48,15 @@ to start, with the image, state directory and socket filled in.
 |---|---|
 | `state` | `none`; `installed`; `damaged` (files are missing or changed); or `unmanaged` (programs in the bin directory came from somewhere else) |
 | `action` | What `./install.sh` would do: `install`, `switch` to this build, `none`, or `refuse` |
+| `linked` | A linked directory inside a damaged version, which blocks its repair; one line per link |
 | `bundle` | The build in this bundle |
 | `current`, `previous` | The installed builds, or empty |
 | `unmanaged` | A file that blocks the installation; one line per file |
 | `also_on_path` | Another `mitibox` or `mitiboxd` on `PATH`; one line per file |
 
 `install.sh` never overwrites programs it did not install. Move them away, or install under another prefix. Running
-`install.sh` again repairs a damaged installation of the same build.
+`install.sh` again repairs a damaged installation of the same build. It refuses if directories of that build were replaced
+by links, because the repair could then change another build; delete the links it names and run it again.
 
 A daemon started from another installation can stay in use: `mitibox doctor` reports it as `compatible_external_daemon`
 when this `mitibox` can work with it.

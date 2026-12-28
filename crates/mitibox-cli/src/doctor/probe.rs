@@ -274,29 +274,89 @@ fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, Stri
     })
 }
 
+/// Setting either of these turns on Podman's remote mode.
+const REMOTE_VARIABLES: [&str; 2] = ["CONTAINER_HOST", "CONTAINER_CONNECTION"];
+
 /// Why Podman would use a remote service, if it is configured to. Running it could contact that
 /// service, and loading an image would store it there.
-fn remote_podman(podman: &Path) -> Option<String> {
+fn remote_podman(podman: &Path) -> Result<Option<String>, String> {
     // Podman checks only that these are set, not that they have a value.
-    if let Some(name) = ["CONTAINER_HOST", "CONTAINER_CONNECTION"]
+    if let Some(name) = REMOTE_VARIABLES
         .into_iter()
         .find(|name| std::env::var_os(name).is_some())
     {
-        return Some(name.to_string());
+        return Ok(Some(name.to_string()));
     }
-    let program = fs::canonicalize(podman).ok()?;
-    if program.file_name() == Some(OsStr::new("podman-remote")) {
-        return Some(program.display().to_string());
-    }
-    // Later files override earlier ones.
-    let mut remote = None;
-    for file in containers_conf_files() {
-        let conf = fs::read_to_string(&file).unwrap_or_default();
-        if let Some(value) = conf_value(&conf, "engine", "remote") {
-            remote = (value == "true").then(|| file.display().to_string());
+    if let Ok(program) = fs::canonicalize(podman) {
+        if program.file_name() == Some(OsStr::new("podman-remote")) {
+            return Ok(Some(program.display().to_string()));
         }
     }
-    remote
+    remote_in_conf(&containers_conf_files())
+}
+
+/// Which of these `containers.conf` files makes Podman remote. Later files override earlier ones.
+fn remote_in_conf(files: &[PathBuf]) -> Result<Option<String>, String> {
+    let mut flag = None;
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut append = false;
+    for file in files {
+        let shown = file.display().to_string();
+        let Some(conf) = read_toml(file)? else {
+            continue;
+        };
+        let Some(engine) = field(&conf, "engine") else {
+            continue;
+        };
+        match field(engine, "remote") {
+            None => {}
+            Some(Value::Bool(remote)) => flag = remote.then(|| shown.clone()),
+            Some(_) => return Err(format!("{shown}: engine.remote must be true or false")),
+        }
+        // Podman sets these variables for itself. A list replaces the one from earlier files
+        // unless it contains `{append = true}`, which also applies to later files.
+        if let Some(entries) = field(engine, "env").and_then(Value::as_array) {
+            append = entries
+                .iter()
+                .find_map(|e| field(e, "append")?.as_bool())
+                .unwrap_or(append);
+            if !append {
+                env.clear();
+            }
+            env.extend(
+                entries
+                    .iter()
+                    .filter_map(|e| Some((e.as_str()?.split_once('=')?.0.to_string(), shown.clone()))),
+            );
+        }
+    }
+    Ok(flag.or_else(|| {
+        env.into_iter()
+            .find(|(name, _)| REMOTE_VARIABLES.contains(&name.as_str()))
+            .map(|(name, file)| format!("{file} ({name} in engine.env)"))
+    }))
+}
+
+/// `Ok(None)` when the file does not exist. Podman does not run with a file it cannot parse.
+fn read_toml(file: &Path) -> Result<Option<Value>, String> {
+    match fs::read_to_string(file) {
+        Ok(text) => basic_toml::from_str(&text)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// Podman matches configuration keys without regard to case.
+fn field<'a>(table: &'a Value, key: &str) -> Option<&'a Value> {
+    let table = table.as_object()?;
+    table.get(key).or_else(|| {
+        table
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    })
 }
 
 fn containers_conf_files() -> Vec<PathBuf> {
@@ -348,10 +408,11 @@ fn user_config_dir() -> Option<PathBuf> {
 fn probe_podman(requested: &Path) -> PodmanFacts {
     let path = find_program(requested);
     let running_as_root = euid() == 0;
-    let remote = path.as_deref().and_then(remote_podman);
+    let remote = path.as_deref().map_or(Ok(None), remote_podman);
     let state = match (&path, remote) {
-        (_, Some(source)) => PodmanState::RemoteConfigured(source),
-        (Some(podman), None) if !running_as_root && podman_storage_exists() => {
+        (_, Err(e)) => PodmanState::Failed(e),
+        (_, Ok(Some(source))) => PodmanState::RemoteConfigured(source),
+        (Some(podman), Ok(None)) if !running_as_root && podman_storage_exists() => {
             match run(podman, &["info", "--format", "json"], PODMAN_TIMEOUT) {
                 Ok(stdout) => match serde_json::from_slice(&stdout) {
                     Ok(info) => PodmanState::Answered(parse_podman_info(&info)),
@@ -407,7 +468,11 @@ fn podman_graph_root() -> Option<PathBuf> {
     let home = env_path("HOME");
     let under_home = |dir: &str| home.as_ref().map(|h| h.join(dir));
     let from = |file: PathBuf, key: &str| -> Option<PathBuf> {
-        let value = conf_value(&fs::read_to_string(file).ok()?, "storage", key)?;
+        let conf = read_toml(&file).ok()??;
+        let value = field(field(&conf, "storage")?, key)?.as_str()?;
+        if value.is_empty() {
+            return None;
+        }
         let user = std::env::var("USER").unwrap_or_default();
         Some(PathBuf::from(
             value
@@ -432,31 +497,6 @@ fn podman_graph_root() -> Option<PathBuf> {
                 .or_else(|| under_home(".local/share"))
                 .map(|dir| dir.join("containers/storage"))
         })
-}
-
-/// Read one string or boolean from the TOML files Podman uses, whether its table is written as a
-/// header or as a dotted key, with or without quotes.
-fn conf_value(conf: &str, section: &str, key: &str) -> Option<String> {
-    let plain = |name: &str| -> String {
-        name.chars()
-            .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
-            .collect()
-    };
-    let wanted = format!("{section}.{key}");
-    let mut table = String::new();
-    let mut found = None;
-    for line in conf.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            table = plain(name) + ".";
-        } else if let Some((name, value)) = line.split_once('=') {
-            let value = value.trim().trim_matches(['"', '\'']);
-            if format!("{table}{}", plain(name)) == wanted && !value.is_empty() {
-                found = Some(value.to_string());
-            }
-        }
-    }
-    found
 }
 
 fn has_subordinate_range(file: &Path) -> bool {
@@ -835,19 +875,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conf_values_ignore_comments_and_other_sections() {
-        let conf = "[storage]\n# rootless_storage_path = \"/no\"\nrunroot = \"/run\"\n\
-                    graphroot = \"$HOME/pods\" # mine\n[engine]\nremote=true\n[network]\nremote = false\n";
-        for other in [
-            "[ \"engine\" ]\n'remote' = true",
-            "engine.remote = true",
+    fn remote_mode_is_found_however_podman_accepts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = |texts: &[&str]| -> Vec<PathBuf> {
+            let write = |(i, text): (usize, &&str)| {
+                let path = dir.path().join(format!("{i}.conf"));
+                fs::write(&path, text).unwrap();
+                path
+            };
+            texts.iter().enumerate().map(write).collect()
+        };
+        let host = "[engine]\nenv = [\n  \"A=b\", # first\n  \"CONTAINER_HOST=ssh://x\",\n]";
+        for remote in [
+            &["[engine]\nremote = true"][..],
+            &["engine = { remote = true }"],
+            &["engine.remote = true"],
+            &["[ \"engine\" ]\n'remote' = true # why"],
+            &["[Engine]\nRemote = true"],
+            &["engine = { remote = false }", "engine = { remote = true }"],
+            &[host],
+            &[host, "engine = { env = [\"C=d\", {append = true}] }"],
         ] {
-            assert_eq!(conf_value(other, "engine", "remote").unwrap(), "true");
+            assert!(remote_in_conf(&files(remote)).unwrap().is_some(), "{remote:?}");
         }
-        let value = |section, key| conf_value(conf, section, key);
-        assert_eq!(value("storage", "graphroot").unwrap(), "$HOME/pods");
-        assert_eq!(value("storage", "rootless_storage_path"), None);
-        assert_eq!(value("engine", "remote").unwrap(), "true");
+        for local in [
+            &[""][..],
+            &["# engine = { remote = true }"],
+            &["[network]\nremote = true"],
+            &["engine = { remote = true }", "engine = { remote = false }"],
+            &["[engine]\nactive_service = \"x\""],
+            &[host, "engine = { env = [\"C=d\"] }"],
+        ] {
+            assert_eq!(remote_in_conf(&files(local)), Ok(None), "{local:?}");
+        }
+        for invalid in ["[engine\nremote = true", "engine = { remote = \"true\" }"] {
+            let error = remote_in_conf(&files(&[invalid])).unwrap_err();
+            assert!(error.contains("0.conf"), "{error}");
+        }
     }
 
     #[test]

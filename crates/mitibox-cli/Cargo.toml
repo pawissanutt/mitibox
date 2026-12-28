@@ -11,6 +11,7 @@ name = "mitibox"
 path = "src/main.rs"
 
 [dependencies]
+basic-toml.workspace = true
 clap.workspace = true
 hex.workspace = true
 libc.workspace = true

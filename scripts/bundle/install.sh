@@ -68,6 +68,34 @@ verify_tree() {
     (cd "$1" && sha256sum --check --strict --quiet SHA256SUMS) >/dev/null 2>&1
 }
 
+# The manifest holds every binary and image checksum, so its digest identifies the build.
+build_id() {
+    digest="$(sha256sum "$1/bundle.json")"
+    printf '%s-%.12s\n' "$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$1/bundle.json")" "$digest"
+}
+
+# True when installed version $1 is intact and really is the build it is named after.
+verify_version() {
+    verify_tree "$LIB/versions/$1" && [ "$(build_id "$LIB/versions/$1")" = "$1" ]
+}
+
+# Directories of installed version $1 that are links, so that writing a file into them would
+# change something else, possibly another version.
+linked_directories() {
+    version="$LIB/versions/$1"
+    if [ -L "$version" ]; then
+        echo "$version"
+    elif [ -d "$version" ]; then
+        sed -n 's/^[^ ]* [ *]\(.*\)\/[^/]*$/\1/p' "$BUNDLE/SHA256SUMS" | sort -u |
+            while IFS= read -r dir; do
+                while [ "$dir" != . ]; do
+                    [ ! -L "$version/$dir" ] || echo "$version/$dir"
+                    dir="$(dirname "$dir")"
+                done
+            done
+    fi
+}
+
 verify_bundle() {
     [ -f "$BUNDLE/bundle.json" ] || die "$BUNDLE is not an unpacked MitiBox bundle"
     schema="$(manifest_value schema)"
@@ -77,10 +105,7 @@ verify_bundle() {
     [ "$(uname -s)" = Linux ] && [ "$target" = "$(uname -m)-unknown-linux-gnu" ] ||
         die "this bundle is for $target, not $(uname -s) $(uname -m)"
     verify_tree "$BUNDLE" || die "the bundle is incomplete or damaged; unpack it again"
-    VERSION="$(manifest_value version)"
-    digest="$(sha256sum "$BUNDLE/bundle.json")"
-    # The manifest holds every binary and image checksum, so its digest identifies the build.
-    ID="$VERSION-$(printf %.12s "$digest")"
+    ID="$(build_id "$BUNDLE")"
 }
 
 link_target() {
@@ -154,12 +179,17 @@ check() {
         state=unmanaged action=refuse
     elif [ -z "$current" ]; then
         state=none action=install
-    elif ! verify_tree "$LIB/versions/$current" || ! programs_linked; then
+    elif ! verify_version "$current" || ! programs_linked; then
         state=damaged action=install
     elif [ "$current" = "$ID" ]; then
         state=installed action=none
     else
         state=installed action=switch
+    fi
+    linked=
+    if [ "$action" != refuse ] && ! verify_version "$ID"; then
+        linked="$(linked_directories "$ID")"
+        [ -z "$linked" ] || action=refuse
     fi
     echo "state=$state"
     echo "action=$action"
@@ -171,6 +201,7 @@ check() {
     [ -z "$interrupted" ] || [ "$interrupted" = "$current" ] || previous="$interrupted"
     echo "previous=$previous"
     printf '%s\n' "$unmanaged" | sed -n 's/^\(..*\)$/unmanaged=\1/p'
+    printf '%s\n' "$linked" | sed -n 's/^\(..*\)$/linked=\1/p'
     programs_on_path | sed 's/^/also_on_path=/'
 }
 
@@ -178,13 +209,11 @@ check() {
 # changes in one step and both trees are the same build, so programs that still work keep working
 # throughout, even if this is interrupted.
 repair_version() {
-    # A link to a version kept on another disk is repaired where it points.
     if [ ! -d "$dest" ]; then
         rm -f "$dest"
         mv -T "$STAGE" "$dest"
         return
     fi
-    rm -rf "$dest/.repair"
     { sed 's/^[^ ]* [ *]//' "$STAGE/SHA256SUMS"; echo SHA256SUMS; } | while IFS= read -r file; do
         if [ -d "$dest/$file" ] && [ ! -L "$dest/$file" ]; then
             rm -rf "${dest:?}/$file"
@@ -192,11 +221,9 @@ repair_version() {
         dir="$(dirname "$dest/$file")"
         [ -d "$dir" ] || rm -f "$dir"
         mkdir -p "$dir"
-        # Copied first, because a move from another disk would not be a single step.
-        cp -a "$STAGE/$file" "$dest/.repair"
-        mv -fT "$dest/.repair" "$dest/$file"
+        mv -fT "$STAGE/$file" "$dest/$file"
     done
-    verify_tree "$dest" || die "$dest could not be repaired"
+    verify_version "$ID" || die "$dest could not be repaired"
 }
 
 install_bundle() {
@@ -208,12 +235,16 @@ Move them away, or choose another location with --prefix DIR."
     lock
     current="$(link_target current)"
     dest="$LIB/versions/$ID"
-    if ! verify_tree "$dest"; then
+    if ! verify_version "$ID"; then
+        linked="$(linked_directories "$ID")"
+        [ -z "$linked" ] || die "this version is damaged, and repairing it would write through these links:
+$linked
+Delete the links (not what they point to), then run install.sh again."
         STAGE="$LIB/versions/.staging.$$"
         trap 'rm -rf "$STAGE"' EXIT
         trap 'exit 1' HUP INT TERM
         mkdir "$STAGE"
-        cp -a "$BUNDLE/." "$STAGE/"
+        cp -aL "$BUNDLE/." "$STAGE/"
         verify_tree "$STAGE" || die "the copy in $STAGE does not match the bundle"
         if [ -e "$dest" ] || [ -L "$dest" ]; then
             repair_version
@@ -222,7 +253,7 @@ Move them away, or choose another location with --prefix DIR."
         fi
     fi
     if [ "$current" != "$ID" ]; then
-        if [ -n "$current" ] && verify_tree "$LIB/versions/$current"; then
+        if [ -n "$current" ] && verify_version "$current"; then
             switch_version "$ID"
         else
             # A damaged version is not worth going back to, so `previous` stays as it is.
@@ -246,7 +277,7 @@ rollback() {
     current="$(link_target current)"
     previous="$(link_target previous)"
     [ "$previous" != "$current" ] || die "there is no previous version to go back to"
-    verify_tree "$LIB/versions/$previous" ||
+    verify_version "$previous" ||
         die "the previous version $previous is incomplete or damaged; the current one is unchanged"
     switch_version "$previous"
     echo "MitiBox $previous is current again; run --rollback once more to return to $current"

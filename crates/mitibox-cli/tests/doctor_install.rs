@@ -423,11 +423,7 @@ fn a_killed_repair_leaves_the_programs_working() {
     let home = Home::new();
     let bundle = home.bundle("one", |_| {});
     assert_success(&home.install(&bundle, &[]));
-    // The version itself may have been moved to another place and linked.
-    let version = home.path("home/.local/lib/mitibox").join(home.link("current"));
-    fs::rename(&version, home.path("moved")).unwrap();
-    symlink(home.path("moved"), &version).unwrap();
-    let images = version.join("images");
+    let images = home.path("home/.local/lib/mitibox/current/images");
     for nth in 1.. {
         // A file in place of the directory is the worst case for a retry.
         fs::remove_dir_all(&images).or_else(|_| fs::remove_file(&images)).unwrap();
@@ -443,6 +439,43 @@ fn a_killed_repair_leaves_the_programs_working() {
     assert!(status.contains("state=installed\naction=none\n"), "{status}");
     let leftovers = fs::read_dir(home.path("home/.local/lib/mitibox/versions")).unwrap();
     assert_eq!(leftovers.count(), 1);
+}
+
+/// Writing into a linked directory would change the build it leads to.
+#[test]
+fn a_repair_never_writes_through_links_into_another_version() {
+    let home = Home::new();
+    let one = home.bundle("one", |_| {});
+    let two = home.bundle("two", |_| {});
+    assert_success(&home.install(&one, &[]));
+    assert_success(&home.install(&two, &[]));
+    let lib = home.path("home/.local/lib/mitibox");
+    let (one_dir, two_dir) = (lib.join(home.link("previous")), lib.join(home.link("current")));
+
+    // `None` links the whole version, which then has valid checksums but is the wrong build.
+    for part in [Some("bin"), Some("images"), None] {
+        let (link, target) = match part {
+            Some(part) => (two_dir.join(part), one_dir.join(part)),
+            None => (two_dir.clone(), one_dir.clone()),
+        };
+        fs::remove_dir_all(&link).unwrap();
+        symlink(&target, &link).unwrap();
+        let before = home.contents();
+
+        let status = assert_success(&home.install(&two, &["--check"]));
+        assert!(status.contains("state=damaged\naction=refuse\n"), "{status}");
+        assert!(status.contains(&format!("linked={}\n", link.display())), "{status}");
+        assert_refused(&home.install(&two, &[]), link.to_str().unwrap());
+        assert_eq!(home.contents(), before);
+
+        // The way out that the message gives.
+        fs::remove_file(&link).unwrap();
+        assert_success(&home.install(&two, &[]));
+        assert_eq!(source_revision(&home), "two");
+        assert_success(&home.install(&two, &["--rollback"]));
+        assert_eq!(source_revision(&home), "one");
+        assert_success(&home.install(&two, &["--rollback"]));
+    }
 }
 
 #[test]
@@ -472,7 +505,7 @@ fn remote_podman_is_reported_without_running_it() {
     let home = Home::new();
     let bundle = home.bundle("one", |_| {});
     let conf = home.path("remote.conf");
-    fs::write(&conf, "[engine]\nremote = true # default\n").unwrap();
+    fs::write(&conf, "engine = { remote = true }\n").unwrap();
     let conf = conf.to_str().unwrap();
     for storage_exists in [false, true] {
         if storage_exists {
