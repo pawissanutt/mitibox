@@ -453,21 +453,14 @@ impl MitiBoxClient {
     ) -> Result<CreateEnvironmentResponse, ClientError> {
         let capability = Capability::TrustedDevelopmentV1;
         let negotiated = self.server_hello.negotiated_version;
-        let unsupported_reason = if !capability.is_defined_in(negotiated) {
-            Some("requires negotiated protocol version 1.1 or later")
-        } else if !self.supports(capability) {
-            Some(
-                self.capabilities()
-                    .unsupported_reason(capability)
-                    .unwrap_or("not supported by active runtime"),
+        // Only the daemon can distinguish a retry from a new request after revocation.
+        if !capability.is_defined_in(negotiated) {
+            return Err(ApiError::unsupported_capability(
+                capability,
+                "requires negotiated protocol version 1.1 or later",
             )
-        } else {
-            None
-        };
-        if let Some(reason) = unsupported_reason {
-            return Err(ApiError::unsupported_capability(capability, reason)
-                .with_operation_id(create.operation_id)
-                .into());
+            .with_operation_id(create.operation_id)
+            .into());
         }
 
         let request = CreateDevelopmentEnvironmentRequest { create, project_id };

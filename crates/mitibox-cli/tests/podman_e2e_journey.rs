@@ -462,10 +462,9 @@ fn run_two_port_3000_copies_journey(trusted_project: Option<&str>) {
         .unwrap()
         .to_string();
 
-    let created_b = run_cli_json(
-        &sock,
-        &env_create_args(["--snapshot", &snap_id], "copy-b", trusted_project),
-    );
+    let mut create_b = env_create_args(["--snapshot", &snap_id], "copy-b", trusted_project);
+    create_b.extend(["--op-id", "op_create_b"]);
+    let created_b = run_cli_json(&sock, &create_b);
     let env_b = created_b["environment"]["env_id"]
         .as_str()
         .unwrap()
@@ -761,6 +760,14 @@ fn run_two_port_3000_copies_journey(trusted_project: Option<&str>) {
     assert_eq!(inspect_b_after_restart["state"]["state"], "running");
     assert_eq!(inspect_b_after_restart["run_generation"], 1);
     if trusted_project.is_some() {
+        let replay = run_cli_json(&sock, &create_b);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["environment"], created_b["environment"]);
+        let mut changed = env_create_args(["--snapshot", &snap_id], "copy-b", Some("other"));
+        changed.extend(["--op-id", "op_create_b"]);
+        let conflict = run_cli(&sock, &changed);
+        assert!(!conflict.status.success());
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("duplicate_operation_conflict"));
         let retained = &inspect_b_after_restart["development"];
         assert_eq!(retained["requested"], "trusted");
         assert_eq!(retained["effective"], "trusted");
@@ -957,6 +964,22 @@ fn run_two_port_3000_copies_journey(trusted_project: Option<&str>) {
         ],
     );
     assert_eq!(ws_b_final["received"][0], "echo:copy-b:sibling-intact");
+
+    if trusted_project.is_some() {
+        // Simulate a durable request that no longer matches the running helper. The tmpfs
+        // sizes are identical at 64 and 65 MiB; only the persistent quota differs.
+        daemon.stop_gracefully();
+        let path = state_dir.join("daemon/state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["environments"][&env_b]["resources"]["writable_disk_mib"] = 65.into();
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        daemon = DaemonProcess::spawn(&state_dir, &sock, &image, None);
+        let uncertain = run_cli_json(&sock, &["env", "inspect", &env_b]);
+        assert_eq!(uncertain["state"]["state"], "uncertain");
+        assert!(uncertain["state"]["reason"].as_str().unwrap().contains("resource limits"));
+        assert!(uncertain["development"]["enforcement"].is_null());
+        assert!(!run_cli(&sock, &["shell", "open", &env_b, "--detach"]).status.success());
+    }
 
     // 12. Clean teardown of copy-b and daemon, plus zero orphans/mounts and unchanged original source.
     run_cli_json(&sock, &["env", "stop", &env_b, "--generation", "1"]);

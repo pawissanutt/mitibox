@@ -1,7 +1,11 @@
 use mitibox_protocol::{DevelopmentMode, EnvironmentDetail, EnvironmentState};
 
 pub fn print_requested_development(detail: &EnvironmentDetail) {
-    if detail.development.as_ref().is_some_and(|r| r.requested == DevelopmentMode::Trusted) {
+    if detail
+        .development
+        .as_ref()
+        .is_some_and(|r| r.requested == DevelopmentMode::Trusted)
+    {
         print_development(detail);
     }
 }
@@ -38,16 +42,19 @@ pub fn print_development(detail: &EnvironmentDetail) {
         println!("limits:      No enforcement measurements available");
     }
     let t = &report.timings;
+    if t.create_us.is_some() || t.start_us.is_some() || t.first_shell_us.is_some() {
+        println!("startup timings:");
+    }
     for (name, value) in [
         ("create", t.create_us),
         ("  snapshot validation", t.snapshot_validation_us),
         ("start", t.start_us),
         ("  input validation", t.start_validation_us),
         ("  quota mount", t.quota_mount_us),
-        ("first shell", t.first_shell_us),
+        ("first PTY spawn", t.first_shell_us),
     ] {
         if let Some(us) = value {
-            println!("{name:<24} {us:>10} us");
+            println!("  {name:<24} {:>10.3} ms", us as f64 / 1000.0);
         }
     }
     if report.requested == DevelopmentMode::Trusted {

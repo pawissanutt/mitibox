@@ -1049,7 +1049,9 @@ async fn run(cli: Cli) -> Result<i32, String> {
                         return Err("--project and --trusted-dev-project must match".to_string());
                     }
                     let cap = mitibox_protocol::Capability::TrustedDevelopmentV1;
-                    if !client.capabilities().supports(cap) {
+                    if !cap.is_defined_in(client.server_hello().negotiated_version)
+                        || (op_id.is_none() && !client.capabilities().supports(cap))
+                    {
                         return Err(client.capabilities().unsupported_reason(cap)
                             .unwrap_or("this daemon does not support trusted development").to_string());
                     }

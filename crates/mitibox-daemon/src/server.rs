@@ -1204,7 +1204,7 @@ async fn handle_import_snapshot_mux(
 
     match state
         .lifecycle
-        .check_duplicate_before_upload(&req.operation_id, &fingerprint)
+        .check_duplicate_before_work(&req.operation_id, &fingerprint)
         .await
     {
         Ok(Some(replayed)) => return queue_ok(writer_tx, request_id, replayed).await,

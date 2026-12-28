@@ -1722,7 +1722,7 @@ impl PodmanRuntime {
                     Capability::RustCacheManagementV1 => {
                         "bounded Rust cache storage management requires --rust-image <repo>@sha256:<digest>"
                     }
-                    Capability::TrustedDevelopmentV1 => "no project enabled with --trusted-dev-project",
+                    Capability::TrustedDevelopmentV1 => "start mitiboxd with --trusted-dev-project ID",
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
                     Capability::StreamCancellationV1 => "stream cancellation disabled",
@@ -3175,7 +3175,7 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         }
 
-        let create_args = build_podman_create_args_with_rust(
+        let mut create_args = build_podman_create_args_with_rust(
             ownership,
             resources,
             split,
@@ -3183,6 +3183,10 @@ impl RuntimeAdapter for PodmanRuntime {
             target_image_id,
             rust_mounts.as_ref(),
         );
+        if requested {
+            // A VOLUME in the image must not create unbudgeted writable storage.
+            create_args.insert(1, "--image-volume=ignore".to_string());
+        }
         let create_out = match Command::new(&self.config.podman_bin)
             .args(&create_args)
             .stdin(Stdio::null())
@@ -3284,7 +3288,7 @@ impl RuntimeAdapter for PodmanRuntime {
         let netns_target = netns.map_err(|e| self.rollback_failed_start(&owned_with_id, &env_dir, e))?;
         if let Some(r) = report {
             r.timings.container_inspections = inspections;
-            match enforcement::measure(&netns_target, resources, split) {
+            match enforcement::measure(&netns_target, &env_dir, resources, split) {
                 Ok(limits) => r.enforcement = Some(limits),
                 Err(e) if requested => return Err(self.rollback_failed_start(&owned_with_id, &env_dir, e)),
                 Err(_) => r.enforcement = None,
@@ -3350,9 +3354,10 @@ impl RuntimeAdapter for PodmanRuntime {
         let netns_target = self.resolve_container_netns_target(&observed.container_id)?;
         if let Some((resources, report)) = profile {
             let split = WritableBudgetSplit::from_total_mib(resources.writable_disk_mib)?;
-            let measured = enforcement::measure(&netns_target, resources, split);
+            let env_dir = self.env_dir_path(&ownership.env_id);
+            let measured = enforcement::measure(&netns_target, &env_dir, resources, split);
             report.enforcement = if report.requested == DevelopmentMode::Trusted {
-                Some(measured?)
+                Some(measured.map_err(|e| e.with_detail("reason", "enforcement_unverified"))?)
             } else {
                 measured.ok()
             };

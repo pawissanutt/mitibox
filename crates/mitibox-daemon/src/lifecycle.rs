@@ -592,6 +592,22 @@ impl LifecycleManager {
         Ok(())
     }
 
+    async fn adoption_failed(&self, mut rec: PersistedEnvRecord, error: ApiError) {
+        let (kind, reason) = if error.details.get("reason").is_some_and(|s| s == "enforcement_unverified") {
+            // Exact labels and storage were verified. Block access but keep a stop path,
+            // including when the daemon crashed between container launch and start commit.
+            if let Some(run) = rec.pending_run.take() {
+                rec.run_generation = run.generation;
+                rec.active_run = Some(run);
+                rec.pending_operation = None;
+            }
+            (UncertainKind::EnforcementUnverified, "cannot verify the running environment's resource limits")
+        } else {
+            (UncertainKind::AmbiguousOwnership, "failed to verify ownership while adopting running container")
+        };
+        self.mark_uncertain(rec, kind, reason, true).await;
+    }
+
     async fn reconcile_one_env(
         &self,
         mut rec: PersistedEnvRecord,
@@ -641,15 +657,7 @@ impl LifecycleManager {
                                 self.access.activate(&env_id, rec.run_generation);
                                 self.store_env(rec, true).await;
                             }
-                            Err(_) => {
-                                self.mark_uncertain(
-                                    rec,
-                                    UncertainKind::AmbiguousOwnership,
-                                    "failed to verify ownership while adopting running container",
-                                    true,
-                                )
-                                .await;
-                            }
+                            Err(error) => self.adoption_failed(rec, error).await,
                         }
                     } else {
                         let run_for_clean = run.clone();
@@ -787,14 +795,9 @@ impl LifecycleManager {
                                     }
                                 }
                             }
-                            Err(_) => {
-                                self.mark_uncertain(
-                                    rec,
-                                    UncertainKind::AmbiguousOwnership,
-                                    "failed to adopt container discovered during interrupted start",
-                                    true,
-                                )
-                                .await;
+                            Err(error) => {
+                                rec.pending_run = Some(run);
+                                self.adoption_failed(rec, error).await;
                             }
                         }
                     } else {
@@ -1145,7 +1148,7 @@ impl LifecycleManager {
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("runtime task panicked: {e}")))
     }
 
-    pub async fn check_duplicate_before_upload(
+    pub async fn check_duplicate_before_work(
         &self,
         op_id: &OperationId,
         fingerprint: &str,
@@ -1235,6 +1238,13 @@ impl LifecycleManager {
         project: ProjectId,
         fingerprint: String,
     ) -> Result<Response, ApiError> {
+        // Revocation blocks new work, not recovery of a completed operation's reply.
+        if let Some(replay) = self
+            .check_duplicate_before_work(&req.operation_id, &fingerprint)
+            .await?
+        {
+            return Ok(replay);
+        }
         let caps = self.runtime.info().capabilities;
         let cap = Capability::TrustedDevelopmentV1;
         if !caps.supports(cap) {
@@ -1802,7 +1812,7 @@ impl LifecycleManager {
                     StopAction::StopOwned(run)
                 }
                 EnvironmentState::Uncertain { reason } => match rec.uncertain_kind.as_ref() {
-                    Some(UncertainKind::RuntimeStopFailed) => {
+                    Some(UncertainKind::RuntimeStopFailed | UncertainKind::EnforcementUnverified) => {
                         if let Some(run) = rec.active_run.clone() {
                             StopAction::StopOwned(run)
                         } else {

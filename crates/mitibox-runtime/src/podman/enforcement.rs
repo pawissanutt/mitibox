@@ -3,12 +3,57 @@ use std::path::{Component, Path};
 
 use mitibox_protocol::{ApiError, ResourceEnforcement, ResourceProfile};
 
-use super::{read_proc_starttime, runtime_err, ContainerNetnsTarget, WritableBudgetSplit};
+use super::{
+    read_file_nofollow, read_proc_starttime, runtime_err, ContainerNetnsTarget, QuotaFsMeta,
+    WritableBudgetSplit, QUOTAFS_META_FILE,
+};
+
+/// Bind the live helper's budget to this environment's FUSE device. Mount entries alone
+/// survive a helper crash, and a daemon restart has no fresh READY handshake.
+fn helper_quota(env_dir: &Path) -> Option<(String, u64)> {
+    let record = read_file_nofollow(&env_dir.join(QUOTAFS_META_FILE)).ok()?;
+    let meta: QuotaFsMeta = serde_json::from_slice(&record).ok()?;
+    if Path::new(&meta.mountpoint) != env_dir.join("mnt")
+        || read_proc_starttime(meta.pid)? != meta.start_time_ticks
+    {
+        return None;
+    }
+    let proc = Path::new("/proc").join(meta.pid.to_string());
+    let cmdline = fs::read_to_string(proc.join("cmdline")).ok()?;
+    let args: Vec<_> = cmdline.split_terminator('\0').collect();
+    let argument = |flag| {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1])
+    };
+    if argument("--mountpoint")? != meta.mountpoint
+        || Path::new(argument("--backing")?) != env_dir.join("backing")
+        || Path::new(argument("--pid-file")?) != env_dir.join(QUOTAFS_META_FILE)
+    {
+        return None;
+    }
+    let budget = argument("--budget-bytes")?.parse().ok()?;
+    let mountpoint = fs::canonicalize(&meta.mountpoint).ok()?;
+    let escaped = mountpoint
+        .to_str()?
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012");
+    let mounts = fs::read_to_string(proc.join("mountinfo")).ok()?;
+    let entry = mounts.lines().find(|line| {
+        line.split_whitespace().nth(4) == Some(escaped.as_str())
+            && line.contains(" - fuse.mitibox mitibox-quotafs ")
+    })?;
+    let device = entry.split_whitespace().nth(2)?;
+    (read_proc_starttime(meta.pid)? == meta.start_time_ticks).then(|| (device.to_owned(), budget))
+}
 
 /// Read back the running init process's cgroup and mounts, not just the flags sent to Podman.
 /// The persistent limit comes from the budget acknowledged by the ready quota helper.
 pub(super) fn measure(
     target: &ContainerNetnsTarget,
+    env_dir: &Path,
     requested: &ResourceProfile,
     split: WritableBudgetSplit,
 ) -> Result<ResourceEnforcement, ApiError> {
@@ -49,7 +94,10 @@ pub(super) fn measure(
     }
     let mounts = fs::read_to_string(proc.join("mountinfo"))
         .map_err(|_| runtime_err("cannot inspect container mounts"))?;
-    if !mounts_match(&mounts, split)
+    let (device, quota) = helper_quota(env_dir)
+        .ok_or_else(|| runtime_err("cannot verify the private quota helper"))?;
+    if quota != split.persistent_bytes()
+        || !mounts_match(&mounts, split, &device)
         || read_proc_starttime(target.pid) != Some(target.pid_starttime_ticks)
     {
         return Err(runtime_err(
@@ -60,13 +108,12 @@ pub(super) fn measure(
         cpu_millicores: requested.cpu_millicores,
         memory_mib: requested.memory_mib,
         pids_max: requested.pids_max,
-        persistent_quota_bytes: split.persistent_bytes(),
+        persistent_quota_bytes: quota,
         tmpfs_mib: split.total_mib - split.persistent_mib,
     })
 }
 
-fn mounts_match(mounts: &str, split: WritableBudgetSplit) -> bool {
-    let mut quota_device = None;
+fn mounts_match(mounts: &str, split: WritableBudgetSplit, quota_device: &str) -> bool {
     for (dest, root) in [
         ("/workspace", "/project"),
         ("/home/mitibox", "/home"),
@@ -85,11 +132,10 @@ fn mounts_match(mounts: &str, split: WritableBudgetSplit) -> bool {
                 .nth(1)
                 .is_some_and(|opts| opts.split(',').any(|s| s == "rw"))
             || !line.contains(" - fuse.mitibox mitibox-quotafs ")
-            || (quota_device.is_some() && quota_device != device)
+            || Some(quota_device) != device
         {
             return false;
         }
-        quota_device = device;
     }
     for (dest, mib) in [
         ("/tmp", split.tmp_mib),
@@ -124,14 +170,17 @@ mod tests {
                       4 0 0:2 / /tmp rw - tmpfs tmpfs rw,size=8192k\n\
                       5 0 0:3 / /run rw - tmpfs tmpfs rw,size=2048k\n\
                       6 0 0:4 / /dev/shm ro - tmpfs shm rw,size=4096k";
-        assert!(mounts_match(mounts, split));
+        assert!(mounts_match(mounts, split, "0:1"));
+        assert!(!mounts_match(mounts, split, "0:2"));
         assert!(!mounts_match(
             &mounts.replace("0:1 /data", "0:5 /data"),
-            split
+            split,
+            "0:1"
         ));
         assert!(!mounts_match(
             &mounts.replace("size=8192k", "size=8193k"),
-            split
+            split,
+            "0:1"
         ));
     }
 }

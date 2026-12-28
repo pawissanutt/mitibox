@@ -70,6 +70,7 @@ pub enum UncertainKind {
     AmbiguousStorage,
     MissingRunningContainer,
     RuntimeStartUnverified,
+    EnforcementUnverified,
     RuntimeStopFailed,
 }
 
@@ -91,6 +92,9 @@ impl UncertainKind {
             }
             Self::RuntimeStartUnverified => {
                 "container start failed without verified cleanup; inspect runtime status, resolve any leftover container, then restart mitiboxd to reconcile"
+            }
+            Self::EnforcementUnverified => {
+                "stop this environment to release its reserved capacity, then check the runtime limits before resuming"
             }
             Self::RuntimeStopFailed => {
                 "container exit could not be verified so host capacity remains reserved; retry stop or inspect the runtime before restarting mitiboxd"

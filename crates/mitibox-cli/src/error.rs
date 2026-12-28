@@ -83,7 +83,7 @@ fn hint_for_error(api: &mitibox_protocol::ApiError) -> Option<&'static str> {
         ),
         ErrorCode::Conflict => {
             if api.details.get("reason").is_some_and(|r| r == "project_not_authorized") {
-                Some("check the project ID or omit --trusted-dev-project for standard startup")
+                Some("check the project ID. To allow it, restart mitiboxd with\n      --trusted-dev-project <PROJECT>. Omit the flag for standard startup.")
             } else if api.details.contains_key("recovery") {
                 Some("inspect the environment with `mitibox env inspect <env_id>` and follow the recovery guidance above")
             } else {
