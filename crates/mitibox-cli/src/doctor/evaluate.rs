@@ -458,7 +458,8 @@ fn fuse(fuse: &FuseFacts) -> Check {
 
 fn storage(storage: &StorageFacts) -> Check {
     const ID: &str = "storage";
-    let path = storage.path.as_deref().map(show).unwrap_or_default();
+    let path = storage.problem_path.as_deref().or(storage.path.as_deref());
+    let path = path.map(show).unwrap_or_default();
     let unusable = |code, message: String| {
         Check::failed(ID, code, message).step(
             Step::new(
@@ -500,7 +501,7 @@ fn storage(storage: &StorageFacts) -> Check {
         .step(
             Step::new(
                 "secure_state_dir",
-                "Make the state directory private to your user",
+                "Make this directory private to your user",
             )
             .argv(["chmod", "700", path.as_str()]),
         ),
@@ -581,7 +582,7 @@ fn images(facts: &Facts) -> Vec<Check> {
 fn image(podman: &PodmanFacts, image: &ImageFacts) -> Check {
     let id = image_check_id(image.profile);
     let name = image.profile.name();
-    let required = image.profile == Profile::NodeShell;
+    let required = image.profile == Profile::NodeShell || image.requested;
     let problem = |code, message| {
         if required {
             Check::failed(id, code, message)

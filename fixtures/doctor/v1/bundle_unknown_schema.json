@@ -1,29 +1,48 @@
 {
+  "schema": "mitibox.doctor.v1",
+  "status": "action_required",
+  "cli_version": "0.1.0",
+  "protocol_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "installation": {
+    "kind": "bundle",
+    "bin_dir": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin",
+    "bundle_version": null,
+    "source_revision": null,
+    "others_on_path": []
+  },
+  "socket_path": "/run/user/1000/mitibox/mitiboxd.sock",
+  "state_dir": "/home/user/.local/share/mitibox",
   "checks": [
     {
-      "blocking": true,
+      "id": "bundle",
+      "status": "failed",
       "code": "bundle_incompatible",
+      "blocking": true,
+      "message": "The bundle schema is mitibox.bundle.v2, but this mitibox needs mitibox.bundle.v1",
       "details": {
         "expected": "mitibox.bundle.v1",
         "found": "mitibox.bundle.v2",
         "reason": "schema"
       },
-      "id": "bundle",
-      "message": "The bundle schema is mitibox.bundle.v2, but this mitibox needs mitibox.bundle.v1",
-      "status": "failed",
       "steps": [
         {
-          "argv": null,
           "id": "install_matching_bundle",
-          "params": {},
+          "summary": "Unpack a complete MitiBox bundle for this machine and run its install.sh",
+          "argv": null,
           "requires_admin": false,
-          "summary": "Unpack a complete MitiBox bundle for this machine and run its install.sh"
+          "params": {}
         }
       ]
     },
     {
-      "blocking": true,
+      "id": "binaries",
+      "status": "failed",
       "code": "binaries_mismatched",
+      "blocking": true,
+      "message": "Not the build that belongs with this mitibox: mitibox, mitiboxd, mitibox-quotafs",
       "details": {
         "mismatched": [
           "mitibox",
@@ -38,52 +57,52 @@
           "mitiboxd": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin/mitiboxd"
         }
       },
-      "id": "binaries",
-      "message": "Not the build that belongs with this mitibox: mitibox, mitiboxd, mitibox-quotafs",
-      "status": "failed",
       "steps": [
         {
-          "argv": null,
           "id": "install_matching_bundle",
-          "params": {},
+          "summary": "Unpack a complete MitiBox bundle for this machine and run its install.sh",
+          "argv": null,
           "requires_admin": false,
-          "summary": "Unpack a complete MitiBox bundle for this machine and run its install.sh"
+          "params": {}
         }
       ]
     },
     {
-      "blocking": false,
+      "id": "podman",
+      "status": "ok",
       "code": "podman_rootless",
+      "blocking": false,
+      "message": "Rootless Podman 5.7.0 is available",
       "details": {
         "path": "/usr/bin/podman",
         "version": "5.7.0"
       },
-      "id": "podman",
-      "message": "Rootless Podman 5.7.0 is available",
-      "status": "ok",
       "steps": []
     },
     {
-      "blocking": false,
-      "code": "crun_available",
-      "details": {},
       "id": "crun",
+      "status": "ok",
+      "code": "crun_available",
+      "blocking": false,
       "message": "crun is available",
-      "status": "ok",
-      "steps": []
-    },
-    {
-      "blocking": false,
-      "code": "subordinate_ids_configured",
       "details": {},
-      "id": "subordinate_ids",
-      "message": "Subordinate UID and GID ranges are configured",
-      "status": "ok",
       "steps": []
     },
     {
+      "id": "subordinate_ids",
+      "status": "ok",
+      "code": "subordinate_ids_configured",
       "blocking": false,
+      "message": "Subordinate UID and GID ranges are configured",
+      "details": {},
+      "steps": []
+    },
+    {
+      "id": "cgroup",
+      "status": "ok",
       "code": "cgroup_delegated",
+      "blocking": false,
+      "message": "The cpu, memory and pids controllers are delegated",
       "details": {
         "controllers": [
           "cpu",
@@ -91,88 +110,69 @@
           "pids"
         ]
       },
-      "id": "cgroup",
-      "message": "The cpu, memory and pids controllers are delegated",
-      "status": "ok",
       "steps": []
     },
     {
-      "blocking": false,
-      "code": "fuse_available",
-      "details": {},
       "id": "fuse",
-      "message": "/dev/fuse can be opened",
       "status": "ok",
+      "code": "fuse_available",
+      "blocking": false,
+      "message": "/dev/fuse can be opened",
+      "details": {},
       "steps": []
     },
     {
-      "blocking": false,
+      "id": "storage",
+      "status": "ok",
       "code": "storage_supported",
+      "blocking": false,
+      "message": "Quota-enforced storage can be mounted",
       "details": {
         "available_bytes": 107374182400,
         "filesystem": "ext4",
         "state_dir_exists": true
       },
-      "id": "storage",
-      "message": "Quota-enforced storage can be mounted",
-      "status": "ok",
       "steps": []
     },
     {
-      "blocking": false,
+      "id": "image.node-shell",
+      "status": "ok",
       "code": "image_present",
+      "blocking": false,
+      "message": "The node-shell image is in local Podman storage",
       "details": {
         "reference": "localhost/mitibox-node-shell@sha256:1111111111111111111111111111111111111111111111111111111111111111",
         "required": true
       },
-      "id": "image.node-shell",
-      "message": "The node-shell image is in local Podman storage",
-      "status": "ok",
       "steps": []
     },
     {
-      "blocking": false,
+      "id": "image.rust-shell",
+      "status": "ok",
       "code": "image_present",
+      "blocking": false,
+      "message": "The rust-shell image is in local Podman storage",
       "details": {
         "reference": "localhost/mitibox-rust-shell@sha256:2222222222222222222222222222222222222222222222222222222222222222",
         "required": false
       },
-      "id": "image.rust-shell",
-      "message": "The rust-shell image is in local Podman storage",
-      "status": "ok",
       "steps": []
     },
     {
-      "blocking": false,
-      "code": "daemon_not_running",
-      "details": {},
       "id": "daemon",
-      "message": "No daemon is running",
       "status": "skipped",
+      "code": "daemon_not_running",
+      "blocking": false,
+      "message": "No daemon is running",
+      "details": {},
       "steps": []
     }
   ],
-  "cli_version": "0.1.0",
-  "installation": {
-    "bin_dir": "/home/user/.local/lib/mitibox/versions/0.1.0-0123456789ab/bin",
-    "bundle_version": null,
-    "kind": "bundle",
-    "others_on_path": [],
-    "source_revision": null
-  },
   "next_step": {
-    "argv": null,
     "id": "install_matching_bundle",
-    "params": {},
+    "summary": "Unpack a complete MitiBox bundle for this machine and run its install.sh",
+    "argv": null,
     "requires_admin": false,
-    "summary": "Unpack a complete MitiBox bundle for this machine and run its install.sh"
-  },
-  "protocol_version": {
-    "major": 1,
-    "minor": 0
-  },
-  "schema": "mitibox.doctor.v1",
-  "socket_path": "/run/user/1000/mitibox/mitiboxd.sock",
-  "state_dir": "/home/user/.local/share/mitibox",
-  "status": "action_required"
+    "params": {}
+  }
 }

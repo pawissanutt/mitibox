@@ -143,6 +143,8 @@ pub enum QuotaProbe {
 pub struct StorageFacts {
     pub path: Option<PathBuf>,
     pub state: StateDir,
+    /// Set when `state` describes a directory inside the state directory.
+    pub problem_path: Option<PathBuf>,
     pub filesystem: Option<String>,
     pub available_bytes: Option<u64>,
     pub quota_probe: QuotaProbe,
@@ -195,6 +197,8 @@ pub enum ImageState {
 #[derive(Debug, Clone)]
 pub struct ImageFacts {
     pub profile: Profile,
+    /// Named by an option or variable, which `mitiboxd` would then insist on.
+    pub requested: bool,
     pub reference: String,
     pub archive: Option<PathBuf>,
     pub state: ImageState,

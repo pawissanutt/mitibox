@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mitibox_runtime::quotafs::{
-    probe_fuse_mount, probe_kernel_overlay, run_quotafs_with_options, QuotaFsOptions,
+    probe_fuse_mount, probe_fuse_mount_privately, probe_kernel_overlay, run_quotafs_with_options,
+    QuotaFsOptions,
 };
 use mitibox_runtime::rust_warm_seed::execute_overlay_staging_plan;
 
@@ -25,6 +26,15 @@ fn main() -> ExitCode {
             "--version" => {
                 println!("mitibox-quotafs {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
+            }
+            "--probe-private" => {
+                return match probe_fuse_mount_privately() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::from(1)
+                    }
+                };
             }
             "--probe" => {
                 probe = true;
@@ -131,6 +141,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: mitibox-quotafs --backing <dir> --mountpoint <dir> --budget-bytes <bytes> [--persist] [--pid-file <path>] [--overlay-spec <path>]\n\
                  \x20      mitibox-quotafs --probe --probe-dir <dir>\n\
+                 \x20      mitibox-quotafs --probe-private\n\
                  \x20      mitibox-quotafs --probe-overlay --probe-dir <dir>\n\
                  \x20      mitibox-quotafs --stage-overlay-diff <plan-json-path>\n\
                  \x20      mitibox-quotafs --version"

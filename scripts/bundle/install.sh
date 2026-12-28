@@ -74,7 +74,7 @@ verify_bundle() {
     [ "$schema" = "mitibox.bundle.v1" ] ||
         die "this installer does not support bundle format '$schema'"
     target="$(manifest_value target)"
-    [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "${target%%-*}" ] ||
+    [ "$(uname -s)" = Linux ] && [ "$target" = "$(uname -m)-unknown-linux-gnu" ] ||
         die "this bundle is for $target, not $(uname -s) $(uname -m)"
     verify_tree "$BUNDLE" || die "the bundle is incomplete or damaged; unpack it again"
     VERSION="$(manifest_value version)"
@@ -127,6 +127,14 @@ lock() {
         exec 9>"$LIB/.lock"
         flock -n 9 || die "another MitiBox installation is in progress"
     fi
+    # Finish a rollback that was interrupted between its two switches.
+    if [ -L "$LIB/rolled-back-from" ]; then
+        if [ "$(link_target rolled-back-from)" = "$(link_target current)" ]; then
+            rm -f "$LIB/rolled-back-from"
+        else
+            mv -fT "$LIB/rolled-back-from" "$LIB/previous"
+        fi
+    fi
 }
 
 check() {
@@ -153,6 +161,14 @@ check() {
     programs_on_path | sed 's/^/also_on_path=/'
 }
 
+# Also puts a damaged version back if its replacement did not arrive.
+discard_stage() {
+    if [ -e "$STAGE.damaged" ] && [ ! -e "$dest" ]; then
+        mv -T "$STAGE.damaged" "$dest"
+    fi
+    rm -rf "$STAGE" "$STAGE.damaged"
+}
+
 install_bundle() {
     verify_bundle
     unmanaged="$(unmanaged_programs)"
@@ -164,7 +180,7 @@ Move them away, or choose another location with --prefix DIR."
     dest="$LIB/versions/$ID"
     if ! verify_tree "$dest"; then
         STAGE="$LIB/versions/.staging.$$"
-        trap 'rm -rf "$STAGE"' EXIT
+        trap discard_stage EXIT
         trap 'exit 1' HUP INT TERM
         mkdir "$STAGE"
         cp -a "$BUNDLE/." "$STAGE/"
@@ -173,7 +189,6 @@ Move them away, or choose another location with --prefix DIR."
             mv -T "$dest" "$STAGE.damaged"
         fi
         mv -T "$STAGE" "$dest"
-        rm -rf "$STAGE.damaged"
     fi
     if [ "$current" != "$ID" ]; then
         # A damaged version is not worth going back to.
@@ -184,32 +199,35 @@ Move them away, or choose another location with --prefix DIR."
     fi
     mkdir -p "$BIN"
     for name in $PROGRAMS; do
-        switch_link "../lib/mitibox/current/bin/$name" "$BIN/$name"
+        # Correct links stay as they are, and ln refuses to replace a file that appeared meanwhile.
+        [ -L "$BIN/$name" ] || ln -sT "../lib/mitibox/current/bin/$name" "$BIN/$name"
     done
     echo "Installed MitiBox $ID in $LIB"
     finish
 }
 
 rollback() {
-    [ -L "$LIB/previous" ] || die "there is no previous version to go back to"
+    [ -d "$LIB" ] || die "MitiBox is not installed in $LIB"
     lock
+    [ -L "$LIB/previous" ] || die "there is no previous version to go back to"
     current="$(link_target current)"
     previous="$(link_target previous)"
     verify_tree "$LIB/versions/$previous" ||
         die "the previous version $previous is incomplete or damaged; the current one is unchanged"
+    switch_link "versions/$current" "$LIB/rolled-back-from"
     switch_link "versions/$previous" "$LIB/current"
-    switch_link "versions/$current" "$LIB/previous"
+    mv -fT "$LIB/rolled-back-from" "$LIB/previous"
     echo "MitiBox $previous is current again; run --rollback once more to return to $current"
     finish
 }
 
 finish() {
     echo "A daemon that is already running keeps its old version until you restart it."
-    case ":$PATH:" in
-        *":$BIN:"*) next="mitibox doctor" ;;
-        *) next="$BIN/mitibox doctor" ;;
-    esac
-    echo "Next: $next"
+    if [ "$(command -v mitibox || true)" = "$BIN/mitibox" ]; then
+        echo "Next: mitibox doctor"
+    else
+        echo "Next: $BIN/mitibox doctor"
+    fi
 }
 
 case "$ACTION" in

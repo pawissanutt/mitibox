@@ -261,6 +261,10 @@ cargo clippy --workspace --all-targets -- -D warnings           # Strict lint ch
 ./profiles/node-shell/build-local-profile.sh
 cargo build --workspace
 
+# First use of a packaged bundle in a disposable home with disposable Podman storage:
+./scripts/package-bundle.sh
+./scripts/verify-bundle.sh dist/mitibox-0.1.0-x86_64-linux.tar.gz
+
 # Disposable standalone CLI end-to-end journey (two port-3000 copies, HTTP/WS, shells, restart, stale refusal, cleanup):
 cargo test -p mitibox-cli --test podman_e2e_journey -- --ignored --test-threads=1 --nocapture
 

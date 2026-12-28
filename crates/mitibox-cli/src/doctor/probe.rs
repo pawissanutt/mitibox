@@ -1,8 +1,7 @@
 //! Read-only host probes. Nothing here creates, repairs, loads or starts anything.
 //!
-//! Two probes touch the host briefly, and only once this user already has Podman storage:
-//! `podman info` / `podman image inspect` take Podman's own locks, and the quota mount test uses an
-//! empty temporary directory that is removed again.
+//! Podman is only run once this user already has Podman storage, because it creates storage on
+//! first use. It still takes its own locks then.
 
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
@@ -10,12 +9,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use mitibox_client::{ClientError, MitiBoxClient};
 use mitibox_protocol::{ErrorCode, PROTOCOL_VERSION};
@@ -307,7 +306,9 @@ fn parse_podman_info(info: &Value) -> PodmanInfo {
 
 /// Even `podman info` creates storage on first use, so look for it before running Podman.
 fn podman_storage_exists() -> bool {
-    podman_graph_root().is_some_and(|root| root.is_dir())
+    podman_graph_root()
+        .and_then(|root| fs::read_dir(root).ok())
+        .is_some_and(|mut entries| entries.next().is_some())
 }
 
 fn podman_graph_root() -> Option<PathBuf> {
@@ -397,6 +398,7 @@ fn probe_images(
                 Profile::RustShell => args.rust_image.clone(),
             };
             let from_bundle = bundled.iter().find(|i| i.profile == profile.name());
+            let requested = explicit.is_some();
             let reference = explicit.or_else(|| from_bundle.map(|i| i.reference.clone()))?;
             let archive = from_bundle
                 .filter(|i| i.reference == reference)
@@ -406,6 +408,7 @@ fn probe_images(
             let state = image_state(&reference, podman);
             Some(ImageFacts {
                 profile,
+                requested,
                 reference,
                 archive,
                 state,
@@ -502,60 +505,66 @@ fn available_bytes(path: &Path) -> Option<u64> {
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-fn probe_storage(path: Option<PathBuf>, quota_probe: QuotaProbe) -> StorageFacts {
-    let Some(path) = path else {
-        return StorageFacts {
-            path: None,
-            state: StateDir::Unresolved,
-            filesystem: None,
-            available_bytes: None,
-            quota_probe,
-        };
-    };
-    let state = match fs::symlink_metadata(&path) {
+fn private_dir_state(path: &Path) -> StateDir {
+    match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => StateDir::Absent {
-            writable: check_creatable(&path).is_ok(),
+            writable: check_creatable(path).is_ok(),
         },
         Err(e) => StateDir::Unusable(e.to_string()),
         Ok(m) if !m.is_dir() => StateDir::NotADirectory,
         Ok(m) if m.uid() != euid() => StateDir::WrongOwner(m.uid()),
         Ok(m) if m.mode() & 0o077 != 0 => StateDir::InsecureMode(m.mode() & 0o7777),
-        Ok(_) => match check_access(&path, libc::R_OK | libc::W_OK | libc::X_OK) {
+        Ok(_) => match check_access(path, libc::R_OK | libc::W_OK | libc::X_OK) {
             Ok(()) => StateDir::Private,
             Err(e) => StateDir::Unusable(e.to_string()),
         },
+    }
+}
+
+fn probe_storage(path: Option<PathBuf>, quota_probe: QuotaProbe) -> StorageFacts {
+    let Some(path) = path else {
+        return StorageFacts {
+            path: None,
+            state: StateDir::Unresolved,
+            problem_path: None,
+            filesystem: None,
+            available_bytes: None,
+            quota_probe,
+        };
     };
+    let mut state = private_dir_state(&path);
+    let mut problem_path = None;
+    if matches!(state, StateDir::Private) {
+        // `mitiboxd` applies the same rules to the directories it keeps inside.
+        for name in ["snapshots", "envs", "daemon"] {
+            let child = path.join(name);
+            let child_state = private_dir_state(&child);
+            if !matches!(child_state, StateDir::Private | StateDir::Absent { .. }) {
+                state = child_state;
+                problem_path = Some(child);
+                break;
+            }
+        }
+    }
     let existing = closest_existing(&path);
     StorageFacts {
         filesystem: probe_filesystem_type(&existing).ok(),
         available_bytes: available_bytes(&existing),
         path: Some(path),
         state,
+        problem_path,
         quota_probe,
     }
 }
 
 /// Mount and immediately unmount an empty quota filesystem inside Podman's user namespace, as
-/// `mitiboxd` does at startup, but in a temporary directory instead of the state directory.
+/// `mitiboxd` does at startup. The helper does this in its own mount namespace, so nothing is
+/// written and no other process can see it.
 fn probe_quota_mount(podman: &Path, quotafs: &Path) -> QuotaProbe {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("mitibox-doctor-{}-{nanos}", std::process::id()));
-    let (Some(quotafs), Some(dir_arg)) = (quotafs.to_str(), dir.to_str()) else {
+    let Some(quotafs) = quotafs.to_str() else {
         return QuotaProbe::NotRun;
     };
-    if fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
-        return QuotaProbe::NotRun;
-    }
-    let result = run(
-        podman,
-        &["unshare", quotafs, "--probe", "--probe-dir", dir_arg],
-        PODMAN_TIMEOUT,
-    );
-    let _ = fs::remove_dir(&dir);
-    match result {
+    match run(podman, &["unshare", quotafs, "--probe-private"], PODMAN_TIMEOUT) {
         Ok(_) => QuotaProbe::Passed,
         Err(e) => QuotaProbe::Failed(e),
     }
@@ -563,9 +572,8 @@ fn probe_quota_mount(podman: &Path, quotafs: &Path) -> QuotaProbe {
 
 async fn probe_socket(path: &Path) -> SocketState {
     // The same rules `mitiboxd` applies before it binds, in the same order.
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
+    let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return SocketState::Inaccessible("the path names no directory".to_string());
     };
     let absent = |creatable: io::Result<()>| match creatable {
         Ok(()) => SocketState::Absent,
@@ -581,9 +589,21 @@ async fn probe_socket(path: &Path) -> SocketState {
         }
         Ok(_) => {}
     }
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    let lock_is_usable = match fs::symlink_metadata(&lock) {
+        Ok(m) => m.is_file() && m.uid() == euid(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return absent(check_access(dir, libc::W_OK | libc::X_OK))
+            if !lock_is_usable {
+                return SocketState::Inaccessible(format!(
+                    "{} is not a lock file you own",
+                    Path::new(&lock).display()
+                ));
+            }
+            return absent(check_access(dir, libc::W_OK | libc::X_OK));
         }
         Err(e) => return SocketState::Inaccessible(e.to_string()),
         Ok(m) if !m.file_type().is_socket() => return SocketState::Occupied,

@@ -80,6 +80,7 @@ fn prepared() -> Facts {
         storage: StorageFacts {
             path: Some("/home/user/.local/share/mitibox".into()),
             state: StateDir::Private,
+            problem_path: None,
             filesystem: Some("ext4".into()),
             available_bytes: Some(107_374_182_400),
             quota_probe: QuotaProbe::Passed,
@@ -87,12 +88,14 @@ fn prepared() -> Facts {
         images: vec![
             ImageFacts {
                 profile: Profile::NodeShell,
+                requested: false,
                 reference: NODE_IMAGE.into(),
                 archive: Some(root.join("images/node-shell.tar")),
                 state: ImageState::Present,
             },
             ImageFacts {
                 profile: Profile::RustShell,
+                requested: false,
                 reference: RUST_IMAGE.into(),
                 archive: None,
                 state: ImageState::Present,
@@ -443,6 +446,17 @@ fn the_start_command_carries_every_choice_the_check_was_run_with() {
             "/run/user/1000/mitibox/mitiboxd.sock",
         ]
     );
+}
+
+/// `mitiboxd` reads the same variable and refuses to start without the image it names.
+#[test]
+fn a_requested_rust_image_is_no_longer_optional() {
+    let mut facts = prepared();
+    facts.images[1].requested = true;
+    facts.images[1].state = ImageState::Missing;
+    let report = serde_json::to_value(evaluate(&facts)).unwrap();
+    assert_eq!(report["status"], "action_required");
+    assert_eq!(report["next_step"]["id"], "provide_image");
 }
 
 /// The fake runtime answers like a real daemon but cannot run anything.

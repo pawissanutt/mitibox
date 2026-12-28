@@ -275,17 +275,25 @@ fn an_incomplete_installation_is_reported_and_repaired_by_installing_again() {
 fn incompatible_and_damaged_bundles_are_refused_before_anything_is_installed() {
     let home = Home::new();
     let other_arch = home.bundle("arch", |m| m["target"] = json!("m68k-unknown-linux-gnu"));
+    let other_os = home.bundle("os", |m| {
+        m["target"] = json!(format!("{}-apple-darwin", std::env::consts::ARCH));
+    });
     let newer = home.bundle("schema", |m| m["schema"] = json!("mitibox.bundle.v2"));
     let damaged = home.bundle("damaged", |_| {});
     fs::write(damaged.join("images/node-shell.tar"), "truncated").unwrap();
 
     assert_refused(&home.install(&other_arch, &[]), "m68k");
+    assert_refused(&home.install(&other_os, &[]), "apple-darwin");
     assert_refused(&home.install(&newer, &[]), "mitibox.bundle.v2");
     assert_refused(&home.install(&damaged, &[]), "incomplete or damaged");
     assert!(!home.path("home/.local").exists());
 
     // The doctor recognises the same problems when run straight from the unpacked bundle.
-    for (bundle, reason) in [(&other_arch, "target"), (&newer, "schema")] {
+    for (bundle, reason) in [
+        (&other_arch, "target"),
+        (&other_os, "target"),
+        (&newer, "schema"),
+    ] {
         let output = home
             .command(&bundle.join("bin/mitibox"))
             .args(["doctor", "--json"])
@@ -313,7 +321,19 @@ fn updates_can_be_rolled_back_and_restored() {
     assert_success(&home.install(&two, &["--rollback"]));
     assert_eq!(source_revision(&home), "two");
 
-    let previous = home.path("home/.local/lib/mitibox/previous/bin/mitiboxd");
+    // Interrupted after `current` moved back to "one", before `previous` was updated to "two".
+    let lib = home.path("home/.local/lib/mitibox");
+    let one_dir = fs::read_link(lib.join("previous")).unwrap();
+    let two_dir = fs::read_link(lib.join("current")).unwrap();
+    fs::remove_file(lib.join("current")).unwrap();
+    symlink(&one_dir, lib.join("current")).unwrap();
+    symlink(&two_dir, lib.join("rolled-back-from")).unwrap();
+    assert_success(&home.install(&two, &["--rollback"]));
+    assert_eq!(source_revision(&home), "two");
+    assert_eq!(fs::read_link(lib.join("previous")).unwrap(), one_dir);
+    assert!(fs::symlink_metadata(lib.join("rolled-back-from")).is_err());
+
+    let previous = lib.join("previous/bin/mitiboxd");
     fs::remove_file(previous).unwrap();
     assert_refused(&home.install(&two, &["--rollback"]), "incomplete or damaged");
     assert_eq!(source_revision(&home), "two");
@@ -337,6 +357,45 @@ fn programs_from_elsewhere_are_never_overwritten() {
     let prefix = home.path("elsewhere");
     assert_success(&home.install(&bundle, &["--prefix", prefix.to_str().unwrap()]));
     assert!(prefix.join("bin/mitibox").is_file());
+}
+
+/// Each of these makes `mitiboxd` refuse to start, so the doctor must not say it can.
+#[test]
+fn paths_the_daemon_would_refuse_are_reported() {
+    let home = Home::new();
+    let bundle = home.bundle("one", |_| {});
+    let doctor = |args: &[&str]| -> Value {
+        let output = home
+            .command(&bundle.join("bin/mitibox"))
+            .args(["doctor", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let private = |path: &Path| {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .unwrap();
+    };
+
+    let state = home.path("state");
+    private(&state);
+    fs::write(state.join("snapshots"), "").unwrap();
+    let report = doctor(&["--state-dir", state.to_str().unwrap()]);
+    assert_eq!(check(&report, "storage")["code"], "state_dir_not_a_directory");
+
+    private(&home.path("run/mitibox/mitiboxd.sock.lock"));
+    assert_eq!(check(&doctor(&[]), "daemon")["code"], "socket_inaccessible");
+    let report = doctor(&["--socket", "bare.sock"]);
+    assert_eq!(check(&report, "daemon")["code"], "socket_inaccessible");
+
+    // An empty storage directory still counts as never used.
+    fs::create_dir_all(home.path("home/.local/share/containers/storage")).unwrap();
+    assert_eq!(check(&doctor(&[]), "podman")["code"], "podman_never_used");
+    assert!(!home.path("home/podman-was-run").exists());
 }
 
 /// Another installation's daemon already serves this user: nothing local may block using it.

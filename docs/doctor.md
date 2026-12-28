@@ -12,9 +12,9 @@ their `MITIBOX_*` variables. The images default to those named by the installed 
 It installs, repairs, loads, starts and stops nothing, and does not create the state directory. If you have never used
 Podman, it does not run Podman, because even `podman info` would create storage in your home directory.
 
-If you do have Podman storage, it runs `podman info` and `podman image inspect`. It also tests the quota mount on an empty
-temporary directory inside Podman's user namespace, then removes the directory. If a daemon is running, it connects to the
-socket and completes a handshake.
+If you do have Podman storage, it runs `podman info` and `podman image inspect`, which take Podman's own locks. It also
+tests the quota mount through `podman unshare`, in a private mount namespace that disappears with the test and writes no
+files. If a daemon is running, it connects to the socket and completes a handshake.
 
 ## Report
 
@@ -87,7 +87,8 @@ missing programs or image references.
 | | `socket_path_unresolved`, `socket_inaccessible`, `socket_dir_insecure`, `socket_path_occupied`, `socket_wrong_owner` | `choose_socket_path` |
 | | `daemon_incompatible`, `daemon_unresponsive`, `daemon_test_runtime`, `daemon_runtime_unavailable` | `replace_daemon` |
 
-Problems with the `rust-shell` image are warnings, because that profile is optional.
+Problems with the `rust-shell` image are warnings, because that profile is optional. They block if you name the image with
+`--rust-image` or `MITIBOX_RUST_IMAGE`, since `mitiboxd` does not start without an image it was told to use.
 
 For a running daemon, `details.origin` is `this_installation`, `external` or `unknown`. After an update, the daemon you
 started before it is `external` until you restart it. `details.version_matches_cli` tells the two versions apart.

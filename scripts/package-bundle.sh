@@ -57,6 +57,10 @@ for cmd in cargo git gzip python3 sha256sum tar; do
     command -v "$cmd" >/dev/null 2>&1 || die "required tool '$cmd' not found"
 done
 
+# Read before writing any output, which may itself be inside the checkout.
+REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+[[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || REVISION+="-modified"
+
 mkdir -p "$OUTPUT"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
 STAGE="$(mktemp -d "$OUTPUT/.bundle.XXXXXX")"
@@ -127,9 +131,6 @@ if [[ "$RUST_IMAGE" != none ]]; then
     RUST_REF="$(stage_image rust-shell "$RUST_IMAGE")"
 fi
 rmdir --ignore-fail-on-non-empty "$ROOT/images"
-
-REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-[[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || REVISION+="-modified"
 
 python3 - "$REPO_ROOT" "$ROOT" "$TARGET" "$REVISION" "$RUSTC_VERSION" "$NODE_REF" "$RUST_REF" <<'PY'
 import hashlib, json, re, sys, tomllib

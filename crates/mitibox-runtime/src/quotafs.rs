@@ -1122,6 +1122,30 @@ pub fn probe_fuse_mount(probe_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Like [`probe_fuse_mount`], but creates no directory: the mount covers an existing one inside a
+/// mount namespace that belongs to this process alone and disappears with it.
+pub fn probe_fuse_mount_privately() -> Result<(), String> {
+    // SAFETY: `unshare` takes no pointers; the `mount` arguments are valid C strings or null,
+    // which `MS_REC | MS_PRIVATE` permits.
+    let private = unsafe {
+        libc::unshare(libc::CLONE_NEWNS) == 0
+            && libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) == 0
+    };
+    if !private {
+        return Err(format!(
+            "could not create a private mount namespace: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    probe_fuse_mount(Path::new("/tmp"))
+}
+
 /// Persisted process identity for a detached `mitibox-quotafs` helper so a restarted daemon can
 /// verify PID reuse safety before sending termination signals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
