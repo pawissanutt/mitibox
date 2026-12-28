@@ -169,7 +169,10 @@ impl Home {
 
         let binaries: Vec<Value> = ["mitibox", "mitiboxd", "mitibox-quotafs"]
             .iter()
-            .map(|name| json!({"name": name, "sha256": sha256(&root.join("bin").join(name))}))
+            .map(|name| {
+                let path = format!("bin/{name}");
+                json!({"name": name, "path": path, "sha256": sha256(&root.join(&path))})
+            })
             .collect();
         let mut manifest = json!({
             "schema": "mitibox.bundle.v1",
@@ -491,7 +494,12 @@ fn a_damaged_image_archive_is_repaired_instead_of_loaded() {
         assert_eq!(image["code"], "image_archive_damaged");
         assert_eq!(image["steps"][0]["id"], "install_matching_bundle");
     }
+    // Lost together with its checksum, as when a restore stops halfway.
     fs::remove_file(&archive).unwrap();
+    let sums = home.path("home/.local/lib/mitibox/current/SHA256SUMS");
+    let text = fs::read_to_string(&sums).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| !l.contains("images/")).collect();
+    fs::write(&sums, kept.join("\n") + "\n").unwrap();
     let report = home.installed_doctor().1;
     assert_eq!(check(&report, "image.node-shell")["code"], "image_archive_damaged");
     assert_success(&home.install(&bundle, &[]));

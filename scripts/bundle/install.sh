@@ -65,6 +65,11 @@ verify_tree() {
         grep -q "  bin/$name\$" "$1/SHA256SUMS" || return 1
     done
     grep -q '  bundle.json$' "$1/SHA256SUMS" || return 1
+    # A shortened SHA256SUMS must not hide a missing file, so require what the manifest lists.
+    sed -n -e 's/^ *"path": "\(.*\)",$/\1/p' -e 's/^ *"sha256": "\([0-9a-f]*\)",\{0,1\}$/\1/p' \
+        "$1/bundle.json" | while IFS= read -r path && IFS= read -r sum; do
+        grep -qxF "$sum  $path" "$1/SHA256SUMS" || exit 1
+    done || return 1
     (cd "$1" && sha256sum --check --strict --quiet SHA256SUMS) >/dev/null 2>&1
 }
 
@@ -221,7 +226,11 @@ repair_version() {
         dir="$(dirname "$dest/$file")"
         [ -d "$dir" ] || rm -f "$dir"
         mkdir -p "$dir"
-        mv -fT "$STAGE/$file" "$dest/$file"
+        # Copied into the same directory first, so that the move is a rename even if that
+        # directory is a mount of its own.
+        rm -rf "$dir/.repair"
+        cp -a "$STAGE/$file" "$dir/.repair"
+        mv -fT "$dir/.repair" "$dest/$file"
     done
     verify_version "$ID" || die "$dest could not be repaired"
 }

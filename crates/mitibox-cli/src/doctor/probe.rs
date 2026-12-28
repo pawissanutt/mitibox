@@ -305,20 +305,23 @@ fn remote_in_conf(files: &[PathBuf]) -> Result<Option<String>, String> {
         let Some(conf) = read_toml(file)? else {
             continue;
         };
-        let Some(engine) = field(&conf, "engine") else {
+        let in_file = |e| format!("{shown}: {e}");
+        let Some(engine) = field(&conf, "engine").map_err(in_file)? else {
             continue;
         };
-        match field(engine, "remote") {
+        match field(engine, "remote").map_err(in_file)? {
             None => {}
             Some(Value::Bool(remote)) => flag = remote.then(|| shown.clone()),
             Some(_) => return Err(format!("{shown}: engine.remote must be true or false")),
         }
         // Podman sets these variables for itself. A list replaces the one from earlier files
         // unless it contains `{append = true}`, which also applies to later files.
-        if let Some(entries) = field(engine, "env").and_then(Value::as_array) {
+        let entries = field(engine, "env").map_err(in_file)?;
+        if let Some(entries) = entries.and_then(Value::as_array) {
             append = entries
                 .iter()
-                .find_map(|e| field(e, "append")?.as_bool())
+                .rev()
+                .find_map(|e| e.get("append")?.as_bool())
                 .unwrap_or(append);
             if !append {
                 env.clear();
@@ -340,7 +343,7 @@ fn remote_in_conf(files: &[PathBuf]) -> Result<Option<String>, String> {
 /// `Ok(None)` when the file does not exist. Podman does not run with a file it cannot parse.
 fn read_toml(file: &Path) -> Result<Option<Value>, String> {
     match fs::read_to_string(file) {
-        Ok(text) => basic_toml::from_str(&text)
+        Ok(text) => toml::from_str(&text)
             .map(Some)
             .map_err(|e| format!("{}: {e}", file.display())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -348,15 +351,19 @@ fn read_toml(file: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-/// Podman matches configuration keys without regard to case.
-fn field<'a>(table: &'a Value, key: &str) -> Option<&'a Value> {
-    let table = table.as_object()?;
-    table.get(key).or_else(|| {
-        table
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, value)| value)
-    })
+/// Podman matches configuration keys without regard to case. Spelling one key in two ways is an
+/// error here, because it is not defined which one Podman uses.
+fn field<'a>(table: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    let mut found = table
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value);
+    match (found.next(), found.next()) {
+        (_, Some(_)) => Err(format!("'{key}' is set more than once")),
+        (value, None) => Ok(value),
+    }
 }
 
 fn containers_conf_files() -> Vec<PathBuf> {
@@ -469,7 +476,7 @@ fn podman_graph_root() -> Option<PathBuf> {
     let under_home = |dir: &str| home.as_ref().map(|h| h.join(dir));
     let from = |file: PathBuf, key: &str| -> Option<PathBuf> {
         let conf = read_toml(&file).ok()??;
-        let value = field(field(&conf, "storage")?, key)?.as_str()?;
+        let value = field(field(&conf, "storage").ok()??, key).ok()??.as_str()?;
         if value.is_empty() {
             return None;
         }
@@ -895,6 +902,8 @@ mod tests {
             &["engine = { remote = false }", "engine = { remote = true }"],
             &[host],
             &[host, "engine = { env = [\"C=d\", {append = true}] }"],
+            &[host, "engine = { env = [{append = false}, {append = true}] }"],
+            &["made = 2026-07-24\nengine = { remote = true }"],
         ] {
             assert!(remote_in_conf(&files(remote)).unwrap().is_some(), "{remote:?}");
         }
@@ -908,7 +917,11 @@ mod tests {
         ] {
             assert_eq!(remote_in_conf(&files(local)), Ok(None), "{local:?}");
         }
-        for invalid in ["[engine\nremote = true", "engine = { remote = \"true\" }"] {
+        for invalid in [
+            "[engine\nremote = true",
+            "engine = { remote = \"true\" }",
+            "[engine]\nremote = false\nRemote = true",
+        ] {
             let error = remote_in_conf(&files(&[invalid])).unwrap_err();
             assert!(error.contains("0.conf"), "{error}");
         }
