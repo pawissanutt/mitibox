@@ -234,7 +234,7 @@ class Fixture:
             exe = proc / "exe"
             with contextlib.suppress(FileNotFoundError, PermissionError, ProcessLookupError):
                 path = exe.readlink()
-                if path.name not in ("mitiboxd", "mitiboxd (deleted)") or not path.is_relative_to(self.root):
+                if path.name.removesuffix(' (deleted)') not in ('mitibox', 'mitiboxd') or not path.is_relative_to(self.root):
                     continue
                 fd = os.pidfd_open(int(proc.name))
                 try:

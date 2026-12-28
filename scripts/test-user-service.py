@@ -56,12 +56,15 @@ elif args[0] == 'start':
     with (home / 'journal').open('a') as log:
         child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                  start_new_session=True)
+    if (home / 'pause-launcher').exists():
+        child.send_signal(signal.SIGSTOP)
     record.write_text(str(child.pid))
 elif args[0] == 'stop':
     fd = os.pidfd_open(pid)
     path = Path(f'/proc/{pid}/exe').readlink()
-    assert path.is_relative_to(home) and path.name == 'mitiboxd'
-    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    paused = (home / 'pause-launcher').exists()
+    assert path.is_relative_to(home) and path.name == ('mitibox' if paused else 'mitiboxd')
+    signal.pidfd_send_signal(fd, signal.SIGKILL if paused else signal.SIGTERM)
     record.unlink()
 else:
     assert args == ['daemon-reload']
@@ -150,6 +153,16 @@ if (ROOT / 'login-now').exists():
     assert daemon('status')['pid'] == refused['pid']
     assert apply('repair')['state'] == 'stopped'
     print('ok: repair did not stop a daemon that started after approval')
+
+    record.write_text(json.dumps(cfg))
+    (f.home / 'pause-launcher').touch()
+    f.invoke(ctl, '--user', '--no-pager', '--no-ask-password', 'start', check=True)
+    waiting = daemon('status')
+    assert waiting['state'] == 'starting', waiting
+    assert Path(f"/proc/{waiting['pid']}/exe").readlink().name == 'mitibox'
+    assert apply('repair')['state'] == 'stopped'
+    assert not (f.home / 'main-pid').exists()
+    print('ok: repair stopped the exact systemd launcher stalled before daemon exec')
 
 
 if __name__ == '__main__':

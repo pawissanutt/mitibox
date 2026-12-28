@@ -152,7 +152,7 @@ impl Config {
                     let _ = child.kill();
                     let _ = child.wait();
                 } else if let (Some(unit), Some(pid)) = (self.unit(), observed.pid) {
-                    if self.matches(pid) {
+                    if self.matches(pid) || self.launching(pid) {
                         unit.stop(pid)?;
                     }
                 }
@@ -171,7 +171,9 @@ impl Config {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.candidate == self.release)
-            && observed.pid.is_some_and(|pid| self.matches(pid))
+            && observed.pid.is_some_and(|pid| {
+                self.matches(pid) || (self.unit_path.is_some() && self.launching(pid))
+            })
     }
 
     pub async fn stop(&self, expected: &Observation) -> Result<Observation> {
