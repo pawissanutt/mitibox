@@ -336,7 +336,7 @@ fn assert_no_orphan_containers(env_id: &str) {
 }
 
 fn assert_no_mounts_under(state_dir: &Path) {
-    let target = state_dir.to_str().unwrap();
+    let target = state_dir.to_str().unwrap().replace(' ', "\\040");
     let out = Command::new("podman")
         .args(["unshare", "cat", "/proc/self/mountinfo"])
         .output()
@@ -344,7 +344,7 @@ fn assert_no_mounts_under(state_dir: &Path) {
     assert!(out.status.success());
     let info = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !info.contains(target),
+        !info.contains(&target),
         "found leaked FUSE mount(s) under {target}"
     );
 }
@@ -416,7 +416,7 @@ fn run_two_port_3000_copies_journey(trusted_project: Option<&str>) {
     let tmp = tempfile::tempdir().unwrap();
 
     // Private 0700 state and socket directories.
-    let state_dir = tmp.path().join("state");
+    let state_dir = tmp.path().join(if trusted_project.is_some() { "trusted state" } else { "state" });
     let sock_dir = tmp.path().join("sock");
     for d in [&state_dir, &sock_dir] {
         fs::DirBuilder::new()

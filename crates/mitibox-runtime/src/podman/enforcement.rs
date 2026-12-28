@@ -32,14 +32,13 @@ fn helper_quota(env_dir: &Path) -> Option<(String, u64)> {
     {
         return None;
     }
-    let budget = argument("--budget-bytes")?.parse().ok()?;
+    // The tracker, not the first matching command-line option, sets the actual limit.
+    let budget = meta.budget_bytes?;
+    if argument("--budget-bytes")?.parse::<u64>().ok()? != budget {
+        return None;
+    }
     let mountpoint = fs::canonicalize(&meta.mountpoint).ok()?;
-    let escaped = mountpoint
-        .to_str()?
-        .replace('\\', "\\134")
-        .replace(' ', "\\040")
-        .replace('\t', "\\011")
-        .replace('\n', "\\012");
+    let escaped = super::mountinfo_path(mountpoint.to_str()?);
     let mounts = fs::read_to_string(proc.join("mountinfo")).ok()?;
     let entry = mounts.lines().find(|line| {
         line.split_whitespace().nth(4) == Some(escaped.as_str())
@@ -160,6 +159,11 @@ fn mounts_match(mounts: &str, split: WritableBudgetSplit, quota_device: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mountinfo_escapes_paths_for_both_verification_and_cleanup() {
+        assert_eq!(super::super::mountinfo_path("/a b/\\c\td\ne"), r"/a\040b/\134c\011d\012e");
+    }
 
     #[test]
     fn quota_and_tmpfs_must_cover_the_private_writes() {

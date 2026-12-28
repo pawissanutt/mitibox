@@ -1130,6 +1130,9 @@ pub struct QuotaFsMeta {
     pub pid: u32,
     pub start_time_ticks: u64,
     pub mountpoint: String,
+    /// Actual limit installed in the serving tracker. Absent on pre-1.1 helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
     #[serde(default)]
     pub extra_mountpoints: Vec<String>,
 }
@@ -1380,6 +1383,7 @@ pub fn run_quotafs_with_options(
             pid,
             start_time_ticks,
             mountpoint: mountpoint.to_string_lossy().into_owned(),
+            budget_bytes: Some(server.quota.budget_bytes()),
             extra_mountpoints: extra_mountpoints_str,
         };
         if let Err(err) = write_quotafs_meta_atomic(pid_file, &meta) {

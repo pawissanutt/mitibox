@@ -1219,6 +1219,13 @@ fn read_file_nofollow(path: &Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(buf)
 }
 
+fn mountinfo_path(path: &str) -> String {
+    path.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012")
+}
+
 fn is_mountpoint_mounted(podman_bin: &Path, mountpoint: &Path) -> Result<bool, String> {
     let Some(target) = mountpoint.to_str() else {
         return Err("mountpoint path is not valid UTF-8".to_string());
@@ -1235,9 +1242,10 @@ fn is_mountpoint_mounted(podman_bin: &Path, mountpoint: &Path) -> Result<bool, S
         ));
     }
     let info = String::from_utf8_lossy(&out.stdout);
+    let escaped = mountinfo_path(target);
     Ok(info
         .lines()
-        .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)))
+        .any(|line| line.split_ascii_whitespace().nth(4) == Some(escaped.as_str())))
 }
 
 fn process_matches_quotafs(meta: &QuotaFsMeta) -> bool {
