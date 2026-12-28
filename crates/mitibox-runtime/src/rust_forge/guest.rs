@@ -8,6 +8,10 @@ const GUEST: &str = "/mitibox/rust/forge";
 
 /// The guest-only `cargo` entry point delegates to Forge, which must invoke the real Cargo.
 pub(crate) fn add_guest_args(args: &mut Vec<String>, tools: &Path) {
+    guest_args(args, tools, "/data/forge/store");
+}
+
+fn guest_args(args: &mut Vec<String>, tools: &Path, store: &str) {
     let bin = format!("/usr/local/rustup/toolchains/{TOOLCHAIN}/bin");
     args.extend([
         "--mount".into(),
@@ -19,7 +23,7 @@ pub(crate) fn add_guest_args(args: &mut Vec<String>, tools: &Path) {
         format!("FORGE_RUSTC={bin}/rustc"),
         format!("FORGE_BACKEND={GUEST}/librustc_codegen_forge.so"),
         "FORGE_HOME=/data/forge".into(),
-        "FORGE_STORE=/data/forge/store".into(),
+        format!("FORGE_STORE={store}"),
         "FORGE_STORE_LINK_MODE=copy".into(),
         "FORGE_OFFLINE=1".into(),
         "FORGE_NO_LLVM_FALLBACK=1".into(),
@@ -66,60 +70,100 @@ pub(super) fn verified_units(output: &std::process::Output) -> bool {
         })
 }
 
-fn run_check(
+fn check_command(
     podman: &Path,
     image_id: &str,
     tools: &Path,
     store: Option<&Path>,
-) -> Result<(), ApiError> {
+) -> std::process::Command {
     let mut args = crate::podman::extra_bench_podman_args();
-    add_guest_args(&mut args, tools);
-    let check = if let Some(path) = store {
+    if let Some(path) = store {
+        guest_args(&mut args, tools, "/mitibox/units");
         args.extend([
             "--mount".into(),
             format!(
                 "type=bind,src={},dst=/mitibox/units,ro=true",
                 path.display()
             ),
+            format!("--entrypoint={GUEST}/forge"),
+            image_id.into(),
+            "store".into(),
+            "verify".into(),
+            "--dry-run".into(),
         ]);
-        "FORGE_STORE=/mitibox/units exec /mitibox/rust/forge/forge store verify --dry-run"
     } else {
-        CHECK
-    };
-    let result = super::local_podman(podman)
-        .args([
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network=none",
-            "--read-only",
-            "--read-only-tmpfs=false",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges:true",
-            "--userns=keep-id:uid=1000,gid=1000",
-            "--user=1000:1000",
-            "--cpus=1",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--pids-limit=64",
-            if store.is_some() {
-                "--timeout=180"
-            } else {
-                "--timeout=30"
-            },
-            "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=16m",
-            "--tmpfs=/data:rw,exec,nosuid,nodev,mode=1777,size=128m",
-            "-e",
-            "HOME=/tmp",
-            "-e",
-            "CARGO_HOME=/tmp/cargo",
-            "-e",
-            "CARGO_NET_OFFLINE=true",
-            "-e",
-            "CARGO_TARGET_DIR=/data/target",
-        ])
-        .args(args)
-        .args([image_id, "/bin/sh", "-c", check])
+        add_guest_args(&mut args, tools);
+        args.extend([
+            "--entrypoint=/bin/sh".into(),
+            image_id.into(),
+            "-c".into(),
+            CHECK.into(),
+        ]);
+    }
+    let mut cmd = super::local_podman(podman);
+    cmd.args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        "--read-only",
+        "--read-only-tmpfs=false",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--userns=keep-id:uid=1000,gid=1000",
+        "--user=1000:1000",
+        "--cpus=1",
+        "--memory=512m",
+        "--memory-swap=512m",
+        "--pids-limit=64",
+        if store.is_some() {
+            "--timeout=180"
+        } else {
+            "--timeout=30"
+        },
+        "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=16m",
+        "--tmpfs=/data:rw,exec,nosuid,nodev,mode=1777,size=128m",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "CARGO_HOME=/tmp/cargo",
+        "-e",
+        "CARGO_NET_OFFLINE=true",
+        "-e",
+        "CARGO_TARGET_DIR=/data/target",
+    ])
+    .args(args);
+    cmd
+}
+
+#[test]
+fn store_check_runs_the_pinned_tool_not_the_image_entrypoint() {
+    let cmd = check_command(
+        Path::new("podman"),
+        "image",
+        Path::new("/tools"),
+        Some(Path::new("/stage")),
+    );
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+    assert!(args.contains(&"type=bind,src=/tools,dst=/mitibox/rust/forge,ro=true"));
+    assert!(args.contains(&"type=bind,src=/stage,dst=/mitibox/units,ro=true"));
+    assert!(args.contains(&"FORGE_STORE=/mitibox/units"));
+    assert!(args.ends_with(&[
+        "--entrypoint=/mitibox/rust/forge/forge",
+        "image",
+        "store",
+        "verify",
+        "--dry-run"
+    ]));
+}
+
+fn run_check(
+    podman: &Path,
+    image_id: &str,
+    tools: &Path,
+    store: Option<&Path>,
+) -> Result<(), ApiError> {
+    let result = check_command(podman, image_id, tools, store)
         .output()
         .map_err(|e| {
             ApiError::new(
