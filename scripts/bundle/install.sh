@@ -15,8 +15,13 @@ Usage: ./install.sh [--prefix DIR] [--check | --rollback]
 EOF
 }
 
+# Unlike echo, prints backslashes in paths as they are.
+say() {
+    printf '%s\n' "$*"
+}
+
 die() {
-    echo "error: $*" >&2
+    say "error: $*" >&2
     exit 1
 }
 
@@ -75,7 +80,8 @@ verify_tree() {
 
 # The manifest holds every binary and image checksum, so its digest identifies the build.
 build_id() {
-    digest="$(sha256sum "$1/bundle.json")"
+    # Read from stdin: sha256sum changes its output format for some file names.
+    digest="$(sha256sum <"$1/bundle.json")"
     printf '%s-%.12s\n' "$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$1/bundle.json")" "$digest"
 }
 
@@ -89,12 +95,12 @@ verify_version() {
 linked_directories() {
     version="$LIB/versions/$1"
     if [ -L "$version" ]; then
-        echo "$version"
+        say "$version"
     elif [ -d "$version" ]; then
         sed -n 's/^[^ ]* [ *]\(.*\)\/[^/]*$/\1/p' "$BUNDLE/SHA256SUMS" | sort -u |
             while IFS= read -r dir; do
                 while [ "$dir" != . ]; do
-                    [ ! -L "$version/$dir" ] || echo "$version/$dir"
+                    [ ! -L "$version/$dir" ] || say "$version/$dir"
                     dir="$(dirname "$dir")"
                 done
             done
@@ -128,7 +134,7 @@ unmanaged_programs() {
     for name in $PROGRAMS; do
         if [ -e "$BIN/$name" ] || [ -L "$BIN/$name" ]; then
             [ "$(readlink "$BIN/$name" || true)" = "../lib/mitibox/current/bin/$name" ] ||
-                echo "$BIN/$name"
+                say "$BIN/$name"
         fi
     done
 }
@@ -145,7 +151,7 @@ programs_on_path() {
     for dir in $PATH; do
         [ "$dir" != "$BIN" ] || continue
         for name in mitibox mitiboxd; do
-            [ ! -x "$dir/$name" ] || echo "$dir/$name"
+            [ ! -x "$dir/$name" ] || say "$dir/$name"
         done
     done
     IFS="$old_ifs"
@@ -196,15 +202,15 @@ check() {
         linked="$(linked_directories "$ID")"
         [ -z "$linked" ] || action=refuse
     fi
-    echo "state=$state"
-    echo "action=$action"
-    echo "bundle=$ID"
-    echo "current=$current"
+    say "state=$state"
+    say "action=$action"
+    say "bundle=$ID"
+    say "current=$current"
     previous="$(link_target previous)"
     # An interrupted switch is completed by the next change; report its outcome already.
     interrupted="$(link_target switching-from)"
     [ -z "$interrupted" ] || [ "$interrupted" = "$current" ] || previous="$interrupted"
-    echo "previous=$previous"
+    say "previous=$previous"
     printf '%s\n' "$unmanaged" | sed -n 's/^\(..*\)$/unmanaged=\1/p'
     printf '%s\n' "$linked" | sed -n 's/^\(..*\)$/linked=\1/p'
     programs_on_path | sed 's/^/also_on_path=/'
@@ -219,7 +225,7 @@ repair_version() {
         mv -T "$STAGE" "$dest"
         return
     fi
-    { sed 's/^[^ ]* [ *]//' "$STAGE/SHA256SUMS"; echo SHA256SUMS; } | while IFS= read -r file; do
+    { sed 's/^[^ ]* [ *]//' "$STAGE/SHA256SUMS"; say SHA256SUMS; } | while IFS= read -r file; do
         if [ -d "$dest/$file" ] && [ ! -L "$dest/$file" ]; then
             rm -rf "${dest:?}/$file"
         fi
@@ -275,7 +281,7 @@ Delete the links (not what they point to), then run install.sh again."
         link="../lib/mitibox/current/bin/$name"
         [ "$(readlink "$BIN/$name" || true)" = "$link" ] || ln -sT "$link" "$BIN/$name"
     done
-    echo "Installed MitiBox $ID in $LIB"
+    say "Installed MitiBox $ID in $LIB"
     finish
 }
 
@@ -289,14 +295,14 @@ rollback() {
     verify_version "$previous" ||
         die "the previous version $previous is incomplete or damaged; the current one is unchanged"
     switch_version "$previous"
-    echo "MitiBox $previous is current again; run --rollback once more to return to $current"
+    say "MitiBox $previous is current again; run --rollback once more to return to $current"
     finish
 }
 
 finish() {
-    echo "A daemon that is already running keeps its old version until you restart it."
+    say "A daemon that is already running keeps its old version until you restart it."
     if [ "$(command -v mitibox || true)" = "$BIN/mitibox" ]; then
-        echo "Next: mitibox doctor"
+        say "Next: mitibox doctor"
     else
         printf "Next: '%s' doctor\n" "$(printf %s "$BIN/mitibox" | sed "s/'/'\\\\''/g")"
     fi

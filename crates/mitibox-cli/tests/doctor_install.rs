@@ -444,6 +444,35 @@ fn a_killed_repair_leaves_the_programs_working() {
     assert_eq!(leftovers.count(), 1);
 }
 
+/// `sha256sum` and `echo` both treat backslashes specially, and none of these may split a path.
+#[test]
+fn unusual_paths_do_not_change_what_is_recognized() {
+    let home = Home::new();
+    let one = home.bundle(r"one\back 'slash", |_| {});
+    let two = home.bundle("two", |_| {});
+    for name in [r"one\slash", r"new\nline\c", "space 'quote\" $HOME *"] {
+        let prefix = home.path(name);
+        let run = |bundle: &Path, action: &[&str]| {
+            let mut args = vec!["--prefix", prefix.to_str().unwrap()];
+            args.extend(action);
+            assert_success(&home.install(bundle, &args))
+        };
+        let current = || fs::read_link(prefix.join("lib/mitibox/current")).unwrap();
+
+        let output = run(&one, &[]);
+        assert!(output.contains(&format!("in {}\n", prefix.join("lib/mitibox").display())), "{output}");
+        let status = run(&one, &["--check"]);
+        assert!(status.contains("state=installed\naction=none\n"), "{status}");
+        let first = current();
+        run(&two, &[]);
+        assert_ne!(current(), first);
+        run(&two, &["--rollback"]);
+        assert_eq!(current(), first);
+        let status = run(&one, &["--check"]);
+        assert!(status.contains("state=installed\naction=none\n"), "{status}");
+    }
+}
+
 /// Writing into a linked directory would change the build it leads to.
 #[test]
 fn a_repair_never_writes_through_links_into_another_version() {
