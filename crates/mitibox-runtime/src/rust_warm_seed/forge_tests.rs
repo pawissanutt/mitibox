@@ -69,6 +69,13 @@ fn fixture(state: &Path) -> (RustWarmSeedManifest, PathBuf, Vec<u8>) {
 }
 
 #[test]
+fn nested_configuration_affects_forge_compatibility() {
+    assert!(forge::is_config("member/.cargo/config.toml"));
+    assert!(forge::is_config("member/rust-toolchain"));
+    assert!(!forge::is_config("member/src/main.rs"));
+}
+
+#[test]
 fn forge_identity_private_quota_and_opt_out() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().join("state");
@@ -208,10 +215,11 @@ fn forge_cleanup_lease_restart_eviction_and_corruption() {
         .unwrap(),
     )
     .unwrap();
+    let backing = env.join("backing");
+    fs::create_dir_all(backing.join("data/cargo-target")).unwrap();
+    rust_forge::restore(&backing, &store, &m, RustWarmSeedMode::Require, "ext4", 1 << 20).unwrap();
     drop(lease);
     restarted.reconcile_on_startup(&[]).unwrap();
-    assert!(cleanup(RustCacheCleanupMode::AllInactive).reclaimed_entries.is_empty());
-    fs::remove_dir_all(env).unwrap();
     assert_eq!(cleanup(RustCacheCleanupMode::InactiveOverBudget).reclaimed_entries.len(), 1);
     assert!(!store.exists());
     let (_, store, _) = fixture(&state);
@@ -226,6 +234,7 @@ fn forge_cleanup_lease_restart_eviction_and_corruption() {
     assert_eq!(cleanup(RustCacheCleanupMode::CorruptAndIncomplete).reclaimed_entries.len(), 1);
     fixture(&state);
     verify_rust_warm_seed_integrity(&state, &m.seed_id).unwrap();
+    assert_eq!(fs::read(backing.join("data/forge/store/v2/blobs/item")).unwrap(), b"compiled");
     remove_readonly_tree(&state).unwrap();
 }
 

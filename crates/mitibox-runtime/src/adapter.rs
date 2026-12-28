@@ -147,6 +147,11 @@ pub trait RuntimeAdapter: Send + Sync {
         false
     }
 
+    /// A recovered Forge store environment still requires both current host grants.
+    fn forge_store_allowed(&self, _config: &RustEnvironmentConfig) -> bool {
+        false
+    }
+
     fn provision_profiled_storage(
         &self,
         ownership: &StorageOwnership,

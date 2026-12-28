@@ -57,7 +57,15 @@ pub(super) fn stage_store(data: &Path, destination: &Path) -> Result<SeedTreeAud
 }
 
 pub(super) fn is_config(path: &str) -> bool {
-    is_toolchain_or_build_config_path(path) || path == "Cargo.toml" || path.ends_with("/Cargo.toml")
+    [
+        "Cargo.toml",
+        ".cargo/config",
+        ".cargo/config.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+    ]
+    .iter()
+    .any(|suffix| Path::new(path).ends_with(suffix))
 }
 
 // Keep just the inventory needed for compatibility checks. No producer source or target

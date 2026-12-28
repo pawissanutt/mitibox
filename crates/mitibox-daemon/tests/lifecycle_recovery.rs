@@ -855,6 +855,53 @@ async fn interrupted_create_and_delete_reconciliation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_forge_grant_blocks_adoption_but_not_verified_stop() {
+    use mitibox_protocol::{DevelopmentMode, DevelopmentReport, EnvironmentProfile, ProjectId};
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let sock = dir.path().join("sock/mitiboxd.sock");
+    let runtime = Arc::new(FakeRuntime::default_fake());
+    let daemon = start_daemon(&sock, &state_dir, HostCapacityLimits::default(), runtime.clone()).await;
+    let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let snapshot_id = import_sample_snapshot(&mut client, "op_forge_snapshot").await;
+    let id = client.create_environment(CreateEnvironmentRequest {
+        operation_id: OperationId::parse("op_forge_create").unwrap(),
+        snapshot_id, name: None, resources: small_profile(), declared_services: vec![],
+        profile: EnvironmentProfile::NodeShell, rust: None,
+    }).await.unwrap().environment.env_id;
+    client.start_environment(OperationId::parse("op_forge_start").unwrap(), id.clone()).await.unwrap();
+    drop(client);
+    daemon.shutdown().await;
+
+    // Reuse the fake's exactly owned storage and container. Simulate a saved trusted
+    // profile from before restart; the new runtime grants no project access.
+    let (mut store, mut state) = DaemonStateStore::open_persistent(&state_dir).unwrap();
+    let rec = state.environments.get_mut(&id).unwrap();
+    rec.profile = EnvironmentProfile::RustShell;
+    rec.rust_config = Some(serde_json::from_value(serde_json::json!({
+        "project_id":"demo", "trust_boundary":"local-trusted", "backend":"forge",
+        "warm_seed":{"seed_id":"rseed_0123456789abcdef"}
+    })).unwrap());
+    rec.development = Some(DevelopmentReport {
+        requested: DevelopmentMode::Trusted, effective: DevelopmentMode::Trusted,
+        project_id: Some(ProjectId::parse("demo").unwrap()), fallback_reason: None,
+        enforcement: None, timings: Default::default(),
+    });
+    store.save(&state).unwrap();
+    drop(store);
+    let daemon = start_daemon(&sock, &state_dir, HostCapacityLimits::default(), runtime.clone()).await;
+    let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let details = client.inspect_environment(id.clone()).await.unwrap();
+    assert!(matches!(details.state, EnvironmentState::Uncertain { reason } if reason.contains("no longer authorized")));
+    assert!(!runtime.is_adopted(&id));
+    assert!(daemon.subscribe_generation_access(&id, RunGeneration::new(1)).is_none());
+    client.stop_environment(OperationId::parse("op_forge_stop").unwrap(), id, Some(RunGeneration::new(1)))
+        .await.unwrap();
+    assert!(runtime.all_containers().is_empty());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_with_running_env_preserves_unrelated_container_and_handles_interrupted_start_stop()
 {
     let dir = tempfile::tempdir().unwrap();

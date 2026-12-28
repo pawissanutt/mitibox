@@ -74,9 +74,7 @@ fn rlib(base: &Path) -> PathBuf {
     let variant = variants.next().unwrap().unwrap().path();
     assert!(variants.next().is_none());
     let hash = variant.file_name().unwrap().to_str().unwrap();
-    variant
-        .join("out")
-        .join(format!("libprobe_dep-{hash}.rlib"))
+    variant.join("out").join(format!("libprobe_dep-{hash}.rlib"))
 }
 
 fn inode(path: &Path) -> (u64, u64) {
@@ -96,19 +94,12 @@ fn force_write(path: &Path, marker: &[u8]) {
 #[ignore = "needs a capped offline Podman guest, ext4 /out or /data, and the pinned Forge inputs"]
 fn offline_forge_private_store_isolation() {
     assert!(Path::new("/run/.containerenv").exists(), "container only");
-    let mut backing = Path::new("/out");
-    if !backing.exists() {
-        backing = Path::new("/data");
-    }
+    let backing = Path::new("/out");
     assert_eq!(crate::cow::probe_filesystem_type(backing).unwrap(), "ext4");
     let tmp = Scratch(tempfile::tempdir_in(backing).unwrap());
     let root = tmp.0.path();
-    let tools = prepare_files(
-        &root.join("tools"),
-        Path::new("/inputs/forge"),
-        Path::new("/inputs/backend"),
-    )
-    .unwrap();
+    let tools =
+        prepare_files(&root.join("tools"), Path::new("/inputs/forge"), Path::new("/inputs/backend")).unwrap();
     let forge = tools.join("forge");
     let path = format!("/usr/local/rustup/toolchains/{}/bin:/usr/bin:/bin", super::TOOLCHAIN);
     let command = |program: &Path| {
@@ -185,6 +176,9 @@ fn offline_forge_private_store_isolation() {
     expect_output(&seed, "seed:true:17");
     let seed_store = seed.join("store");
     seal_store(&seed_store).unwrap();
+    let verify =
+        |base: &Path| configure(&forge, base).args(["store", "verify", "--dry-run"]).output().unwrap();
+    assert!(super::guest::verified_units(&verify(&seed)));
     let seed_tree = tree(&seed_store);
     let clean = digest(&rlib(&seed));
     let blob = seed_tree
@@ -204,12 +198,7 @@ fn offline_forge_private_store_isolation() {
     let a_binary = digest(&executable(&a));
     let a_tree = tree(&a_store);
 
-    report(
-        &build(&b, "hardlink", ""),
-        1,
-        "hardlinked, no extra disk",
-        source_miss,
-    );
+    report(&build(&b, "hardlink", ""), 1, "hardlinked, no extra disk", source_miss);
     expect_output(&b, "b:true:17");
     let copy = rlib(&a);
     let link = rlib(&b);
@@ -225,12 +214,7 @@ fn offline_forge_private_store_isolation() {
     println!("ext4: seed={seed_id}, a-blob={a_id}, copy={copy_id}, b-blob=hardlink={b_id}");
 
     let flags = "-C debug-assertions=off";
-    report(
-        &build(&b, "copy", flags),
-        0,
-        "",
-        &format!("profile: added {flags}"),
-    );
+    report(&build(&b, "copy", flags), 0, "", &format!("profile: added {flags}"));
     expect_output(&b, "b:false:23");
 
     force_write(&copy, b"tamper-copy");
@@ -238,6 +222,7 @@ fn offline_forge_private_store_isolation() {
     assert_ne!(digest(&copy), clean);
     assert_ne!(digest(&link), clean);
     assert_eq!(digest(&b_blob), digest(&link));
+    assert!(!super::guest::verified_units(&verify(&b)));
     assert_eq!(tree(&a_store), a_tree);
     assert_eq!(tree(&seed_store), seed_tree);
     assert_eq!(inode(&seed_blob), (seed_id, 1));

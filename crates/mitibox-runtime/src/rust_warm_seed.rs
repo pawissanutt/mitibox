@@ -1104,9 +1104,13 @@ fn build_seed(req: &BuildRustWarmSeedRequest, forge_store: bool) -> Result<Built
         .create(&payload_data_dir)
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("payload/data mkdir failed: {e}")))?;
 
-    let tgt_audit = if forge_store {
+    let tgt_audit = if let Some(tools) = &rust_mounts.forge_dir {
         forge::config_only(&mut proj_audit);
-        forge::stage_store(&data_dir, &payload_data_dir)?
+        let audit = forge::stage_store(&data_dir, &payload_data_dir)?;
+        crate::rust_forge::verify_store(
+            &req.podman_bin, &resolved_image_id, tools, &payload_data_dir.join(forge::STORE),
+        )?;
+        audit
     } else {
         let audit = hash_and_audit_seed_tree(&target, "target", false)?;
         fs::rename(&project_dir, payload_dir.join(PROJECT_SUBDIR)).map_err(|e| {

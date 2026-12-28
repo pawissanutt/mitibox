@@ -71,6 +71,7 @@ pub enum UncertainKind {
     MissingRunningContainer,
     RuntimeStartUnverified,
     EnforcementUnverified,
+    ForgeTrustRevoked,
     RuntimeStopFailed,
 }
 
@@ -95,6 +96,9 @@ impl UncertainKind {
             }
             Self::EnforcementUnverified => {
                 "stop this environment to release its reserved capacity, then check the runtime limits before resuming"
+            }
+            Self::ForgeTrustRevoked => {
+                "stop this environment and check the trusted project and Rust dependency policies before resuming"
             }
             Self::RuntimeStopFailed => {
                 "container exit could not be verified so host capacity remains reserved; retry stop or inspect the runtime before restarting mitiboxd"

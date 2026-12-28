@@ -42,8 +42,50 @@ test -d "$FORGE_STORE"
 "#;
 
 pub(crate) fn probe(podman: &Path, image_id: &str, tools: &Path) -> Result<(), ApiError> {
+    run_check(podman, image_id, tools, None)
+}
+
+/// Validate the actual Forge format and referenced blob digests after builder teardown.
+/// Only the pinned verifier sees the sealed staging tree, never a project process.
+pub(crate) fn verify_store(
+    podman: &Path,
+    image_id: &str,
+    tools: &Path,
+    store: &Path,
+) -> Result<(), ApiError> {
+    run_check(podman, image_id, tools, Some(store))
+}
+
+pub(super) fn verified_units(output: &std::process::Output) -> bool {
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split_once(" units verified, 0 damaged")
+                .and_then(|(prefix, _)| prefix.split_whitespace().next_back())
+                .and_then(|count| count.parse::<u64>().ok())
+                .is_some_and(|count| count > 0)
+        })
+}
+
+fn run_check(
+    podman: &Path,
+    image_id: &str,
+    tools: &Path,
+    store: Option<&Path>,
+) -> Result<(), ApiError> {
     let mut args = crate::podman::extra_bench_podman_args();
     add_guest_args(&mut args, tools);
+    let check = if let Some(path) = store {
+        args.extend([
+            "--mount".into(),
+            format!(
+                "type=bind,src={},dst=/mitibox/units,ro=true",
+                path.display()
+            ),
+        ]);
+        "FORGE_STORE=/mitibox/units exec /mitibox/rust/forge/forge store verify --dry-run"
+    } else {
+        CHECK
+    };
     let result = super::local_podman(podman)
         .args([
             "run",
@@ -60,7 +102,11 @@ pub(crate) fn probe(podman: &Path, image_id: &str, tools: &Path) -> Result<(), A
             "--memory=512m",
             "--memory-swap=512m",
             "--pids-limit=64",
-            "--timeout=30",
+            if store.is_some() {
+                "--timeout=180"
+            } else {
+                "--timeout=30"
+            },
             "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=16m",
             "--tmpfs=/data:rw,exec,nosuid,nodev,mode=1777,size=128m",
             "-e",
@@ -73,7 +119,7 @@ pub(crate) fn probe(podman: &Path, image_id: &str, tools: &Path) -> Result<(), A
             "CARGO_TARGET_DIR=/data/target",
         ])
         .args(args)
-        .args([image_id, "/bin/sh", "-c", CHECK])
+        .args([image_id, "/bin/sh", "-c", check])
         .output()
         .map_err(|e| {
             ApiError::new(
@@ -81,6 +127,13 @@ pub(crate) fn probe(podman: &Path, image_id: &str, tools: &Path) -> Result<(), A
                 format!("Forge probe failed: {e}"),
             )
         })?;
+    if store.is_some() && !verified_units(&result) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Forge could not verify a nonempty unit store; nothing was published",
+        )
+        .with_detail("reason", "corrupt_warm_seed"));
+    }
     if !result.status.success() {
         return Err(ApiError::new(
             ErrorCode::RuntimeUnavailable,

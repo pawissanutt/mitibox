@@ -2325,6 +2325,13 @@ impl RuntimeAdapter for PodmanRuntime {
         self.config.trusted_dev_projects.contains(project)
     }
 
+    fn forge_store_allowed(&self, config: &RustEnvironmentConfig) -> bool {
+        self.trusted_development_allowed(&config.project_id)
+            && self.preflight.rust_profile.as_ref().is_some_and(|profile| {
+                profile.policy.authorize(&config.project_id, &config.trust_boundary).is_ok()
+            })
+    }
+
     fn provision_environment_storage(
         &self,
         ownership: &StorageOwnership,

@@ -21,7 +21,7 @@ use crate::podman::{find_local_pinned_image, PinnedImageRef};
 use crate::rust_deps::{probe_image_with_command, RustToolchainRecord};
 
 pub use files::{prepare_files, verify_files, BACKEND_SHA256, FORGE_SHA256};
-pub(crate) use guest::{add_guest_args, probe};
+pub(crate) use guest::{add_guest_args, probe, verify_store};
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const TOOLCHAIN: &str = "1.100.1-x86_64-unknown-linux-gnu";

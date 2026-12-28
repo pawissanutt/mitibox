@@ -291,6 +291,26 @@ pub fn store_trust_rule(store: RustCacheStoreKind) -> &'static str {
     }
 }
 
+/// A Forge copy has no lowerdir or shared extents. Only the active copy lease is
+/// needed; retaining a pin after copying would prevent repairing a damaged seed.
+pub fn retained_seed_pin(
+    config: Option<&mitibox_protocol::RustEnvironmentConfig>,
+    status: Option<&mitibox_protocol::RustEnvironmentStatus>,
+    active: bool,
+) -> Option<String> {
+    if config.is_some_and(|c| c.backend == mitibox_protocol::RustBuildBackend::Forge) {
+        return None;
+    }
+    status.and_then(|s| s.warm_seed.as_ref())
+        .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
+        .map(|ws| ws.seed_id.to_string())
+        .or_else(|| {
+            config.filter(|_| active || status.is_none())
+                .and_then(|c| c.warm_seed.as_ref())
+                .map(|ws| ws.seed_id.to_string())
+        })
+}
+
 /// Common invalidation rules enforced for each of the three Rust stores.
 pub fn store_invalidation_rules(store: RustCacheStoreKind) -> Vec<String> {
     match store {
@@ -1643,23 +1663,9 @@ impl RustCacheStoreManager {
                                     // If `rust_status` is absent (e.g., interrupted creation
                                     // recovered to Stopped), conservatively retain the configured
                                     // warm-seed pin rather than assuming it fell back.
-                                    let warm_seed_id = rec
-                                        .rust_status
-                                        .as_ref()
-                                        .and_then(|s| s.warm_seed.as_ref())
-                                        .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
-                                        .map(|ws| ws.seed_id.to_string())
-                                        .or_else(|| {
-                                            if is_active || rec.rust_status.is_none() {
-                                                rec.rust_config.as_ref().and_then(|c| {
-                                                    c.warm_seed
-                                                        .as_ref()
-                                                        .map(|ws| ws.seed_id.to_string())
-                                                })
-                                            } else {
-                                                None
-                                            }
-                                        });
+                                    let warm_seed_id = retained_seed_pin(
+                                        rec.rust_config.as_ref(), rec.rust_status.as_ref(), is_active,
+                                    );
                                     let project_id = rec
                                         .rust_config
                                         .as_ref()
@@ -1815,23 +1821,9 @@ impl RustCacheStoreManager {
                             .warm_seed_storage
                             .as_ref()
                             .map(|w| w.seed_id.to_string())
-                            .or_else(|| {
-                                marker
-                                    .rust_status
-                                    .as_ref()
-                                    .and_then(|s| s.warm_seed.as_ref())
-                                    .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
-                                    .map(|ws| ws.seed_id.to_string())
-                            })
-                            .or_else(|| {
-                                if marker.rust_status.is_none() {
-                                    marker.rust.as_ref().and_then(|c| {
-                                        c.warm_seed.as_ref().map(|ws| ws.seed_id.to_string())
-                                    })
-                                } else {
-                                    None
-                                }
-                            });
+                            .or_else(|| retained_seed_pin(
+                                marker.rust.as_ref(), marker.rust_status.as_ref(), false,
+                            ));
                         let project_id = marker.rust.as_ref().map(|c| c.project_id.clone());
                         let trust_boundary =
                             marker.rust.as_ref().map(|c| c.trust_boundary.clone());

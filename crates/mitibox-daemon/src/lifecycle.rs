@@ -397,22 +397,9 @@ impl LifecycleManager {
                         .as_ref()
                         .and_then(|c| c.dep_bundle_id.as_ref().map(ToString::to_string))
                 });
-            let warm_seed_id = rec
-                .rust_status
-                .as_ref()
-                .and_then(|s| s.warm_seed.as_ref())
-                .filter(|ws| ws.outcome == RustWarmSeedOutcome::Cloned)
-                .map(|ws| ws.seed_id.to_string())
-                .or_else(|| {
-                    if is_active || rec.rust_status.is_none() {
-                        rec.rust_config
-                            .as_ref()
-                            .and_then(|c| c.warm_seed.as_ref())
-                            .map(|ws| ws.seed_id.to_string())
-                    } else {
-                        None
-                    }
-                });
+            let warm_seed_id = mitibox_runtime::rust_cache_store::retained_seed_pin(
+                rec.rust_config.as_ref(), rec.rust_status.as_ref(), is_active,
+            );
             let project_id = rec
                 .rust_config
                 .as_ref()
@@ -581,6 +568,19 @@ impl LifecycleManager {
     }
 
     async fn adopt_run(&self, rec: &mut PersistedEnvRecord, run: RunOwnership) -> Result<(), ApiError> {
+        if let Some(cfg) = rec.rust_config.as_ref().filter(|cfg| {
+            !cfg.backend.is_cargo() && cfg.warm_seed.is_some()
+        }) {
+            let trusted = rec.development.as_ref().is_some_and(|report| {
+                report.requested == DevelopmentMode::Trusted
+                    && report.effective == DevelopmentMode::Trusted
+                    && report.project_id.as_ref() == Some(&cfg.project_id)
+            });
+            if !trusted || !self.runtime.forge_store_allowed(cfg) {
+                return Err(ApiError::new(ErrorCode::Conflict, "Forge store access is no longer authorized")
+                    .with_detail("reason", "forge_trust_revoked"));
+            }
+        }
         let resources = rec.resources.clone();
         let mut report = rec.development.clone();
         rec.development = self
@@ -593,7 +593,8 @@ impl LifecycleManager {
     }
 
     async fn adoption_failed(&self, mut rec: PersistedEnvRecord, error: ApiError) {
-        let (kind, reason) = if error.details.get("reason").is_some_and(|s| s == "enforcement_unverified") {
+        let failure = error.details.get("reason").map(String::as_str);
+        let (kind, reason) = if matches!(failure, Some("enforcement_unverified" | "forge_trust_revoked")) {
             // Exact labels and storage were verified. Block access but keep a stop path,
             // including when the daemon crashed between container launch and start commit.
             if let Some(run) = rec.pending_run.take() {
@@ -601,7 +602,11 @@ impl LifecycleManager {
                 rec.active_run = Some(run);
                 rec.pending_operation = None;
             }
-            (UncertainKind::EnforcementUnverified, "cannot verify the running environment's resource limits")
+            if failure == Some("forge_trust_revoked") {
+                (UncertainKind::ForgeTrustRevoked, "Forge store access is no longer authorized")
+            } else {
+                (UncertainKind::EnforcementUnverified, "cannot verify the running environment's resource limits")
+            }
         } else {
             (UncertainKind::AmbiguousOwnership, "failed to verify ownership while adopting running container")
         };
@@ -1839,7 +1844,8 @@ impl LifecycleManager {
                     StopAction::StopOwned(run)
                 }
                 EnvironmentState::Uncertain { reason } => match rec.uncertain_kind.as_ref() {
-                    Some(UncertainKind::RuntimeStopFailed | UncertainKind::EnforcementUnverified) => {
+                    Some(UncertainKind::RuntimeStopFailed | UncertainKind::EnforcementUnverified
+                        | UncertainKind::ForgeTrustRevoked) => {
                         if let Some(run) = rec.active_run.clone() {
                             StopAction::StopOwned(run)
                         } else {
