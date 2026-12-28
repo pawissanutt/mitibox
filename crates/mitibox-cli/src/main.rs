@@ -232,8 +232,11 @@ enum CowMechanismArg {
 
 #[derive(Debug, Subcommand)]
 enum RustSeedAction {
-    /// Build and atomically publish an immutable trusted warm Cargo seed outside the guest.
+    /// Build and publish a trusted Cargo or Forge seed.
     Build {
+        /// Save Forge units instead of a Cargo target. Requires prepared Forge.
+        #[arg(long)]
+        forge_store: bool,
         #[arg(long)]
         source: PathBuf,
         #[arg(long)]
@@ -278,19 +281,19 @@ enum RustSeedAction {
         #[arg(last = true)]
         cargo_args: Vec<String>,
     },
-    /// List published immutable warm Cargo seeds.
+    /// List published Rust seeds.
     List {
         #[arg(long, env = "MITIBOX_STATE_DIR")]
         state_dir: Option<PathBuf>,
     },
-    /// Inspect one published warm Cargo seed manifest.
+    /// Inspect a Rust seed manifest.
     Inspect {
         #[arg(long)]
         seed: String,
         #[arg(long, env = "MITIBOX_STATE_DIR")]
         state_dir: Option<PathBuf>,
     },
-    /// Verify full SHA-256 tree integrity and outer immutability of a warm Cargo seed.
+    /// Check a Rust seed's integrity and permissions.
     Verify {
         #[arg(long)]
         seed: String,
@@ -318,7 +321,7 @@ enum RustAction {
         #[command(subcommand)]
         action: ForgeAction,
     },
-    /// Manage versioned, immutable trusted warm Cargo build seeds.
+    /// Manage immutable Cargo and Forge seeds.
     Seed {
         #[command(subcommand)]
         action: RustSeedAction,
@@ -559,7 +562,7 @@ struct EnvCreateArgs {
     /// Enable the mediated compiler cache (`rust-shell`, Cargo only).
     #[arg(long, default_value_t = false)]
     rust_compiler_cache: bool,
-    /// Optional trusted warm Cargo seed ID (`rseed_...`) to clone via copy-on-write.
+    /// Cargo seed or Forge store ID. Forge requires --trusted-dev-project.
     #[arg(long)]
     rust_warm_seed: Option<String>,
     /// Fallback or refuse mode when warm seed validation or CoW storage fails.
@@ -632,7 +635,12 @@ impl EnvCreateArgs {
                     return Err("--rust-compiler-cache requires --rust-backend cargo".to_string());
                 }
                 if self.rust_warm_seed.is_some() {
-                    return Err("--rust-warm-seed requires --rust-backend cargo".to_string());
+                    if matches!(self.rust_backend, Some(RustBackendArg::ForgeOrCargo)) {
+                        return Err("--rust-warm-seed requires --rust-backend cargo or forge".into());
+                    }
+                    if self.trusted_dev_project.is_none() {
+                        return Err("Forge store reuse requires --trusted-dev-project".into());
+                    }
                 }
                 Ok(())
             }
@@ -1764,6 +1772,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
         RustAction::Forge { action } => forge::run(action, json_output),
         RustAction::Seed { action } => match action {
             RustSeedAction::Build {
+                forge_store,
                 source,
                 project,
                 trust_boundary,
@@ -1796,6 +1805,12 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                 let dep_bundle_id =
                     RustDepBundleId::parse(dep_bundle).map_err(|e| e.to_string())?;
                 let pinned_image = PinnedImageRef::parse(image).map_err(|e| e.to_string())?;
+                let build = if forge_store {
+                    doctor::require_local_podman(&podman_bin)?;
+                    mitibox_runtime::rust_warm_seed::build_forge_store_seed
+                } else {
+                    build_rust_warm_seed
+                };
                 let image_id = resolve_local_image_id(&podman_bin, &pinned_image)?;
                 let image_tc = probe_rust_image_toolchain(&podman_bin, &image_id)
                     .map_err(|e| e.to_string())?;
@@ -1822,7 +1837,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                     writable_disk_mib,
                     ..ResourceProfile::default()
                 };
-                let built = build_rust_warm_seed(&BuildRustWarmSeedRequest {
+                let built = build(&BuildRustWarmSeedRequest {
                     state_dir,
                     base_source_dir: source,
                     project_id,
@@ -1880,7 +1895,7 @@ fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), S
                         serde_json::to_string_pretty(&seeds).map_err(|e| e.to_string())?
                     );
                 } else if seeds.is_empty() {
-                    println!("(no published warm Cargo seeds)");
+                    println!("(no published Rust seeds)");
                 } else {
                     for s in seeds {
                         println!(

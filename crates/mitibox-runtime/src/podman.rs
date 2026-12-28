@@ -2366,6 +2366,11 @@ impl RuntimeAdapter for PodmanRuntime {
                     ));
                 };
                 rust_cfg.validate()?;
+                if !rust_cfg.backend.is_cargo() && rust_cfg.warm_seed.is_some() && !trusted {
+                    return Err(ApiError::new(ErrorCode::Conflict,
+                        "Forge store reuse requires an approved trusted development project")
+                        .with_detail("reason", "trusted_project_required"));
+                }
                 if rust_cfg.compiler_cache.is_enabled() {
                     self.require_capability(Capability::RustCompilerCacheV1)?;
                 }
@@ -2531,6 +2536,29 @@ impl RuntimeAdapter for PodmanRuntime {
                         &archive_bytes,
                         lock_str,
                     )? {
+                        WarmSeedValidationOutcome::ForgeStore { store, manifest } => {
+                            checked.extract(&backing.join("project"))?;
+                            let filesystem = &self.preflight.cow_capabilities.filesystem_type;
+                            let result = crate::rust_forge::restore(
+                                &backing, &store, &manifest, ws_cfg.mode, filesystem, split.persistent_bytes(),
+                            );
+                            status.warm_seed = Some(match result {
+                                Ok(report) => {
+                                    rust_profile.cache_manager.touch_entry(
+                                        RustCacheStoreKind::WarmSeeds, ws_cfg.seed_id.as_str(),
+                                    );
+                                    report
+                                }
+                                Err(e) if e.code == ErrorCode::ResourceLimitExceeded
+                                    && ws_cfg.mode != RustWarmSeedMode::Require => {
+                                    fallback_warm_seed_report(
+                                        &ws_cfg.seed_id, ws_cfg.mode, filesystem,
+                                        "forge_store_too_large".into(), e.message,
+                                    )
+                                }
+                                Err(e) => return Err(e),
+                            });
+                        }
                         WarmSeedValidationOutcome::Compatible(verified_seed) => {
                             let (diff_stats, alloc_bytes, overlay_spec_file) = match verified_seed.cow_mechanism {
                                 CowMechanism::KernelOverlay => {
@@ -3026,6 +3054,11 @@ impl RuntimeAdapter for PodmanRuntime {
                         }
                     };
                     rust_cfg.validate().map_err(|e| StartContainerError::FailedCleanedUp(e.into()))?;
+                    if !rust_cfg.backend.is_cargo() && rust_cfg.warm_seed.is_some() && !trusted {
+                        return Err(StartContainerError::FailedCleanedUp(ApiError::new(
+                            ErrorCode::Conflict, "Forge store reuse requires an approved trusted development project",
+                        )));
+                    }
                     if !rust_cfg.backend.is_cargo() && marker.warm_seed_storage.is_some() {
                         return Err(StartContainerError::FailedCleanedUp(ApiError::new(
                             ErrorCode::Conflict, "Forge cannot use a Cargo warm seed",
@@ -3047,7 +3080,7 @@ impl RuntimeAdapter for PodmanRuntime {
                             {
                                 return Err(StartContainerError::FailedCleanedUp(e));
                             }
-                            if seed_manifest.project_id != rust_cfg.project_id
+                            if seed_manifest.forge.is_some() || seed_manifest.project_id != rust_cfg.project_id
                                 || seed_manifest.trust_boundary != rust_cfg.trust_boundary
                             {
                                 return Err(StartContainerError::FailedCleanedUp(
@@ -3090,8 +3123,14 @@ impl RuntimeAdapter for PodmanRuntime {
                                 lock_res,
                             )
                         } else {
+                            // A Forge copy is self-contained. Apply requested flags even on a
+                            // cold fallback; never remount or recopy the seed on resume.
+                            let flags = rust_cfg.warm_seed.as_ref()
+                                .filter(|_| !rust_cfg.backend.is_cargo())
+                                .and_then(|ws| ws.build_settings.as_ref())
+                                .and_then(|s| s.rustflags.clone());
                             (
-                                None,
+                                flags,
                                 BTreeMap::new(),
                                 None,
                                 read_file_nofollow(&backing_dir.join("project").join("Cargo.lock")),

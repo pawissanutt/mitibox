@@ -21,6 +21,8 @@ from private source trees, `<state_dir>/envs/`, `<state_dir>/snapshots/`, and `<
 | `compiler_cache` | `rust-cache/namespaces/<ns_id>` | `1` | Host-trusted producer writes only (`MediatorRole::TrustedProducer`); guests receive consumer-only `ro=true` socket access; every manifest and action authenticated by host-only `0400` HMAC-SHA256 key and artifact SHA-256. |
 | `warm_seeds` | `rust-warm-seeds/seeds/<rseed_...>` | `1` | Host-trusted clean build publication only (`trusted_origin && clean_environment && build_succeeded`); outer `0500`/`0400` immutable payload cloned privately via CoW (never writable hard links); full `tree_sha256` verified before clone/start. |
 
+[Forge unit seeds](rust-forge.md#prewarm-and-reuse-compiled-units) use the same `warm_seeds` budgets, leases, retained pins and cleanup modes. Unlike Cargo seeds, they contain no source tree or writable target. Each verified `payload/data/forge-store` is charged once to the shared budget, including the manifest in the entry total. Every environment gets a full private copy charged to its own disk quota. No blocks are credited as shared between copies, even on reflink-capable filesystems.
+
 Governance metadata lives in `<state_dir>/rust-cache-meta/` (`0700`, never exposed over the wire):
 - `governance.lock` (`0600`): exclusive `flock` serializing budget reservations, cleanup, reconciliation, and telemetry updates.
 - `store-versions.json` (`0600`): persisted `governance_schema_version` (`1`) and expected per-store schema versions.

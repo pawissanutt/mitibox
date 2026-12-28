@@ -1,11 +1,11 @@
-//! Versioned, immutable trusted warm Cargo build seeds and exact snapshot diff application.
+//! Immutable Cargo target and Forge unit seeds, and exact snapshot diff application.
 //!
 //! Security and correctness invariants:
 //! - Seeds are built ONLY on an explicitly trusted host path (`trusted_producer == true`) from a
 //!   pinned base snapshot inside a clean, single-use, offline (`--network=none`), resource-capped
 //!   rootless Podman container using a verified immutable dependency bundle.
 //! - No automatic task promotion, no secret-bearing homes (`backing/home` discarded), no unrelated
-//!   service state (`backing/data` must contain only `cargo-target`), no in-progress output
+//!   service state (publish only the selected payload), no in-progress output
 //!   (published via `0500`/`0400` atomic rename only after exit status 0 and post-build audit).
 //! - Unchanged workspace files are NOT touched when applying a snapshot diff, preserving exact
 //!   nanosecond `mtime` and avoiding overlay copy-up. Changed/added files have `mtime` guaranteed
@@ -14,6 +14,10 @@
 //!   reflink).
 //! - Host policy denial, untrusted seeds, and corrupt seeds always hard-fail even in
 //!   `FallbackToPrivate` mode.
+
+mod forge;
+#[cfg(test)]
+mod forge_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
@@ -27,7 +31,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mitibox_protocol::{
-    ApiError, CowMechanism, ErrorCode, ProjectId, ResourceProfile, RustCacheStoreKind,
+    ApiError, CowMechanism, ErrorCode, ProjectId, ResourceProfile, RustBuildBackend, RustCacheStoreKind,
     RustCompilerCacheMode, RustCompilerReuseReport, RustDepBundleId, RustEnvironmentConfig,
     RustWarmBuildSettings, RustWarmSeedId, RustWarmSeedMode, RustWarmSeedOutcome,
     RustWarmSeedReport, SnapshotDigest, SnapshotLimits, TrustBoundaryId,
@@ -93,6 +97,9 @@ pub struct SeedWorkspaceEntry {
 #[serde(deny_unknown_fields)]
 pub struct RustWarmSeedManifest {
     pub schema_version: u32,
+    /// Present only for private-copy Forge unit seeds, never for Cargo CoW targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Box<mitibox_protocol::RustBackendReport>>,
     pub seed_id: RustWarmSeedId,
     pub project_id: ProjectId,
     pub trust_boundary: TrustBoundaryId,
@@ -174,6 +181,7 @@ pub struct VerifiedWarmSeed {
 #[derive(Debug, Clone)]
 pub enum WarmSeedValidationOutcome {
     Compatible(Box<VerifiedWarmSeed>),
+    ForgeStore { store: PathBuf, manifest: Box<RustWarmSeedManifest> },
     Incompatible { reason: String, detail: String },
 }
 
@@ -315,9 +323,9 @@ fn hash_and_audit_seed_tree(
     let meta = fs::symlink_metadata(root).map_err(|e| {
         corrupt_seed_err(format!("warm seed {label} directory missing: {e}"))
     })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !meta.is_dir() || (label == forge::STORE && meta.mode() & 0o7777 != 0o500) {
         return Err(corrupt_seed_err(format!(
-            "warm seed {label} path is not a directory"
+            "warm seed {label} path is not a sealed directory"
         )));
     }
     let mut records: Vec<(String, u64, String)> = Vec::new();
@@ -409,6 +417,9 @@ fn walk_seed_tree(
         }
         let mode = meta.mode() & 0o0777;
         let ft = meta.file_type();
+        if label == forge::STORE && !(ft.is_dir() && mode == 0o500 || ft.is_file() && mode == 0o400) {
+            return Err(corrupt_seed_err("invalid Forge store entry or permissions"));
+        }
         if ft.is_dir() {
             records.push((format!("d:{rel_str}"), mode as u64, "dir".to_string()));
             if collect_workspace {
@@ -596,9 +607,22 @@ fn build_cargo_command_args(
 /// `req.policy` must authorize `(project_id, trust_boundary)`, and the build must succeed with
 /// exit code `0` inside a clean, single-use, offline rootless Podman container.
 pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustWarmSeed, ApiError> {
+    build_seed(req, false)
+}
+
+/// Prewarm only Forge units using the same trusted offline producer and cache reservations.
+pub fn build_forge_store_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustWarmSeed, ApiError> {
+    if !req.build_settings.build_env.is_empty() {
+        return Err(ApiError::new(ErrorCode::InvalidRequest,
+            "Forge store seeds do not support build environment overrides"));
+    }
+    build_seed(req, true)
+}
+
+fn build_seed(req: &BuildRustWarmSeedRequest, forge_store: bool) -> Result<BuiltRustWarmSeed, ApiError> {
     if !req.trusted_producer {
         return Err(untrusted_seed_err(
-            "warm Cargo seeds may only be created by an explicitly trusted producer outside the guest",
+            "Rust seeds may only be created by an explicitly trusted producer outside the guest",
         ));
     }
     req.policy.authorize(&req.project_id, &req.trust_boundary)?;
@@ -646,6 +670,15 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
 
     let canonical_settings = req.build_settings.canonicalized();
     let settings_sha256 = canonical_settings.canonical_sha256();
+    let (forge_backend, forge_dir, settings_key) = if forge_store {
+        let (report, tools) = crate::rust_forge::resolve(
+            &req.state_dir, RustBuildBackend::Forge, &tc_record,
+        )?;
+        let key = forge::settings_key(&settings_sha256, &report);
+        (Some(report), tools, key)
+    } else {
+        (None, None, settings_sha256.clone())
+    };
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -724,7 +757,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         &req.dep_bundle_id,
         req.image.digest(),
         &tc_record,
-        &settings_sha256,
+        &settings_key,
     );
     let final_seed_dir = seeds_dir.join(seed_id.as_str());
 
@@ -745,6 +778,9 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         });
     }
 
+    if let Some(dir) = &forge_dir {
+        crate::rust_forge::probe(&req.podman_bin, &resolved_image_id, dir)?;
+    }
     let quotafs_bin = locate_quotafs_bin(req.quotafs_bin.as_deref())?;
 
     // Bound ACTUAL in-progress warm-seed build output BEFORE creating `build_root` inside
@@ -902,7 +938,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         readonly_deps_dir: verified_deps.readonly_dir,
         dot_cargo_dir: verified_deps.dot_cargo_dir,
         toolchain: tc_record.toolchain.clone(),
-        forge_dir: None,
+        forge_dir,
         compiler_cache_sock_dir: None,
         build_rustflags: canonical_settings.rustflags.clone(),
         build_env: canonical_settings.build_env.clone(),
@@ -922,6 +958,12 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
             "mitibox.producer=warm_seed".to_string(),
         ],
     );
+    if forge_store {
+        // Record the producer's unit keys so a later --explain-misses can compare them.
+        create_args.splice(1..1, [
+            "--image-volume=ignore".into(), "-e".into(), "FORGE_EXPLAIN_MISSES=1".into(),
+        ]);
+    }
     let create_out = Command::new(&req.podman_bin)
         .args(&create_args)
         .stdin(Stdio::null())
@@ -1008,20 +1050,24 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         )
         .with_detail("reason", "seed_build_failed"));
     }
-    let build_report = parse_cargo_json_build_report(&String::from_utf8_lossy(&build_out.stdout));
+    let build_report = if forge_store {
+        forge::build_report(&build_out.stderr)?
+    } else {
+        parse_cargo_json_build_report(&String::from_utf8_lossy(&build_out.stdout))
+    };
 
     // Discard `backing/home` completely right after build teardown (never store secret-bearing or
     // mutable Cargo homes, and release its blocks before measuring hardlink expansion).
     if home_dir.exists() {
         let _ = remove_readonly_tree(&home_dir);
     }
-    // Verify `backing/data` contains ONLY `cargo-target` (no unrelated service state).
+    // Only the selected build payload may leave this staging tree.
     let data_entries: Vec<_> = fs::read_dir(&data_dir)
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("read data dir failed: {e}")))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("data dir entry error: {e}")))?;
     for entry in data_entries {
-        if entry.file_name() != TARGET_SUBDIR {
+        if entry.file_name() != TARGET_SUBDIR && !(forge_store && entry.file_name() == "forge") {
             return Err(corrupt_seed_err(format!(
                 "unexpected unrelated state '{}' in seed data directory; refusing to publish",
                 entry.file_name().to_string_lossy()
@@ -1029,32 +1075,18 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         }
     }
 
-    let target_dir = data_dir.join(TARGET_SUBDIR);
-    // Remove in-progress/lock marker files left by Cargo if present.
-    let cargo_lock_marker = target_dir.join(".cargo-lock");
-    if cargo_lock_marker.exists() {
-        let _ = fs::remove_file(&cargo_lock_marker);
+    let target = data_dir.join(TARGET_SUBDIR);
+    if !forge_store {
+        let _ = fs::remove_file(target.join(".cargo-lock"));
+        // Cargo links target/debug/<bin> to deps/<bin>-<hash>. Reserve expansion first.
+        break_internal_target_hardlinks_with_budget(
+            &target, &build_root, &store_mgr, &req.project_id, Some(&build_name), &mut pre_reservation,
+        )?;
     }
 
-    // Break legitimate Cargo-internal hardlinks (e.g. target/debug/deps/<bin>-<hash> <->
-    // target/debug/<bin>) while rejecting any external hardlink escaping `target_dir`, AND
-    // reserving the additional disk blocks required BEFORE copying any extra link!
-    break_internal_target_hardlinks_with_budget(
-        &target_dir,
-        &build_root,
-        &store_mgr,
-        &req.project_id,
-        Some(&build_name),
-        &mut pre_reservation,
-    )?;
-
     // Verify clean build did not mutate the pinned base workspace files.
-    let proj_audit = hash_and_audit_seed_tree(&project_dir, "project", true)?;
+    let mut proj_audit = hash_and_audit_seed_tree(&project_dir, "project", true)?;
     verify_workspace_matches_base(&validated_base, &base_archive, &proj_audit.workspace_entries)?;
-
-    let tgt_audit = hash_and_audit_seed_tree(&target_dir, "target", false)?;
-    let max_seed_mtime = proj_audit.max_mtime.max(tgt_audit.max_mtime);
-    let tree_sha256 = combine_seed_tree_digest(&proj_audit.digest, &tgt_audit.digest);
 
     // Stage immutable payload atomically inside the same parent directory.
     fs::DirBuilder::new()
@@ -1072,23 +1104,27 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         .create(&payload_data_dir)
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("payload/data mkdir failed: {e}")))?;
 
-    fs::rename(&project_dir, payload_dir.join(PROJECT_SUBDIR)).map_err(|e| {
-        ApiError::new(
-            ErrorCode::Internal,
-            format!("failed to move seed project payload: {e}"),
-        )
-    })?;
-    fs::rename(&target_dir, payload_data_dir.join(TARGET_SUBDIR)).map_err(|e| {
-        ApiError::new(
-            ErrorCode::Internal,
-            format!("failed to move seed target payload: {e}"),
-        )
-    })?;
+    let tgt_audit = if forge_store {
+        forge::config_only(&mut proj_audit);
+        forge::stage_store(&data_dir, &payload_data_dir)?
+    } else {
+        let audit = hash_and_audit_seed_tree(&target, "target", false)?;
+        fs::rename(&project_dir, payload_dir.join(PROJECT_SUBDIR)).map_err(|e| {
+            ApiError::new(ErrorCode::Internal, format!("failed to move seed project payload: {e}"))
+        })?;
+        fs::rename(&target, payload_data_dir.join(TARGET_SUBDIR)).map_err(|e| {
+            ApiError::new(ErrorCode::Internal, format!("failed to move seed target payload: {e}"))
+        })?;
+        audit
+    };
+    let max_seed_mtime = proj_audit.max_mtime.max(tgt_audit.max_mtime);
+    let tree_sha256 = combine_seed_tree_digest(&proj_audit.digest, &tgt_audit.digest);
 
-    // Measure actual disk allocation of the sealed payload (project + data/cargo-target).
+    // Measure the sealed payload independently of the disposable build.
     let alloc = measure_disk_allocation(&payload_dir)?;
 
     let manifest = RustWarmSeedManifest {
+        forge: forge_backend,
         schema_version: RUST_WARM_SEED_SCHEMA_VERSION,
         seed_id: seed_id.clone(),
         project_id: req.project_id.clone(),
@@ -1141,26 +1177,36 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
 
     // Reserve bounded global/store/project cache budget for the COMPLETE sealed seed BEFORE
     // writing `seed.manifest.json`!
-    let mut reservation = if final_seed_dir.exists() {
-        None
-    } else {
+    let _publish_lease = store_mgr.acquire_lease(
+        RustCacheStoreKind::WarmSeeds, seed_id.as_str(), LeaseHolderKind::ActiveWriter,
+        req.project_id.as_str(),
+    )?;
+    if final_seed_dir.exists() {
+        let (_, existing) = verify_rust_warm_seed_integrity(&req.state_dir, &seed_id)?;
+        store_mgr.touch_entry(RustCacheStoreKind::WarmSeeds, seed_id.as_str());
+        return Ok(BuiltRustWarmSeed {
+            manifest: existing, seed_dir: final_seed_dir, reused_existing: true, build_report,
+        });
+    }
+    let reserve = |bytes, operation| {
         match store_mgr.reserve_budget_excluding(
             RustCacheStoreKind::WarmSeeds,
             Some(&req.project_id),
-            projected_sealed_alloc,
-            "warm_seed_build",
+            bytes,
+            operation,
             &[],
             Some(&stage_name),
         ) {
-            Ok(r) => Some(r),
+            Ok(r) => Ok(r),
             Err(err) => {
                 if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled") {
                     store_mgr.record_budget_refusal("cache_budget_exceeded");
                 }
-                return Err(err);
+                Err(err)
             }
         }
     };
+    let mut reservation = reserve(projected_sealed_alloc, "warm_seed_build")?;
 
     write_file_atomic(&stage_root.join(SEED_MANIFEST_FILE), &manifest_bytes, 0o400)?;
 
@@ -1178,30 +1224,10 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
 
     // Verify actual on-disk sealed allocation fits inside our reservation; extend or refuse
     // before atomic publish if the filesystem allocated extra blocks.
-    if let Some(ref res) = reservation {
-        let actual_sealed_alloc = measure_disk_allocation(&stage_root)?.allocated_bytes;
-        if actual_sealed_alloc > res.reserved_bytes() {
-            drop(reservation.take());
-            match store_mgr.reserve_budget_excluding(
-                RustCacheStoreKind::WarmSeeds,
-                Some(&req.project_id),
-                actual_sealed_alloc,
-                "warm_seed_build_exact",
-                &[],
-                Some(&stage_name),
-            ) {
-                Ok(r) => {
-                    reservation = Some(r);
-                }
-                Err(err) => {
-                    if err.details.get("reason").map(String::as_str) != Some("cache_store_disabled")
-                    {
-                        store_mgr.record_budget_refusal("cache_budget_exceeded");
-                    }
-                    return Err(err);
-                }
-            }
-        }
+    let actual_sealed_alloc = measure_disk_allocation(&stage_root)?.allocated_bytes;
+    if actual_sealed_alloc > reservation.reserved_bytes() {
+        drop(reservation);
+        reservation = reserve(actual_sealed_alloc, "warm_seed_build_exact")?;
     }
 
     // Atomic publish via rename + parent fsync.
@@ -1226,9 +1252,7 @@ pub fn build_rust_warm_seed(req: &BuildRustWarmSeedRequest) -> Result<BuiltRustW
         let _ = dir.sync_all();
     }
     store_mgr.touch_entry(RustCacheStoreKind::WarmSeeds, seed_id.as_str());
-    if let Some(res) = reservation {
-        res.commit();
-    }
+    reservation.commit();
 
     Ok(BuiltRustWarmSeed {
         manifest,
@@ -1519,7 +1543,7 @@ pub fn inspect_rust_warm_seed(
     let seed_meta = fs::symlink_metadata(&seed_dir).map_err(|_| {
         ApiError::new(
             ErrorCode::NotFound,
-            format!("warm Cargo seed '{seed_id}' was not found"),
+            format!("Rust seed '{seed_id}' was not found"),
         )
         .with_detail("reason", "seed_not_found")
     })?;
@@ -1579,8 +1603,7 @@ pub fn list_rust_warm_seeds(state_dir: &Path) -> Result<Vec<RustWarmSeedManifest
     Ok(out)
 }
 
-/// Verify outer immutability, trust flags, absence of secrets/special files, and exact SHA-256
-/// hashes of both `payload/project` and `payload/data/cargo-target`.
+/// Verify trust flags, outer immutability and the complete Cargo or Forge payload.
 pub fn verify_rust_warm_seed_integrity(
     state_dir: &Path,
     seed_id: &RustWarmSeedId,
@@ -1603,8 +1626,7 @@ pub fn verify_rust_warm_seed_integrity(
     Ok((seed_dir, manifest))
 }
 
-/// Verify full payload integrity, immutability, directory layout, and `tree_sha256` of a warm
-/// Cargo seed against its parsed manifest without following symlinks.
+/// Verify the selected seed layout and tree digest without following symlinks.
 pub fn verify_warm_seed_payload_integrity(
     seed_dir: &Path,
     manifest: &RustWarmSeedManifest,
@@ -1619,12 +1641,13 @@ pub fn verify_warm_seed_payload_integrity(
         }
     }
 
+    let expected = if manifest.forge.is_some() { forge::STORE } else { TARGET_SUBDIR };
     let data_entries: Vec<_> = fs::read_dir(&payload_data_dir)
         .map_err(|e| format!("failed to inspect payload/data: {e}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("payload/data entry error: {e}"))?;
     for entry in data_entries {
-        if entry.file_name() != TARGET_SUBDIR {
+        if entry.file_name() != expected {
             return Err(format!(
                 "unexpected unrelated entry '{}' in warm seed payload/data",
                 entry.file_name().to_string_lossy()
@@ -1632,6 +1655,9 @@ pub fn verify_warm_seed_payload_integrity(
         }
     }
 
+    if let Some(backend) = &manifest.forge {
+        return forge::verify(&payload_data_dir, manifest, backend);
+    }
     let project_dir = payload_dir.join(PROJECT_SUBDIR);
     let target_dir = payload_data_dir.join(TARGET_SUBDIR);
     let proj_audit = hash_and_audit_seed_tree(&project_dir, "project", false)
@@ -1696,8 +1722,8 @@ fn is_toolchain_or_build_config_path(rel: &str) -> bool {
     )
 }
 
-/// Validate trust, host policy, integrity, compatibility, and CoW storage support for cloning a
-/// trusted warm Cargo seed into a new private environment.
+/// Validate a Cargo CoW seed or a private-copy Forge store. The caller must hold an
+/// active-clone lease across validation and materialization.
 ///
 /// Hard-refuses (`Err`) on policy denial, untrusted seeds, and corrupt seeds regardless of
 /// `FallbackToPrivate` vs `Require`. Returns `Ok(WarmSeedValidationOutcome::Incompatible { .. })`
@@ -1746,7 +1772,7 @@ pub fn verify_rust_warm_seed_for_clone(
     if fs::symlink_metadata(&seed_dir).is_err() {
         return Ok(WarmSeedValidationOutcome::Incompatible {
             reason: "seed_not_found".to_string(),
-            detail: format!("warm Cargo seed '{}' was not found", ws_cfg.seed_id),
+            detail: format!("Rust seed '{}' was not found", ws_cfg.seed_id),
         });
     }
 
@@ -1758,7 +1784,7 @@ pub fn verify_rust_warm_seed_for_clone(
     {
         return Err(ApiError::new(
             ErrorCode::Conflict,
-            "requested warm Cargo seed is not authorized for this project or trust boundary",
+            "requested Rust seed is not authorized for this project or trust boundary",
         )
         .with_detail("reason", "project_or_trust_boundary_denied"));
     }
@@ -1777,6 +1803,10 @@ pub fn verify_rust_warm_seed_for_clone(
     let (verified_seed_dir, verified_manifest) =
         verify_rust_warm_seed_integrity(state_dir, &ws_cfg.seed_id)?;
 
+    if rust_cfg.backend.is_cargo() != verified_manifest.forge.is_none() {
+        return Err(ApiError::new(ErrorCode::Conflict, "seed is for a different build backend")
+            .with_detail("reason", "seed_backend_mismatch"));
+    }
     if rust_cfg.dep_bundle_id.as_ref() != Some(&verified_manifest.dep_bundle_id) {
         return Ok(WarmSeedValidationOutcome::Incompatible {
             reason: "dep_bundle_mismatch".to_string(),
@@ -1814,7 +1844,7 @@ pub fn verify_rust_warm_seed_for_clone(
     if actual_lock_digest != verified_manifest.lockfile_sha256 {
         return Ok(WarmSeedValidationOutcome::Incompatible {
             reason: "lockfile_mismatch".to_string(),
-            detail: "Cargo.lock changed relative to warm Cargo seed".to_string(),
+            detail: "Cargo.lock changed relative to the Rust seed".to_string(),
         });
     }
 
@@ -1877,9 +1907,14 @@ pub fn verify_rust_warm_seed_for_clone(
     }
 
     // Reject snapshots that drop Cargo.toml or alter/add toolchain or Cargo config files.
+    let is_config = if verified_manifest.forge.is_some() {
+        forge::is_config
+    } else {
+        is_toolchain_or_build_config_path
+    };
     let mut seed_config_files: BTreeMap<&str, &SnapshotDigest> = BTreeMap::new();
     for entry in &verified_manifest.workspace_entries {
-        if is_toolchain_or_build_config_path(&entry.path) {
+        if is_config(&entry.path) {
             if let SeedWorkspaceEntryKind::File { ref sha256, .. } = entry.kind {
                 seed_config_files.insert(entry.path.as_str(), sha256);
             }
@@ -1891,7 +1926,7 @@ pub fn verify_rust_warm_seed_for_clone(
         if entry.path == "Cargo.toml" && matches!(entry.kind, SnapshotEntryKind::File { .. }) {
             has_cargo_toml = true;
         }
-        if is_toolchain_or_build_config_path(&entry.path) {
+        if is_config(&entry.path) {
             if let SnapshotEntryKind::File { size } = entry.kind {
                 let end = entry.data_offset + (size as usize);
                 req_config_files.insert(
@@ -1919,8 +1954,23 @@ pub fn verify_rust_warm_seed_for_clone(
     {
         return Ok(WarmSeedValidationOutcome::Incompatible {
             reason: "toolchain_or_build_config_changed".to_string(),
-            detail: "requested snapshot added, removed, or modified .cargo/config* or rust-toolchain*"
+            detail: "requested snapshot changed a checked Cargo manifest, config or toolchain file"
                 .to_string(),
+        });
+    }
+
+    if let Some(backend) = &verified_manifest.forge {
+        if rust_cfg.backend != RustBuildBackend::Forge || ws_cfg.require_cow_mechanism.is_some()
+            || backend.as_ref() != &crate::rust_forge::pinned_report()
+        {
+            return Ok(WarmSeedValidationOutcome::Incompatible {
+                reason: "forge_backend_mismatch".into(),
+                detail: "Forge store does not match the pinned backend or copy mode".into(),
+            });
+        }
+        return Ok(WarmSeedValidationOutcome::ForgeStore {
+            store: verified_seed_dir.join(PAYLOAD_SUBDIR).join(DATA_SUBDIR).join(forge::STORE),
+            manifest: Box::new(verified_manifest),
         });
     }
 
@@ -2534,7 +2584,7 @@ mod tests {
     use crate::snapshot::UstarBuilder;
 
     #[allow(clippy::too_many_arguments)]
-    fn make_synthetic_seed(
+    pub(super) fn make_synthetic_seed(
         state_dir: &Path,
         project_id: &str,
         boundary: &str,
@@ -2589,6 +2639,7 @@ mod tests {
         let max_mtime = proj_audit.max_mtime.max(tgt_audit.max_mtime);
         let alloc = measure_disk_allocation(&payload).unwrap();
         let manifest = RustWarmSeedManifest {
+            forge: None,
             schema_version: RUST_WARM_SEED_SCHEMA_VERSION,
             seed_id,
             project_id: proj_id,

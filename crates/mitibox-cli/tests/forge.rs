@@ -41,6 +41,27 @@ fn forge_commands_accept_shared_flags_and_reject_unpinned_images_without_a_daemo
 fn remote_podman_is_rejected_before_preparation_or_image_lookup() {
     let tmp = tempfile::tempdir().unwrap();
     let image = format!("localhost/rust@sha256:{}", "a".repeat(64));
+    let out = cli(tmp.path())
+        .env("CONTAINER_HOST", "unix:///absent.sock")
+        .args([
+            "rust",
+            "seed",
+            "build",
+            "--forge-store",
+            "--image",
+            &image,
+            "--source",
+            ".",
+            "--project",
+            "demo",
+            "--dep-bundle",
+            "rdep_0123456789abcdef",
+            "--podman-bin",
+            "/bin/false",
+        ])
+        .output()
+        .unwrap();
+    assert_error(out, "Remote mode is configured by CONTAINER_HOST");
     for action in ["prepare", "verify"] {
         let mut cmd = cli(tmp.path());
         cmd.env("CONTAINER_HOST", "unix:///absent.sock").args([
@@ -103,7 +124,11 @@ fn rust_backend_selection_is_checked_before_connecting() {
             ),
             (
                 &["--rust-warm-seed", "rseed_test"][..],
-                "--rust-warm-seed requires --rust-backend cargo",
+                if backend == "forge" {
+                    "Forge store reuse requires --trusted-dev-project"
+                } else {
+                    "--rust-warm-seed requires --rust-backend cargo or forge"
+                },
             ),
         ] {
             let output = rust_create()
@@ -120,6 +145,19 @@ fn rust_backend_selection_is_checked_before_connecting() {
             .unwrap();
         assert_error(output, "could not connect to MitiBox daemon");
     }
+
+    let output = rust_create()
+        .args([
+            "--rust-backend",
+            "forge",
+            "--trusted-dev-project",
+            "test-project",
+            "--rust-warm-seed",
+            "rseed_test",
+        ])
+        .output()
+        .unwrap();
+    assert_error(output, "could not connect to MitiBox daemon");
 
     for selection in [None, Some("cargo")] {
         let mut cmd = rust_create();

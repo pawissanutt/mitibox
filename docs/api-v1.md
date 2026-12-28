@@ -98,6 +98,8 @@ Capabilities are enumerated in `Capability`:
 
 For `rust_shell`, both creation methods accept `rust.backend`: `cargo` (default, omitted on serialization), `forge` (required), or `forge_or_cargo` (permit LLVM fallback at creation). Neither Forge option accepts a mediated compiler cache or a Cargo warm seed. The host chooses the files; the request cannot supply host paths.
 
+With `create_development_environment`, an approved project can pair `backend: "forge"` with `rust.warm_seed` naming a [Forge unit seed](rust-forge.md#prewarm-and-reuse-compiled-units). Use the existing seed ID, mode and build settings fields. `forge_or_cargo`, CoW requirements and build environment overrides are not valid for this combination. A successful `rust.warm_seed.outcome: "cloned"` with Forge reports a private store copy, no `cow_mechanism` and zero workspace diff counts. It does not count compiler hits. Creation and restart require the trusted project grant for this combination; revocation blocks restart rather than running this profile as standard.
+
 `EnvironmentDetail.rust.backend` records `requested`, `active`, image toolchain and target, version and digest pins for active Forge, `compatible`, `llvm_fallback` and `fallback_reason`. Plain Cargo does not check Forge. The report may be absent for older environments. Clients negotiating 1.0 or 1.1 receive neither the capability nor the report, including on replay, and cannot request Forge. See [provisioning and fallback rules](rust-forge.md).
 
 ### 3.4 Trusted development

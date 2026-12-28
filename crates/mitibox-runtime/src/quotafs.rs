@@ -2405,6 +2405,20 @@ impl QuotaFsServer {
         }
     }
 
+    fn reopen_file(path_fd: RawFd, flags: libc::c_int) -> Result<RawFd, i32> {
+        // Lookup pinned the guest inode with O_PATH | O_NOFOLLOW. Reject a symlink
+        // inode, but allow the kernel's own /proc link to that pinned file. Passing
+        // O_NOFOLLOW through here makes Forge reject even regular store manifests.
+        if !is_regular_mode(fstat_fd(path_fd)?.st_mode) {
+            return Err(libc::ELOOP);
+        }
+        let proc_path = open_proc_fd_path(path_fd);
+        // SAFETY: path_fd remains open throughout this synchronous operation. The caller
+        // sanitized the flags for an existing file, not a name-based create.
+        let fd = unsafe { libc::open(proc_path.as_ptr(), flags & !libc::O_NOFOLLOW) };
+        if fd < 0 { Err(last_errno()) } else { Ok(fd) }
+    }
+
     fn op_open(&mut self, unique: u64, nodeid: u64, body: &[u8]) {
         let req = match read_struct::<FuseOpenIn>(body) {
             Ok(r) => r,
@@ -2435,12 +2449,10 @@ impl QuotaFsServer {
                 return self.reply_err(unique, e);
             }
         }
-        let proc_path = open_proc_fd_path(path_fd);
-        // SAFETY: opening backing file through `/proc/self/fd/<path_fd>`.
-        let fd = unsafe { libc::open(proc_path.as_ptr(), flags) };
-        if fd < 0 {
-            return self.reply_err(unique, last_errno());
-        }
+        let fd = match Self::reopen_file(path_fd, flags) {
+            Ok(fd) => fd,
+            Err(e) => return self.reply_err(unique, e),
+        };
         let st = match fstat_fd(fd) {
             Ok(s) => s,
             Err(e) => {
@@ -2935,6 +2947,27 @@ pub fn path_is_safe_absolute(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nofollow_reopens_only_the_pinned_regular_file() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().join("manifest");
+        fs::write(&name, b"unit").unwrap();
+        let pin = || fs::File::options().read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&name).unwrap();
+        let regular = pin();
+        fs::remove_file(&name).unwrap();
+        symlink("other", &name).unwrap();
+        let flags = QuotaFsServer::sanitize_open_flags(libc::O_NOFOLLOW as u32);
+        let fd = QuotaFsServer::reopen_file(regular.as_raw_fd(), flags).unwrap();
+        // SAFETY: reopen_file returned a new, owned descriptor.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        assert_eq!(file.metadata().unwrap().len(), 4);
+        assert_eq!(QuotaFsServer::reopen_file(pin().as_raw_fd(), flags), Err(libc::ELOOP));
+        assert_ne!(flags & libc::O_NOFOLLOW, 0); // Name-based creates still need it.
+    }
 
     #[test]
     fn quota_tracker_enforces_exact_cap_short_writes_and_overwrites() {

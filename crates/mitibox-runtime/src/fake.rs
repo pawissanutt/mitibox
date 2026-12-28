@@ -1259,6 +1259,10 @@ impl RuntimeAdapter for FakeRuntime {
                         archive,
                         lockfile,
                     )? {
+                        WarmSeedValidationOutcome::ForgeStore { .. } => {
+                            return Err(ApiError::new(ErrorCode::RuntimeUnavailable,
+                                "Forge store copies require the Podman runtime"));
+                        }
                         WarmSeedValidationOutcome::Compatible(verified_seed) => {
                             let diff = WorkspaceDiffStats::default();
                             status.warm_seed = Some(cloned_warm_seed_report(

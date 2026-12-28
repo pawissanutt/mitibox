@@ -3,7 +3,14 @@
 mod files;
 mod guest;
 #[cfg(test)]
+mod live_store;
+mod store;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use store::copy_store;
+pub(crate) use store::{restore, seal_store};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -67,6 +74,24 @@ fn compatible(tc: &RustToolchainRecord) -> bool {
         && tc.target == TARGET
 }
 
+pub(crate) fn pinned_report() -> RustBackendReport {
+    RustBackendReport {
+        requested: RustBuildBackend::Forge,
+        active: RustBuildBackend::Forge,
+        toolchain: TOOLCHAIN.into(),
+        rustc_release: "1.100.1".into(),
+        rustc_commit_hash: COMMIT.into(),
+        cargo_version: CARGO.into(),
+        target: TARGET.into(),
+        forge_version: Some("0.2.4".into()),
+        forge_sha256: Some(FORGE_SHA256.into()),
+        backend_sha256: Some(BACKEND_SHA256.into()),
+        compatible: Some(true),
+        llvm_fallback: false,
+        fallback_reason: None,
+    }
+}
+
 pub(crate) fn resolve(
     state: &Path,
     requested: RustBuildBackend,
@@ -104,11 +129,7 @@ pub(crate) fn resolve(
     };
     match tools {
         Ok(dir) => {
-            report.active = RustBuildBackend::Forge;
-            report.forge_version = Some("0.2.4".into());
-            report.forge_sha256 = Some(FORGE_SHA256.into());
-            report.backend_sha256 = Some(BACKEND_SHA256.into());
-            report.compatible = Some(true);
+            *report = RustBackendReport { requested, ..pinned_report() };
             Ok((report, Some(dir)))
         }
         Err(err) => {

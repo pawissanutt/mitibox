@@ -583,14 +583,24 @@ impl RustEnvironmentConfig {
         if let Some(ref target) = self.target {
             validate_rust_ident_field("rust.target", target)?;
         }
-        if !self.backend.is_cargo() && (self.compiler_cache.is_enabled() || self.warm_seed.is_some()) {
+        if !self.backend.is_cargo() && self.compiler_cache.is_enabled() {
             return Err(ValidationError::OutOfBounds {
                 field: "rust.backend",
-                reason: "Forge cannot use the mediated rustc wrapper or a Cargo warm seed".into(),
+                reason: "Forge cannot use the mediated rustc wrapper".into(),
             });
         }
         if let Some(ref ws) = self.warm_seed {
             ws.validate()?;
+            if !self.backend.is_cargo()
+                && (self.backend != RustBuildBackend::Forge
+                    || ws.require_cow_mechanism.is_some()
+                    || ws.build_settings.as_ref().is_some_and(|s| !s.build_env.is_empty()))
+            {
+                return Err(ValidationError::OutOfBounds {
+                    field: "rust.warm_seed",
+                    reason: "Forge store reuse requires forge without CoW or build environment overrides".into(),
+                });
+            }
         }
         Ok(())
     }

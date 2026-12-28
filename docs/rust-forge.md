@@ -44,9 +44,46 @@ With Forge active, run `cargo build --offline --locked` normally. Only the seale
 
 `rust.backend` in the environment detail reports the requested and active backend, toolchain, target, Forge compatibility, hashes and fallback. `llvm_fallback` describes **environment selection**, not a trace of every compiler invocation. Forge is itself a rustc wrapper. Its strict setting rejects fallback for target code; upstream still uses LLVM for build scripts and the prebuilt standard library. An interactive shell can explicitly run other tools. See the upstream [CLI](https://github.com/0xtlt/forge/blob/v0.2.4/docs/cli.md) and [architecture](https://github.com/0xtlt/forge/blob/v0.2.4/docs/architecture.md).
 
+## Prewarm and reuse compiled units
+
+Use this only for snapshots you trust. The owner must approve the same project for [offline Rust](rust-offline-deps.md) and trusted development: start `mitiboxd` with `--rust-allow-project demo-app --rust-trust-boundary local-trusted --trusted-dev-project demo-app` alongside the image and state settings. Project names are owner-assigned labels, not proof of source origin.
+
+After preparing Forge and the dependency bundle, prewarm from a clean, locked checkout. `--forge-store` runs a single-use, quota-limited offline build, not a task's shell. Copy `manifest.seed_id` from its JSON into `SEED`. Use the same daemon state directory throughout.
+
+```sh
+mitibox rust seed build --forge-store --state-dir "$STATE" --image "$RUST_PINNED" \
+  --source "$BASE" --project demo-app --trust-boundary local-trusted \
+  --dep-bundle "$BUNDLE" --json
+
+# Repeat with another edited snapshot to get an independent environment.
+mitibox env create --profile rust-shell --snapshot "$SNAPSHOT" \
+  --project demo-app --trusted-dev-project demo-app --trust-boundary local-trusted \
+  --rust-bundle "$BUNDLE" --rust-backend forge --rust-warm-seed "$SEED" \
+  --rust-warm-seed-mode require
+mitibox env inspect "$ENV_ID" --json
+```
+
+Only the sealed Forge v2 units, blobs and key records are copied. The seed has no target, source tree, incremental packs, build logs or owner store. Each environment starts with its own empty target and a full writable copy under `/data/forge/store`. The daemon copies bytes into new files before mounting the private filesystem. Even if a task selects hardlinks instead of the default copy mode, those links can connect only its own files. Task writes never update the seed. Prewarm again from a trusted revision to add new results.
+
+A source edit can reuse unchanged units. MitiBox checks the project, trust boundary, bundle, lockfile, Cargo manifests, toolchain configuration, image, target, Forge and plugin pins and canonical build settings. If using non-default flags, features, profile or Cargo arguments, pass the corresponding `--rust-target` and `--rust-*` settings at creation and use the matching build command in the guest. `RUSTFLAGS` is applied at startup. Build environment overrides, `forge-or-cargo`, CoW requirements and the mediated compiler cache cannot be combined with a Forge store seed.
+
+`require` refuses a missing, disabled, incompatible or oversized seed. The default `fallback-to-private` starts cold in those cases and reports why in `rust.warm_seed.fallback_reason`. Bad integrity, wrong seed type and denied trust fail closed. Omit `--rust-warm-seed` to opt out, or disable both seed types with `mitiboxd --rust-disable-store warm-seeds`. Resume keeps the existing private files without copying again. Removing the trusted project grant blocks restart of environments created with this option.
+
+### Measure reuse and reclaim space
+
+- `rust.warm_seed.outcome=cloned` means the copy succeeded, **not** a compiler hit. Read the build's `forge:` line in the guest: `1 unit from the store …, 1 compiled` means one hit and one fresh compilation. Use `cargo build --offline --locked --explain-misses` for details and `cargo store status` for private store statistics. Target-fresh work need not invoke Forge at all. `build_report.hits` and `misses` in the prewarm JSON describe only that producer build; `reused_existing` means no new build was needed. MitiBox's mediated compiler counters remain separate.
+- `seed_allocated_bytes` and `clone_initial_allocated_bytes` in `rust.warm_seed` describe the sealed payload and the new private files. The shared [cache budgets](rust-cache-storage.md) charge the seed once, including its manifest. Each private copy consumes its own writable disk budget; leave space for the target too.
+- Cache status shows allocated, logical, pinned and reclaimable bytes. Active clones hold a lease. Running and retained environments pin the seed across daemon restarts until deletion. Delete only environments you no longer need. Preview targeted removal, then repeat without `--dry-run` to reclaim it. For corruption, use `--mode corrupt-and-incomplete` instead, then prewarm again. Never edit or remove store files by hand.
+
+```sh
+mitibox rust seed inspect --state-dir "$STATE" --seed "$SEED" --json
+mitibox cache status --store warm-seeds --project demo-app --json
+mitibox cache cleanup --store warm-seeds --project demo-app --mode targeted --entry "$SEED" --dry-run
+```
+
 ## Offline edit check
 
-Use a disposable Rust profile container. `TEST_CARGO_HOME` must be a private scratch Cargo home with the workspace's locked registry inputs staged offline, not a user home. The tmpfs mounts hide the image's normal `/mitibox` and `/data` directories for the test only.
+Use a disposable Rust profile container. `TEST_EXT4` must be an empty, writable scratch directory on ext4. `TEST_CARGO_HOME` must be a private scratch Cargo home with the workspace's locked registry inputs staged offline, not a user home. The tmpfs mounts hide the image's normal `/mitibox` and `/data` directories for the test only.
 
 ```sh
 podman run --rm --pull=never --network=none --cpus=2 --memory=4g --pids-limit=256 \
@@ -54,12 +91,12 @@ podman run --rm --pull=never --network=none --cpus=2 --memory=4g --pids-limit=25
   --security-opt=no-new-privileges --tmpfs /mitibox:rw,exec,mode=1777,size=128m \
   --tmpfs /data:rw,exec,mode=1777,size=256m \
   -v "$FORGE_BIN:/inputs/forge:ro" -v "$FORGE_BACKEND:/inputs/backend:ro" \
-  -v "$TEST_CARGO_HOME:/cache:rw" -v "$PWD:/work:ro" -w /work \
+  -v "$TEST_EXT4:/out:rw" -v "$TEST_CARGO_HOME:/cache:rw" -v "$PWD:/work:ro" -w /work \
   -e CARGO_HOME=/cache -e CARGO_TARGET_DIR=/tmp/tests "$RUST_PINNED" \
   cargo test --offline --locked -j2 -p mitibox-runtime --lib rust_forge \
   -- --include-ignored --test-threads=1 --nocapture
 ```
 
-This exercises staging, the guest launcher, a real source edit, compiler flag invalidation, output comparison with two fresh Cargo targets and rejection after plugin removal. It does not measure startup time or test the daemon's quota mounts.
+This checks staging, the guest launcher, flag invalidation, output comparison with fresh Cargo targets and rejection after plugin removal. On ext4 it also builds two divergent programs from a sealed unit seed, compares copy and hardlink inodes and forces writes to verify the first binary and seed stay unchanged. It does not measure startup time or test the daemon's quota mounts.
 
 For the daemon and quota-backed path, use a dedicated Linux runner with both local profile images, `mitibox-quotafs`, and a matching host Rust toolchain. On that runner only, set `MITIBOX_TEST_FORGE_BIN` and `MITIBOX_TEST_FORGE_PLUGIN` to the two release files and run `cargo test -p mitibox-runtime --test rust_podman_integration two_fresh_rust_envs -- --ignored --test-threads=1`. The test uses Forge for environment A and Cargo for B, builds with vendored registry and Git dependencies, edits each project and resumes A. Without the opt-in inputs it tests two Cargo environments.

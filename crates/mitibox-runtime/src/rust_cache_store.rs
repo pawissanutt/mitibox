@@ -286,7 +286,7 @@ pub fn store_trust_rule(store: RustCacheStoreKind) -> &'static str {
             "host-trusted producer writes only (MediatorRole::TrustedProducer); guests receive Consumer-only ro=true socket dir; every manifest and action authenticated by host-only 0400 HMAC-SHA256 key and artifact SHA-256"
         }
         RustCacheStoreKind::WarmSeeds => {
-            "host-trusted clean build publication only (trusted_origin && clean_environment && build_succeeded); outer 0500/0400 immutable payload cloned privately via CoW (never writable hard links); full tree_sha256 verified before clone/start"
+            "host-trusted clean build publication only (trusted_origin && clean_environment && build_succeeded); verify tree_sha256 before private Cargo CoW clone or Forge unit copy; never share writable hard links"
         }
     }
 }
@@ -312,6 +312,7 @@ pub fn store_invalidation_rules(store: RustCacheStoreKind) -> Vec<String> {
             "project_id, trust_boundary, or untrusted_origin/clean_environment/build_succeeded failure".to_string(),
             "base snapshot digest/revision, dep_bundle_id, Cargo.lock, image/toolchain, or build_settings mismatch".to_string(),
             "workspace dropped Cargo.toml or modified .cargo/config* or rust-toolchain*".to_string(),
+            "Forge binary, plugin or Cargo manifest change for Forge unit seeds".to_string(),
             "tampered payload, writable outer dir, forbidden secret/special file, or tree_sha256 mismatch".to_string(),
         ],
     }
@@ -320,7 +321,7 @@ pub fn store_invalidation_rules(store: RustCacheStoreKind) -> Vec<String> {
 /// Concise explanation of how shared blocks are charged on the backing filesystem without
 /// double-counting or hiding storage pressure.
 pub fn shared_block_accounting_summary(fs_type: &str) -> String {
-    match fs_type {
+    let mut summary = match fs_type {
         "ext4" => {
             "ext4 (overlayfs userxattr): logical bytes sum unique regular-file st_size; allocated bytes sum unique regular-file st_blocks*512 deduplicated by (st_dev, st_ino). Compiler cache content-addressed blobs are scanned once per namespace (never multiplied per action) including orphan blobs. Warm seed lowerdir blocks are charged once to the warm_seeds cache budget; clone copy-up deltas and whiteouts are charged separately to each environment's writable_disk_mib via overlay-aware mitibox-quotafs."
                 .to_string()
@@ -331,7 +332,9 @@ pub fn shared_block_accounting_summary(fs_type: &str) -> String {
         other => format!(
             "{other}: logical bytes sum unique regular-file st_size; allocated bytes sum unique regular-file st_blocks*512 deduplicated by (st_dev, st_ino). Compiler cache blobs are counted once per namespace including orphan blobs; warm seeds and dependency bundles are charged to their respective cache budgets while private environment writes are charged to writable_disk_mib."
         ),
-    }
+    };
+    summary.push_str(" Forge unit seeds count once under warm_seeds. Each full private copy counts against writable_disk_mib.");
+    summary
 }
 
 fn store_slug(store: RustCacheStoreKind) -> &'static str {
