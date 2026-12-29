@@ -175,6 +175,9 @@ class Fixture:
             (root / "bin/mitiboxd").write_text(
                 '#!/bin/sh\n/usr/bin/rmdir "$HOME/.local/share/containers/storage/libpod" || exit 96\nexit 97\n'
             )
+        if label == 'no-rust-command':
+            # Like an older build: its daemon starts, but its manager can't read the permission.
+            (root / "bin/mitibox").write_text("#!/bin/sh\nexit 1\n")
         shutil.copy2(REPO / "scripts/bundle/install.sh", root / "install.sh")
         for name in ("install", "doctor"):
             shutil.copy2(REPO / f"docs/{name}.md", root / f"{name.upper()}.md")

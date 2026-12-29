@@ -64,9 +64,12 @@ service connections disconnect; a stopped one stays stopped. If the daemon does 
 the previous permission. The permission is saved with the installation and applies at every start, including after an
 update. Allowing a project again moves the permission to the Rust image of the build installed then.
 
-Build scripts run in each environment, so allow only code you trust. Withdrawing a project deletes nothing, but its
-existing Rust environments cannot start until you allow it again. Withdrawing the last project turns Rust off.
-While a project is allowed, do not update to a build without `daemon rust`: it cannot read the saved permission.
+Rust environments made with a previous image may then not start again.
+
+Build scripts run in each environment, so allow only code you trust. Projects are known only by name. Withdrawing one
+deletes nothing, but its existing Rust environments cannot start again until you allow it again. One that is running may
+keep running until it stops. Withdrawing the last project turns Rust off. While a project is allowed, an update to a
+build without `daemon rust` is rolled back, because that build cannot read the saved permission.
 
 ### Update and recover
 

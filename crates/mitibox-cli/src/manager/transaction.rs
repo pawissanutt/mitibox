@@ -4,6 +4,9 @@ use super::probe::{Observation, State};
 use super::report::Report;
 use super::store::{Config, Pending, Release};
 use super::{Action, Result};
+use crate::doctor::probe::run_command_until;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 impl Operation {
     pub async fn apply(
@@ -93,6 +96,8 @@ impl Config {
         }
         let change = async {
             self.switch(b)?;
+            // Rollback expects a stopped daemon, so check this before starting one.
+            self.check_readable()?;
             let ready = self.start().await?;
             // Probe a stopped installation too, without changing the user's startup choice.
             let after = if was_running {
@@ -115,6 +120,30 @@ impl Config {
                 )),
             },
         }
+    }
+
+    /// A build without `daemon rust` can run its daemon but not read a saved permission, which
+    /// would leave the installation without a working manager. The build is approved by now.
+    fn check_readable(&self) -> Result<()> {
+        if self.rust.is_none() {
+            return Ok(());
+        }
+        let mut cmd = Command::new(self.root().join("bin/mitibox"));
+        cmd.args(["daemon", "status", "--json", "--prefix"])
+            .arg(&self.prefix);
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"MITIBOX_") {
+                cmd.env_remove(name);
+            }
+        }
+        let out = run_command_until(cmd, Instant::now() + Duration::from_secs(20))?;
+        if !out.status.success() {
+            return Err(
+                "This build cannot manage an installation that allows projects to use Rust. Withdraw them first"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn switch(&mut self, b: &Bundle) -> Result<()> {

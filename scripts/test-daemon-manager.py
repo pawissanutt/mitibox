@@ -209,6 +209,10 @@ def rust(f, verify):
     report(f, "rust", "--withdraw", "demo", outcome="unchanged", state="healthy")
     # Kept through the updates and the repair that follow.
     apply(f, "rust", "--allow", "demo", before="healthy", after="healthy")
+    older, _ = f.bundle("no-rust-command")
+    current = f.current.readlink()
+    apply(f, "update", "--bundle", older, before="healthy", after="healthy", outcome="rolled_back")
+    assert f.current.readlink() == current and capable(), "rollback lost the build or the permission"
     verify()
     print("ok: Rust permission: preview, rollback, allow, Forge, restart and withdraw")
 

@@ -162,7 +162,15 @@ impl Report {
                         "Of these, trusted and allowed Forge: {}",
                         names(&p.target_rust, true)
                     );
-                    println!("Rust environments of any other project cannot start.");
+                    println!("Rust environments of any other project cannot start again.");
+                    println!("One that is running now may keep running until it stops.");
+                    let image = |r: &Option<RustAccess>| r.as_ref().map(|r| r.image.clone());
+                    if p.rust.is_some()
+                        && p.target_rust.is_some()
+                        && image(&p.rust) != image(&p.target_rust)
+                    {
+                        println!("The Rust image changes. Rust environments made with the previous one may not start again.");
+                    }
                     println!("Build scripts run in each environment. Allow only code you trust.");
                 }
                 if p.disconnect_sessions {
