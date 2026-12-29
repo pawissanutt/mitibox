@@ -69,7 +69,7 @@ Rust environments made with a previous image may then not start again.
 Build scripts run in each environment, so allow only code you trust. Projects are known only by name. Withdrawing one
 deletes nothing, but its existing Rust environments cannot start again until you allow it again. One that is running may
 keep running until it stops. Withdrawing the last project turns Rust off. While a project is allowed, an update to a
-build without `daemon rust` is rolled back, because that build cannot read the saved permission.
+build without `daemon rust` is refused, because that build cannot read the saved permission.
 
 ### Update and recover
 

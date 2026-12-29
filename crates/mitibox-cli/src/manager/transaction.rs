@@ -75,6 +75,7 @@ impl Config {
         if Release::from(&fallback) != self.release {
             return Err("Repair the installed build before updating".into());
         }
+        self.check_readable(b)?;
         bundle::prepare_image(b)?;
         if !bundle::image_present(&fallback)? {
             return Err(
@@ -96,8 +97,6 @@ impl Config {
         }
         let change = async {
             self.switch(b)?;
-            // Rollback expects a stopped daemon, so check this before starting one.
-            self.check_readable()?;
             let ready = self.start().await?;
             // Probe a stopped installation too, without changing the user's startup choice.
             let after = if was_running {
@@ -123,12 +122,13 @@ impl Config {
     }
 
     /// A build without `daemon rust` can run its daemon but not read a saved permission, which
-    /// would leave the installation without a working manager. The build is approved by now.
-    fn check_readable(&self) -> Result<()> {
+    /// would leave the installation without a working manager. Ask it before anything changes; the
+    /// owner has approved this build by now.
+    fn check_readable(&self, b: &Bundle) -> Result<()> {
         if self.rust.is_none() {
             return Ok(());
         }
-        let mut cmd = Command::new(self.root().join("bin/mitibox"));
+        let mut cmd = Command::new(b.root.join("bin/mitibox"));
         cmd.args(["daemon", "status", "--json", "--prefix"])
             .arg(&self.prefix);
         for (name, _) in std::env::vars_os() {

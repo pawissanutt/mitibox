@@ -211,8 +211,9 @@ def rust(f, verify):
     apply(f, "rust", "--allow", "demo", before="healthy", after="healthy")
     older, _ = f.bundle("no-rust-command")
     current = f.current.readlink()
-    apply(f, "update", "--bundle", older, before="healthy", after="healthy", outcome="rolled_back")
-    assert f.current.readlink() == current and capable(), "rollback lost the build or the permission"
+    pid = report(f, "status", outcome="status", state="healthy")["pid"]
+    refused = apply(f, "update", "--bundle", older, before="healthy", after="healthy", outcome="error")
+    assert refused["pid"] == pid and f.current.readlink() == current, refused
     verify()
     print("ok: Rust permission: preview, rollback, allow, Forge, restart and withdraw")
 
