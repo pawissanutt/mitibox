@@ -162,6 +162,9 @@ impl Report {
                         "Of these, trusted and allowed Forge: {}",
                         names(&p.target_rust, true)
                     );
+                    for (project, bytes) in p.target_rust.iter().flat_map(|r| &r.cache_limits) {
+                        println!("Rust cache limit of {project}: {bytes} bytes");
+                    }
                     println!("Rust environments of any other project cannot start again.");
                     println!("One that is running now may keep running until it stops.");
                     let image = |r: &Option<RustAccess>| r.as_ref().map(|r| r.image.clone());

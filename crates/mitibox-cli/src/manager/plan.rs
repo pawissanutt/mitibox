@@ -115,8 +115,10 @@ impl Operation {
                 );
             }
         }
-        if args.action != Action::Rust && (args.allow.is_some() || args.withdraw.is_some()) {
-            return Err("--allow and --withdraw apply only to daemon rust".into());
+        if args.action != Action::Rust && rust::requested(args) {
+            return Err(
+                "--allow, --withdraw and the cache limits apply only to daemon rust".into(),
+            );
         }
         if args.action == Action::Status {
             report.plan = Some(plan);

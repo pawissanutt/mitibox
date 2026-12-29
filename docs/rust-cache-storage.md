@@ -89,7 +89,9 @@ low and real writers still reserve, evict or refuse under the policies below. A 
 can fail validation. If using fallback, check `cold` separately before relying on it.
 
 When only project or writable limits need changing, the report gives an optional minimum
-preset. To select it, add the reported `--rust-cache-project demo=BYTES` to the existing
+preset. For a daemon that `mitibox daemon` manages, use
+`mitibox daemon rust --cache-limit demo=BYTES`, and `--default-cache-limit demo` to undo it.
+Otherwise add the reported `--rust-cache-project demo=BYTES` to the existing
 `mitiboxd` startup arguments for that project and restart. Repeat for distinct project IDs.
 Pass the indicated `--writable-disk-mib` separately to that project's `rust seed build` and
 `env create` commands. Recheck with those quotas. To undo, restore the previous startup

@@ -194,6 +194,39 @@ def rust(f, verify):
     assert argv[argv.index(b"--rust-allow-project") + 1] == b"demo", argv
     assert b"--trusted-dev-project" not in argv, argv
     report(f, "rust", "--allow", "demo", outcome="unchanged", state="healthy")
+    # A cache limit belongs to an allowed project and reaches its daemon, and nothing else changes.
+    report(f, "rust", "--cache-limit", "other=9000000000", outcome="error", state="healthy")
+    raised = apply(f, "rust", "--cache-limit", "demo=9000000000", before="healthy", after="healthy")
+    assert raised["plan"]["target_rust"]["cache_limits"] == {"demo": 9000000000}, raised
+    assert access(raised) == (["demo"], []), raised
+    def limits():
+        # What offline builds go by, whether or not a daemon runs.
+        saved = json.loads(next(f.state.rglob("budgets.json")).read_text())
+        return saved.get("per_project_max_bytes") or {}
+
+    assert limits() == {"demo": 9000000000}
+    report(f, "rust", "--cache-limit", "demo=9000000000", outcome="unchanged", state="healthy")
+    # Unreadable limits refuse the change and leave the running daemon alone.
+    saved = next(f.state.rglob("budgets.json"))
+    good, pid = saved.read_text(), raised["pid"]
+    saved.write_text("{")
+    refused = apply(f, "rust", "--default-cache-limit", "demo", before="healthy", after="healthy", outcome="error")
+    assert refused["pid"] == pid, refused
+    saved.write_text(good)
+    undone = apply(f, "rust", "--default-cache-limit", "demo", before="healthy", after="healthy")
+    assert undone["plan"]["target_rust"]["cache_limits"] == {}, undone
+    assert limits() == {}
+    apply(f, "stop", before="healthy", after="stopped")
+    apply(f, "rust", "--cache-limit", "demo=9000000000", before="stopped", after="stopped")
+    assert limits() == {"demo": 9000000000}
+    apply(f, "rust", "--default-cache-limit", "demo", before="stopped", after="stopped")
+    assert limits() == {}
+    apply(f, "start", before="stopped", after="healthy")
+    # Withdrawing the last project turns Rust off, and its limit must not outlive that.
+    apply(f, "rust", "--cache-limit", "demo=9000000000", before="healthy", after="healthy")
+    apply(f, "rust", "--withdraw", "demo", before="healthy", after="healthy")
+    assert limits() == {}
+    apply(f, "rust", "--allow", "demo", before="healthy", after="healthy")
     # Forge is a further permission, and allowing another project keeps the first.
     both = apply(f, "rust", "--allow", "other", "--forge", before="healthy", after="healthy")
     assert access(both) == (["demo", "other"], ["other"]), both

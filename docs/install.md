@@ -59,6 +59,17 @@ mitibox daemon rust --allow demo-app --forge   # Cargo and Forge; also trusted d
 mitibox daemon rust --withdraw demo-app
 ```
 
+By default the Rust cache of each project may grow to 4 GiB. If `mitibox rust preflight` suggests a higher
+`project_max_bytes`, set it for that allowed project alone, and undo it the same way:
+
+```bash
+mitibox daemon rust --cache-limit demo-app=8589934592
+mitibox daemon rust --default-cache-limit demo-app
+```
+
+This deletes nothing and changes neither other projects nor the limit that all projects share. Withdrawing the project
+also drops its limit.
+
 As with setup, review the preview and repeat with `--approve HASH`. A running daemon restarts, so live shells and
 service connections disconnect; a stopped one stays stopped. If the daemon does not become ready, the manager restores
 the previous permission. The permission is saved with the installation and applies at every start, including after an
@@ -113,8 +124,9 @@ parse `detail` or `error` to decide whether to act.
   `downloads` is empty. `recover_update` marks a pending switch. On apply, `plan` is the reviewed plan; the
   top-level state describes the result.
 - `plan.rust` is the permission saved now and `plan.target_rust` the one after the plan: the pinned `image`, the
-  `projects` that may use Rust, and those of them that may use Forge (`forge_projects`). Null means Rust is off. A
-  build that omits `rust` has no `daemon rust` action.
+  `projects` that may use Rust, those of them that may use Forge (`forge_projects`), and their own
+  `cache_limits` in bytes. Null means Rust is off. A build that omits `rust` has no `daemon rust` action; one that
+  omits only `cache_limits` cannot change them.
 - For `preview` only, show the plan and obtain approval before repeating the same arguments with `--approve` and
   the opaque `approval` value. A changed plan needs a new preview. Never automatically approve a new hash.
 

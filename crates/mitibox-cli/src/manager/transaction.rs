@@ -139,7 +139,7 @@ impl Config {
         let out = run_command_until(cmd, Instant::now() + Duration::from_secs(20))?;
         if !out.status.success() {
             return Err(
-                "This build cannot manage an installation that allows projects to use Rust. Withdraw them first"
+                "This build cannot manage an installation that allows projects to use Rust or sets their cache limits. Withdraw them first"
                     .into(),
             );
         }

@@ -127,6 +127,7 @@ fn launcher_previews_and_recovery() {
             image: format!("localhost/mitibox-rust-shell@sha256:{}", "c".repeat(64)),
             projects: ["demo-app".into()].into(),
             forge_projects: ["demo-app".into()].into(),
+            cache_limits: [("demo-app".into(), 8 << 30)].into(),
         }),
         ..plan()
     });

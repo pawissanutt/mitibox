@@ -42,9 +42,12 @@
       ],
       "forge_projects": [
         "demo-app"
-      ]
+      ],
+      "cache_limits": {
+        "demo-app": 8589934592
+      }
     }
   },
-  "approval": "e18a73ad2f2b506c80c6afece9ae2826bce63e0c396adba0952c5fa04dea0e3d",
+  "approval": "95320184ddf38b6516fd477387a39e0a65e6ea0e22a15a7dd2d5e13e3a6f907f",
   "error": null
 }

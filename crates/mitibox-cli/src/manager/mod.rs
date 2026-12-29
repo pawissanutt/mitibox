@@ -84,6 +84,12 @@ pub struct Args {
     /// With `rust`: no longer let this project use Rust or Forge.
     #[arg(long, value_name = "PROJECT")]
     withdraw: Option<String>,
+    /// With `rust`: let the Rust cache of this allowed project grow to so many bytes.
+    #[arg(long, value_name = "PROJECT=BYTES", conflicts_with_all = ["allow", "withdraw"])]
+    cache_limit: Option<String>,
+    /// With `rust`: give this project the default cache limit again.
+    #[arg(long, value_name = "PROJECT", conflicts_with_all = ["allow", "withdraw", "cache_limit"])]
+    default_cache_limit: Option<String>,
     #[arg(long, hide = true)]
     id: Option<String>,
 }
