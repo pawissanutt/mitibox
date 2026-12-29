@@ -48,8 +48,15 @@ def fixture():
         producer = {"compiled_fresh": 50, "backend": "forge" if engine == "forge" else None}
         row.update(produce_us=500, verify_us=22, verification=dict(verification, verified=True),
                    result={"reused_existing": False, "manifest": seed, "build_report": producer})
+    stores = []
+    for kind, ids, size in (("dependencies", [BUNDLE], 512),
+                            ("warm_seeds", [s["seed_id"] for s in seeds.values()], 4096)):
+        entries = [dict(store=kind, entry_id=key, health="valid", project_id="kithyard-bench",
+                        allocated_bytes=size) for key in ids]
+        stores.append(dict(store=kind, entries=entries, enabled=True, entries_truncated=False,
+                           entry_count=len(ids), allocated_bytes=size * len(ids)))
     rows[4].update(scan_us=10, status={"limits": {"global_max_bytes": 32 << 30,
-                   "default_per_project_max_bytes": 32 << 30}, "total_allocated_bytes": 9000})
+                   "default_per_project_max_bytes": 32 << 30}, "total_allocated_bytes": 8704, "stores": stores})
     for index, row in enumerate(rows[5:-1]):
         engine = row["engine"]
         seed = seeds[engine]
@@ -68,14 +75,21 @@ def fixture():
                "timings": {"create_us": 110, "start_us": 51, "first_shell_us": 5, "start_validation_us": 11,
                            "quota_mount_us": 14, "snapshot_validation_us": 2}}
         version = "forge v0.2.4 (fixture)" if engine == "forge" else report.PINS["tools"]["cargo_version"]
+        env = f"env_{index:032x}"
+        variant = row["builds"][0]["variant"]
+        digest = "sha256:" + {"base": "b", "edit-a": "a", "edit-b": "c"}[variant] * 64
         row.update(dict.fromkeys(report.WALL, 200), deleted=True, quota_errors=0, guest_cargo_version=version,
                    forge_no_llvm_fallback="1" if engine == "forge" else None,
-                   inspect={"env_id": f"env_{index:032x}", "profile": "rust_shell", "state": {"state": "running"},
+                   snapshot=dict(snapshot_id=f"snap_{index:032x}", digest=digest),
+                   container=dict(id=f"{index:064x}", image_id=rows[0]["rust_image_id"], env_id=env,
+                                  run_id="native-fixture", generation="1"),
+                   inspect={"env_id": env, "profile": "rust_shell", "state": {"state": "running"},
+                            "snapshot_id": f"snap_{index:032x}", "snapshot_digest": digest,
                             "run_generation": 1, "rust": rust, "development": dev})
         for build in row["builds"]:
             digest = {"base": "0", "edit-a": "1", "edit-b": "2"}[build["variant"]]
             build.update(edit_us=1, compile_us=300, verify_us=80, exit_code=0, marker_verified=True,
-                         output_sha256=digest * 64, private_allocated_bytes=512, memory_max_events=3, oom_kill=0)
+                         output_sha256=digest * 64, private_allocated_bytes=512, memory_max_events=3, oom=0, oom_kill=0)
     rows[-1].update(aborted=False, daemon_stopped=True, environments_left=0, containers_left=0,
                     mounts_left=0, cleanup_us=50, vm_identity="vm-1", vm_destroyed=True)
     return [dict(row, run_id="native-fixture") for row in rows]
@@ -108,6 +122,12 @@ class EvidenceTests(unittest.TestCase):
         for path, value in [((2, "result", "manifest", "forge_target"), None),
                             ((2, "result", "build_report", "backend"), "cargo"), ((2, "verification", "verified"), False),
                             ((3, "result", "reused_existing"), True), ((4, "scan_us"), None),
+                            ((1, "bundle_allocated_bytes"), 99999), ((4, "status", "stores"), []),
+                            ((4, "status", "stores", 1, "entries", 0, "health"), "corrupt"),
+                            ((4, "status", "stores", 1, "entries", 1, "entry_id"), "rseed_" + "f" * 32),
+                            ((8, "container", "image_id"), "sha256:" + "b" * 64), ((9, "container", "generation"), "2"),
+                            ((8, "container", "run_id"), "other-run"), ((9, "container", "id"), "0" * 64),
+                            ((9, "inspect", "snapshot_id"), "snap_" + "f" * 32), ((9, "builds", 0, "oom"), 1),
                             ((9, "guest_cargo_version"), "cargo 1.100.1"), ((9, "forge_no_llvm_fallback"), "0"),
                             ((8, "import_us"), -1), ((8, "deleted"), False), ((8, "round"), True),
                             ((9, "inspect", "rust", "backend", "active"), "cargo"),
@@ -133,6 +153,11 @@ class EvidenceTests(unittest.TestCase):
                 code, result = check(rows)
                 self.assertEqual((code, result["status"]), (1, "failed"))
                 self.assertNotIn("trials", result)
+
+    def test_wrong_snapshot_even_when_import_and_inspect_agree(self):
+        rows = fixture()
+        rows[8]["inspect"]["snapshot_digest"] = rows[8]["snapshot"]["digest"] = BASE
+        self.assertEqual(check(rows)[0], 1)
 
     def test_seed_rejection_survives_aborted_cleanup(self):
         rows = fixture()

@@ -75,6 +75,47 @@ def producer(result, verification, engine, bundle):
     return seed
 
 
+def cache_status(cache, setup, seeds):
+    budget = LIMITS["cache_mib"] << 20
+    expect(cache["limits"], global_max_bytes=budget, default_per_project_max_bytes=budget)
+    wanted = {"dependencies": {setup["bundle_id"]: setup["bundle_allocated_bytes"]},
+              "warm_seeds": {s["seed_id"]: s["allocated_bytes"] for s in seeds.values()}}
+    total = 0
+    for store in cache["stores"]:
+        kind = store["store"]
+        size = number(store, "allocated_bytes")
+        total += size
+        if kind == "compiler_cache":
+            require(size == 0, "unexpected compiler cache data")
+            continue
+        entries = wanted.pop(kind)
+        expect(store, enabled=True, entries_truncated=False, entry_count=len(entries))
+        charged = 0
+        for entry in store["entries"]:
+            expect(entry, store=kind, health="valid", project_id=legacy.PROJECT_ID)
+            minimum = entries.pop(entry["entry_id"])
+            charged += number(entry, "allocated_bytes", minimum)
+        require(not entries and charged == size, f"inconsistent {kind} inventory")
+    require(not wanted and total <= budget, "missing store or cache over budget")
+    expect(cache, total_allocated_bytes=total)
+
+
+def trial_inputs(row, preflight, variant, snapshots):
+    snapshot = row["snapshot"]
+    snap_id = identifier(snapshot, "snapshot_id", r"snap_[0-9a-f]{16,64}")
+    digest = identifier(snapshot, "digest", r"sha256:[0-9a-f]{64}")
+    expect(row["inspect"], snapshot_id=snap_id, snapshot_digest=digest)
+    if row["mode"] == "reference":
+        require(digest not in snapshots.values(), "identical reference snapshots")
+        snapshots[variant] = digest
+    else:
+        require(digest == snapshots[variant], f"wrong {variant} snapshot")
+    container = row["container"]
+    expect(container, image_id=preflight["rust_image_id"], run_id=preflight["run_id"],
+           env_id=row["inspect"]["env_id"], generation="1")
+    return identifier(container, "id", r"[0-9a-f]{64}")
+
+
 def inspect(detail, engine, bundle, seed, cow):
     expect(detail, profile="rust_shell", run_generation=1)
     expect(detail["state"], state="running")

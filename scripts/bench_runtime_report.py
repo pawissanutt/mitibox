@@ -5,7 +5,9 @@ import json
 import secrets
 import sys
 
-from bench_runtime_checks import LIMITS, PINS, backend, expect, identifier, inspect, number, producer, require
+from bench_runtime_checks import (
+    PINS, backend, cache_status, expect, identifier, inspect, number, producer, require, trial_inputs,
+)
 from bench_runtime_inputs import preflight_template, validate_preflight
 
 
@@ -16,11 +18,12 @@ WALL = ("import_us", "create_us", "start_us", "shell_us", "teardown_us")
 
 def trial(round_no, mode, engine, variants):
     return {"event": "trial", "round": round_no, "mode": mode, "engine": engine, "inspect": None,
+            "snapshot": None, "container": dict.fromkeys(("id", "image_id", "env_id", "run_id", "generation")),
             **dict.fromkeys(WALL), "deleted": None, "quota_errors": None, "guest_cargo_version": None,
             "forge_no_llvm_fallback": None,
             "builds": [{"variant": v, "edit_us": None, "compile_us": None, "verify_us": None,
                         "exit_code": None, "marker_verified": None, "output_sha256": None,
-                        "private_allocated_bytes": None, "memory_max_events": None, "oom_kill": None}
+                        "private_allocated_bytes": None, "memory_max_events": None, "oom": None, "oom_kill": None}
                        for v in variants]}
 
 
@@ -49,7 +52,7 @@ def check_builds(row, expected, references):
     require(isinstance(builds, list) and len(builds) == len(expected), "incomplete build sequence")
     for build, template in zip(builds, expected):
         variant = template["variant"]
-        expect(build, variant=variant, exit_code=0, marker_verified=True, oom_kill=0)
+        expect(build, variant=variant, exit_code=0, marker_verified=True, oom=0, oom_kill=0)
         number(build, "memory_max_events")
         number(build, "edit_us", 0 if variant == "base" else 1)
         for key in ("compile_us", "verify_us", "private_allocated_bytes"):
@@ -74,14 +77,11 @@ def check_measurements(rows, plan):
         seeds[row["engine"]] = producer(row["result"], row["verification"], row["engine"], bundle)
     require(seeds["cargo"]["seed_id"] != seeds["forge"]["seed_id"], "reused seed ID across backends")
     expect(seeds["cargo"], base_snapshot_digest=seeds["forge"]["base_snapshot_digest"])
-    cache = rows[4]["status"]
     number(rows[4], "scan_us", 1)
-    budget = LIMITS["cache_mib"] << 20
-    expect(cache["limits"], global_max_bytes=budget, default_per_project_max_bytes=budget)
-    used = number(cache, "total_allocated_bytes", 1)
-    require(sum(s["allocated_bytes"] for s in seeds.values()) <= used <= budget, "inconsistent cache usage")
+    cache_status(rows[4]["status"], setup, seeds)
 
-    environments, references = set(), {}
+    environments, containers = set(), set()
+    references, snapshots = {}, {}
     for row, template in zip(rows[5:-1], plan[5:-1]):
         expect(row, deleted=True, quota_errors=0)
         if row["engine"] == "forge":
@@ -95,6 +95,9 @@ def check_measurements(rows, plan):
         env = inspect(row["inspect"], row["engine"], bundle, seed, rows[0]["cow_mechanism"])
         require(env not in environments, f"reused environment: {env}")
         environments.add(env)
+        cid = trial_inputs(row, rows[0], template["builds"][0]["variant"], snapshots)
+        require(cid not in containers, f"reused container: {cid}")
+        containers.add(cid)
         check_builds(row, template["builds"], references)
 
 

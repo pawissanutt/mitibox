@@ -61,8 +61,11 @@ profile=(--state-dir "$STATE" --image "$RUST" --podman-bin /usr/bin/podman)
    `cargo build --release --locked --offline --bins -j 4`. Use its `target/release` as `BIN`.
    Record checkout, build log and `sha256sum` of `mitibox`, `mitiboxd` and `mitibox-quotafs`.
    Check `"$TOOLS/cargo" -V`, `"$TOOLS/rustc" -vV`, `podman --remote=false info --format json`,
-   and `podman --remote=false image inspect "$NODE" "$RUST"`. Match both repo digests, record
-   both local IDs as `sha256:<64 lowercase hex>` (not manifest digests), and keep Podman/kernel versions.
+   and `podman --remote=false image inspect` for each pinned reference (`NODE` and `RUST`).
+   If digest lookup fails for a local OCI image, list `podman --remote=false images --format json`,
+   match the exact repository in `Repository` or `Names` and inspect candidates by full ID. Require
+   the exact reference in `RepoDigests` or matching manifest `Digest`. Never pull or trust a tag.
+   Normalize local image IDs to `sha256:<64 lowercase hex>` (prefix bare IDs); retain Podman/kernel versions.
 2. Require `podman unshare "$BIN/mitibox-quotafs" --probe --probe-dir "$R/probe"` to succeed.
    On that filesystem test a nonempty scratch file with `cp --reflink=always`, distinct inodes and
    an independent write. Otherwise require `podman unshare "$BIN/mitibox-quotafs" --probe-overlay
@@ -145,7 +148,8 @@ Append `setup` (including `rust prepare` wall time, bundle ID and allocated byte
 Use Forge first to leave more headroom for the next reservation. These are **target** producers,
 not `--forge-store`. Each adds JSON compiler diagnostics internally. For `result` use the seed
 build JSON minus the large inventory (`jq 'del(.manifest.workspace_entries)'`); keep originals.
-Put the corresponding `seed verify` JSON in `verification`. Confirm both seeds remain present. `cache.status` is the cache command's JSON; `scan_us` is outside trial timings.
+Put the corresponding `seed verify` JSON in `verification`. Confirm both seeds and the bundle are
+`valid` in the complete `cache status` JSON (`status`); `scan_us` is outside trial timings.
 
 ## Each reference and trial
 
@@ -173,7 +177,8 @@ if [[ $mode == cow ]]; then
          --rust-base-rev "$REV" --rust-base-digest "$digest" --rust-incremental on)
   for arg in "${argv[@]}"; do extra+=("--rust-cargo-arg=$arg"); done
 fi
-snap=$("${mb[@]}" snapshot import --from-dir "$DIR" | jq -er .snapshot.snapshot_id)
+imported=$("${mb[@]}" snapshot import --from-dir "$DIR" | jq -ec .snapshot)
+snap=$(jq -er .snapshot_id <<<"$imported")
 id=$("${mb[@]}" env create --snapshot "$snap" --profile rust-shell --project kithyard-bench \
   --trusted-dev-project kithyard-bench --rust-bundle "$BUNDLE" --rust-backend "$engine" \
   --rust-target "$TARGET" "${caps[@]}" "${extra[@]}" | jq -er .environment.env_id)
@@ -183,7 +188,9 @@ shid=$("${mb[@]}" shell open "$id" --detach | jq -er .shell_id)
 "${mb[@]}" shell close "$id" "$shid"
 ```
 
-Record import, create, start and shell-open wall times. Use the full inspection as `inspect`.
+Record import, create, start and shell-open wall times. Put `imported` in `snapshot` and the full
+inspection in `inspect`. The initial snapshot must match the clean reference digest for that variant;
+use identical file and directory modes for each copy. Retained rows start from base, CoW and cold from A.
 `development.timings.first_shell_us` measures PTY spawn, not prompt readiness. Snapshot validation
 and seed `restore_us` are within creation; start validation and quota mount are within start. Don't
 add nested times again. A `cloned` hit proves private storage reuse, not compiler hits. Require the
@@ -192,13 +199,15 @@ an `abort` row with `run_id`, `event: "abort"`, `stage`, `seed_id` and the actua
 
 Resolve one running full container ID with `podman ps --no-trunc -q` filtered by both labels
 `mitibox.bench_run_id=$MITIBOX_BENCH_RUN_ID` and `mitibox.env_id=$id`. Recheck both labels,
-generation 1 and image ID via inspect. Before each build check the guest `cargo --version` and
+generation 1 and image ID via inspect. In `container`, record the full bare `id`, normalized `image_id`
+and the values of `mitibox.env_id`, `mitibox.bench_run_id` and `mitibox.generation` as `env_id`,
+`run_id` and `generation` (strings). Before each build check the guest `cargo --version` and
 `command -v cargo`: Forge must use `/mitibox/rust/forge/cargo` with `FORGE_NO_LLVM_FALLBACK=1`;
 plain Cargo must be the pinned tool. Record the first version line as `guest_cargo_version` and
 `forge_no_llvm_fallback` as the guest variable's string value (null for Cargo). Keep compiler stderr
 and fresh Cargo timings. Time only
 `podman exec -e CARGO_INCREMENTAL=1 "$cid" cargo "${argv[@]}"` as `compile_us`. Record cgroup
-`memory.events` deltas (`max`, `oom_kill`) per build. Fail on nonzero exit, OOM, quota error,
+`memory.events` deltas (`max` as `memory_max_events`, `oom`, `oom_kill`) per build. Fail on nonzero exit, OOM, quota error,
 backend mismatch or target-code fallback. Build scripts and the prebuilt standard library can use LLVM.
 
 For each build, run `/data/cargo-target/debug/kithyard --help`, then `--version`, then
