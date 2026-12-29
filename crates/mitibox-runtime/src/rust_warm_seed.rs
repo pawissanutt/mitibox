@@ -723,6 +723,8 @@ fn build_seed(req: &BuildRustWarmSeedRequest, kind: SeedKind) -> Result<BuiltRus
         .as_nanos();
     let pid = std::process::id();
 
+    // Protect the base continuously, including the gap between build teardown and publication.
+    let _publish_guard = crate::retention::seed_publish_guard(&req.state_dir)?;
     // Sanitize and pack the base workspace in a private temporary directory OUTSIDE `seeds_dir`
     // so we can derive `seed_id`, verify dependencies, and reuse an existing published seed
     // BEFORE consuming shared cache space or requesting build-quota eviction!
@@ -1250,8 +1252,6 @@ fn build_seed(req: &BuildRustWarmSeedRequest, kind: SeedKind) -> Result<BuiltRus
         reservation = reserve(actual_sealed_alloc, "warm_seed_build_exact")?;
     }
 
-    // Serialize publication with the snapshot dependency scan and unlink.
-    let _publish_guard = crate::retention::seed_publish_guard(&req.state_dir)?;
     if let Err(e) = fs::rename(&stage_root, &final_seed_dir) {
         if final_seed_dir.exists() {
             let (_, existing_manifest) =

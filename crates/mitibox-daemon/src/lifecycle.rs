@@ -70,6 +70,7 @@ struct InFlightEntry {
 
 struct DaemonCore {
     store: DaemonStateStore,
+    save_failed: bool,
     persisted: PersistedState,
     journal: OperationJournal,
     capacity: CapacityLedger,
@@ -80,10 +81,17 @@ struct DaemonCore {
 
 impl DaemonCore {
     fn save(&mut self) -> Result<(), ApiError> {
-        self.persisted.operations = self.journal.to_persisted();
-        self.store
-            .save(&self.persisted)
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("failed to persist daemon state: {e}")))
+        self.persisted.set_journal(self.journal.to_persisted());
+        let result = self.store.save(&self.persisted);
+        self.save_failed = result.is_err();
+        result.map_err(|e| ApiError::new(ErrorCode::Internal, format!("failed to persist daemon state: {e}")))
+    }
+
+    fn ensure_durable(&mut self) -> Result<(), ApiError> {
+        if self.save_failed {
+            self.save()?;
+        }
+        Ok(())
     }
 
     fn record_and_save(
@@ -211,7 +219,7 @@ impl LifecycleManager {
             }
         }
         let instance_id = persisted.instance_id.clone();
-        let journal = OperationJournal::from_persisted(max_journal_entries, persisted.operations.clone());
+        let journal = OperationJournal::from_persisted(max_journal_entries, persisted.journal_entries());
         let capacity = CapacityLedger::new(host_capacity);
         Ok(Self {
             daemon_version,
@@ -223,6 +231,7 @@ impl LifecycleManager {
             snapshot_gate: snapshots::SnapshotGate::default(),
             core: Mutex::new(DaemonCore {
                 store,
+                save_failed: false,
                 persisted,
                 journal,
                 capacity,

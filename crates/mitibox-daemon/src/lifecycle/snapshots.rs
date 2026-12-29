@@ -40,7 +40,11 @@ impl LifecycleManager {
         }
         let id = req.operation_id.clone();
         let ticket = match self.begin_operation(&id, &fingerprint).await? {
-            BeginOp::Completed(r) => return Ok(r),
+            BeginOp::Completed(r) => {
+                // An earlier unlink can succeed even if its receipt could not be saved.
+                self.core.lock().await.ensure_durable()?;
+                return Ok(r);
+            }
             BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
             BeginOp::Proceed(t) => t,
         };
@@ -67,7 +71,7 @@ impl LifecycleManager {
             let mut core = self.core.lock().await;
             if operation.is_some() {
                 // Fail closed if a preceding environment deletion could not be made durable.
-                core.save()?;
+                core.ensure_durable()?;
             }
             let state = &core.persisted;
             let mut pins = SnapshotPins {

@@ -108,7 +108,7 @@ fn print_cleanup(response: &SnapshotCleanupResponse) {
             println!("replayed:     yes (result of the original run; nothing more was deleted)");
         }
         print_ids("deleted", &response.deleted);
-        println!("freed:        {} B", response.freed_bytes);
+        println!("removed:      {} B of snapshot storage", response.freed_bytes);
     }
     println!("protected:    {}", response.protected.len());
     for item in &response.protected {

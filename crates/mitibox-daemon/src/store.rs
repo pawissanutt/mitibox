@@ -205,11 +205,35 @@ pub struct PersistedState {
     pub owner_uid: u32,
     pub environments: BTreeMap<EnvironmentId, PersistedEnvRecord>,
     pub operations: Vec<PersistedOperationRecord>,
+    // Older daemons deserialize the operations array with a closed response enum.
+    // Keep new receipts outside it, preserving their positions in the same FIFO.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_receipts: Vec<(usize, PersistedOperationRecord)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub snapshot_projects: BTreeMap<SnapshotDigest, BTreeSet<mitibox_protocol::ProjectId>>,
 }
 
 impl PersistedState {
+    pub(crate) fn journal_entries(&self) -> Vec<PersistedOperationRecord> {
+        let mut entries = self.operations.clone();
+        for (position, receipt) in &self.snapshot_receipts {
+            entries.insert((*position).min(entries.len()), receipt.clone());
+        }
+        entries
+    }
+
+    pub(crate) fn set_journal(&mut self, entries: Vec<PersistedOperationRecord>) {
+        self.operations.clear();
+        self.snapshot_receipts.clear();
+        for (position, entry) in entries.into_iter().enumerate() {
+            if matches!(entry.response, mitibox_protocol::Response::SnapshotCleanup(_)) {
+                self.snapshot_receipts.push((position, entry));
+            } else {
+                self.operations.push(entry);
+            }
+        }
+    }
+
     pub fn new_fresh(owner_uid: u32) -> Self {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
@@ -217,6 +241,7 @@ impl PersistedState {
             owner_uid,
             environments: BTreeMap::new(),
             operations: Vec::new(),
+            snapshot_receipts: Vec::new(),
             snapshot_projects: BTreeMap::new(),
         }
     }

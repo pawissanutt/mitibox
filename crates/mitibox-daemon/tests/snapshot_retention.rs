@@ -93,7 +93,7 @@ async fn shared_snapshot_survives_restarts_and_stale_previews_never_expand_or_sh
     let daemon = MitiBoxDaemon::start(cfg.clone(), rt.clone()).await.unwrap();
     let mut c = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
     let partial = c.snapshot_cleanup(request(&[&a, &b], None)).await.unwrap();
-    assert_eq!(partial.candidates, [b.clone()]);
+    assert_eq!(partial.candidates, std::slice::from_ref(&b));
     assert_eq!(partial.protected[0].environments[0].env_id, second);
     c.delete_environment(op("delete-second"), second.clone(), second, None)
         .await
@@ -105,7 +105,7 @@ async fn shared_snapshot_survives_restarts_and_stale_previews_never_expand_or_sh
     let final_preview = c.snapshot_cleanup(request(&[&a], None)).await.unwrap();
     let apply = request(&[&a], final_preview.confirmation);
     let result = c.snapshot_cleanup(apply.clone()).await.unwrap();
-    assert_eq!(result.deleted, [a.clone()]);
+    assert_eq!(result.deleted, std::slice::from_ref(&a));
     drop(c);
     daemon.shutdown().await;
     let daemon = MitiBoxDaemon::start(cfg.clone(), rt.clone()).await.unwrap();
@@ -133,6 +133,48 @@ async fn shared_snapshot_survives_restarts_and_stale_previews_never_expand_or_sh
     assert!(blocked.protected[0]
         .protected_reasons
         .contains(&SnapshotProtection::UncertainOwnership));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_receipt_write_must_recover_before_successful_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = DaemonConfig::new(tmp.path().join("private/d.sock"));
+    let state = tmp.path().join("state");
+    cfg.state_dir = Some(state.clone());
+    let rt = Arc::new(FakeRuntime::default_fake());
+    let daemon = MitiBoxDaemon::start(cfg.clone(), rt.clone()).await.unwrap();
+    let mut c = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let id = import(&mut c, "import", b"source").await;
+    let token = c
+        .snapshot_cleanup(request(&[&id], None))
+        .await
+        .unwrap()
+        .confirmation;
+    let apply = request(&[&id], token);
+    // Make the next save fail without filling the filesystem. The clean state
+    // does not need another full write before reclaiming storage.
+    let dir = state.join("daemon");
+    let moved = state.join("moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    for _ in 0..2 {
+        let failed = c.snapshot_cleanup(apply.clone()).await;
+        assert!(matches!(failed, Err(ClientError::Api(e)) if e.code == ErrorCode::Internal));
+        assert!(c.list_snapshots().await.unwrap().snapshots.is_empty());
+    }
+    std::fs::rename(moved, &dir).unwrap();
+    assert!(c.snapshot_cleanup(apply.clone()).await.unwrap().replayed);
+    // A schema-1 reader that knows no cleanup response can still load the old journal.
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["operations"], serde_json::json!([]));
+    assert_eq!(json["snapshot_receipts"].as_array().unwrap().len(), 1);
+    drop(c);
+    daemon.shutdown().await;
+    let daemon = MitiBoxDaemon::start(cfg, rt).await.unwrap();
+    let mut c = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    assert!(c.snapshot_cleanup(apply).await.unwrap().replayed);
     daemon.shutdown().await;
 }
 

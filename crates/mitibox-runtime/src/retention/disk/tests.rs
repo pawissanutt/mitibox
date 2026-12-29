@@ -72,10 +72,10 @@ fn counts_only_the_confirmed_pairs_allocated_blocks_and_rejects_replacements() {
         .map(|suffix| fs::metadata(store.path(&id, suffix)).unwrap().blocks() * 512)
         .sum();
     let preview = cleanup(&store, &id, None).unwrap();
-    assert_eq!(preview.candidates, [id.clone()]);
+    assert_eq!(preview.candidates, std::slice::from_ref(&id));
     assert_eq!(preview.freed_bytes, 0);
     let result = cleanup(&store, &id, preview.confirmation.clone()).unwrap();
-    assert_eq!(result.deleted, [id.clone()]);
+    assert_eq!(result.deleted, std::slice::from_ref(&id));
     assert_eq!(result.freed_bytes, expected);
     assert_eq!(store.ids().unwrap(), BTreeSet::from([other.clone()]));
     store.published(&other).unwrap();
@@ -126,9 +126,13 @@ fn seed_publication_is_serialized_and_protects_only_its_base() {
     use mitibox_protocol::{RustDepBundleId, RustWarmBuildSettings};
     let (temp, store) = setup();
     let other = publish(&store, b"different project");
+    let token = cleanup(&store, &other, None).unwrap().confirmation.unwrap();
+    drop(store); // Each daemon request closes its directory lock on return.
     let guard = crate::retention::seed_publish_guard(temp.path()).unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    // Even after the build workspace disappears, the unpublished base stays pinned.
     assert_eq!(
-        cleanup(&store, &other, None).unwrap_err().code,
+        cleanup(&store, &other, Some(token)).unwrap_err().code,
         ErrorCode::Conflict
     );
     let tc = crate::RustToolchainRecord {
@@ -149,8 +153,12 @@ fn seed_publication_is_serialized_and_protects_only_its_base() {
         true,
         None,
     );
-    drop(guard);
     let id = publish_bytes(&store, bytes);
+    assert_eq!(
+        cleanup(&store, &id, None).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    drop(guard);
     let protected = cleanup(&store, &id, None).unwrap().protected.remove(0);
     assert_eq!(protected.seed_ids, [seed.seed_id]);
     assert_eq!(protected.project_ids, [seed.project_id]);
