@@ -83,6 +83,7 @@ mod tests {
                 image: "local".into(),
             },
             pending: None,
+            rust: None,
         };
         c.save().unwrap();
         let read = || Config::read(&prefix).unwrap().unwrap();

@@ -48,6 +48,26 @@ At setup you can choose an empty private `--state-dir DIR` and `--socket PATH` i
 `$XDG_DATA_HOME/mitibox` (otherwise `~/.local/share/mitibox`) and `$XDG_RUNTIME_DIR/mitibox/mitiboxd.sock`.
 The manager remembers both paths. For ordinary CLI commands on a custom socket, set `MITIBOX_SOCKET`.
 
+### Allow a project to use Rust
+
+The daemon starts with Rust off. To let one project use the rust-shell image that the installed build names, first load
+that exact image into rootless Podman, then allow the project:
+
+```bash
+mitibox daemon rust --allow demo-app           # Cargo
+mitibox daemon rust --allow demo-app --forge   # Cargo and Forge; also trusted development
+mitibox daemon rust --withdraw demo-app
+```
+
+As with setup, review the preview and repeat with `--approve HASH`. A running daemon restarts, so live shells and
+service connections disconnect; a stopped one stays stopped. If the daemon does not become ready, the manager restores
+the previous permission. The permission is saved with the installation and applies at every start, including after an
+update. Allowing a project again moves the permission to the Rust image of the build installed then.
+
+Build scripts run in each environment, so allow only code you trust. Withdrawing a project deletes nothing, but its
+existing Rust environments cannot start until you allow it again. Withdrawing the last project turns Rust off.
+While a project is allowed, do not update to a build without `daemon rust`: it cannot read the saved permission.
+
 ### Update and recover
 
 ```bash
@@ -79,9 +99,9 @@ Add `--json` to any `daemon` action. After argument parsing the CLI prints one r
 Examples are in `fixtures/daemon/v1/` in the source repository. Ignore extra fields; reject an unknown schema. Do not
 parse `detail` or `error` to decide whether to act.
 
-- `action` is `setup`, `start`, `stop`, `restart`, `status`, `update` or `repair`.
+- `action` is `setup`, `start`, `stop`, `restart`, `status`, `update`, `repair` or `rust`.
 - `outcome` is `status`, `unchanged`, `preview` or `applied` on exit 0. On exit 1 it is `rolled_back` (the update
-  failed but recovery succeeded) or `error`. Argument errors use exit 2 and ordinary CLI help.
+  or Rust change failed but recovery succeeded) or `error`. Argument errors use exit 2 and ordinary CLI help.
 - `state` is `stopped`, `starting`, `healthy`, `incompatible`, `external` or `conflict`. Only `healthy` denotes a
   ready daemon owned by this installation. Do not control an external or conflicting daemon. `pid` and
   `running_environments` are nullable. `runtime_ready` is true only after a successful readiness response.
@@ -89,6 +109,9 @@ parse `detail` or `error` to decide whether to act.
   builds (including manifest and image digests), any archive to load if missing, and the effects on sessions.
   `downloads` is empty. `recover_update` marks a pending switch. On apply, `plan` is the reviewed plan; the
   top-level state describes the result.
+- `plan.rust` is the permission saved now and `plan.target_rust` the one after the plan: the pinned `image`, the
+  `projects` that may use Rust, and those of them that may use Forge (`forge_projects`). Null means Rust is off. A
+  build that omits `rust` has no `daemon rust` action.
 - For `preview` only, show the plan and obtain approval before repeating the same arguments with `--approve` and
   the opaque `approval` value. A changed plan needs a new preview. Never automatically approve a new hash.
 

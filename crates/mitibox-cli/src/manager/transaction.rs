@@ -16,6 +16,9 @@ impl Operation {
         if cfg.pending.is_some() {
             return cfg.restore(Some(before)).await;
         }
+        if action == Action::Rust {
+            return cfg.change_rust(self.rust.take(), before, report).await;
+        }
         if action == Action::Stop {
             return cfg.stop(before).await;
         }

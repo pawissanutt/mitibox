@@ -5,12 +5,14 @@ use super::bundle::{self, Bundle};
 use super::probe::{observe, Observation, State};
 use super::report::{Plan, Report};
 use super::store::{lib, Config, Release};
-use super::{systemd, Action, Args, Mode, Result};
+use super::{rust, systemd, Action, Args, Mode, Result};
 
 pub struct Operation {
     pub config: Config,
     pub bundle: Option<Bundle>,
     pub fresh: bool,
+    /// The permission that `daemon rust` puts in place.
+    pub rust: Option<rust::RustAccess>,
 }
 
 fn source(args: &Args, installed: Option<&Config>) -> Result<Option<Bundle>> {
@@ -100,6 +102,8 @@ impl Operation {
             stop: false,
             disconnect_sessions: false,
             recover_update: installed.is_some_and(|c| c.pending.is_some()),
+            rust: installed.and_then(|c| c.rust.clone()),
+            target_rust: installed.and_then(|c| c.rust.clone()),
         };
         if plan.unit.is_some() {
             plan.mode = Mode::Systemd;
@@ -110,6 +114,9 @@ impl Operation {
                     "The current link no longer selects the registered build",
                 );
             }
+        }
+        if args.action != Action::Rust && (args.allow.is_some() || args.withdraw.is_some()) {
+            return Err("--allow and --withdraw apply only to daemon rust".into());
         }
         if args.action == Action::Status {
             report.plan = Some(plan);
@@ -188,6 +195,7 @@ impl Operation {
                 claiming: true,
                 release: target.clone(),
                 pending: None,
+                rust: None,
             }
         };
         let changed = config.release != target;
@@ -209,6 +217,21 @@ impl Operation {
                 && matches!(args.action, Action::Setup | Action::Repair)
                 && (fresh || !unit.enabled()?);
         }
+        if args.action == Action::Rust {
+            let build = bundle::inspect_installed(&config.root())?;
+            let next = rust::change(config.rust.as_ref(), args, build.rust_image.as_deref())?;
+            if let Some(access) = next.as_ref().filter(|_| args.allow.is_some()) {
+                // Without it the daemon would refuse to start, for every environment.
+                if !bundle::pinned_image_present(&access.image)? {
+                    return Err(format!(
+                        "Load the Rust image into local rootless Podman first: {}",
+                        access.image
+                    ));
+                }
+            }
+            plan.target_rust = next;
+        }
+        let switch_rust = plan.target_rust != plan.rust;
         let repair = args.action == Action::Repair
             && (plan.recover_update
                 || plan.enable_at_login
@@ -220,16 +243,20 @@ impl Operation {
         plan.archive = bundle.as_ref().and_then(|b| b.archive.clone());
         plan.target = Some(target);
         plan.stop = switch
+            || (running && switch_rust)
             || (running && (repair || matches!(args.action, Action::Stop | Action::Restart)));
         plan.start = match args.action {
             Action::Setup | Action::Start => !running,
             Action::Restart => true,
             Action::Update => switch,
+            Action::Rust => running && switch_rust,
             Action::Repair => repair && config.pending.as_ref().map_or(running, |p| p.was_running),
             _ => false,
         };
         plan.disconnect_sessions = plan.stop && running;
-        let unchanged = !plan.start && !plan.stop && !plan.enable_at_login && !plan.install;
+        let unchanged =
+            !plan.start && !plan.stop && !plan.enable_at_login && !plan.install && !switch_rust;
+        let rust = plan.target_rust.clone();
         report.plan = Some(plan);
         if unchanged {
             report.outcome = "unchanged";
@@ -240,6 +267,7 @@ impl Operation {
             config,
             bundle,
             fresh,
+            rust,
         }))
     }
 }

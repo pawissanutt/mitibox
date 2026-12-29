@@ -61,7 +61,7 @@ impl Config {
         self.root().join("bin/mitiboxd")
     }
     pub fn argv(&self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             format!("mitiboxd:{}", self.id),
             "--socket".into(),
             self.socket.display().to_string(),
@@ -69,7 +69,9 @@ impl Config {
             self.state_dir.display().to_string(),
             "--image".into(),
             self.release.image.clone(),
-        ]
+        ];
+        args.extend(self.rust.iter().flat_map(|rust| rust.argv()));
+        args
     }
     pub fn matches(&self, pid: u32) -> bool {
         let proc = PathBuf::from(format!("/proc/{pid}"));

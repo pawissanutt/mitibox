@@ -52,7 +52,7 @@ For a fresh empty target with a private copy of compiled units, use `--forge-sto
 
 ## Prewarm and reuse compiled units
 
-Use this only for snapshots you trust. The owner must approve the same project for [offline Rust](rust-offline-deps.md) and trusted development: start `mitiboxd` with `--rust-allow-project demo-app --rust-trust-boundary local-trusted --trusted-dev-project demo-app` alongside the image and state settings. Project names are owner-assigned labels, not proof of source origin.
+Use this only for snapshots you trust. The owner must approve the same project for [offline Rust](rust-offline-deps.md) and trusted development: start `mitiboxd` with `--rust-allow-project demo-app --rust-trust-boundary local-trusted --trusted-dev-project demo-app` alongside the image and state settings. For a daemon that `mitibox daemon` manages, use `mitibox daemon rust --allow demo-app --forge` instead. Project names are owner-assigned labels, not proof of source origin.
 
 After preparing Forge and the dependency bundle, prewarm from a clean, locked checkout. `--forge-store` runs a single-use, quota-limited offline build, not a task's shell. Copy `manifest.seed_id` from its JSON into `SEED`. Use the same daemon state directory throughout.
 

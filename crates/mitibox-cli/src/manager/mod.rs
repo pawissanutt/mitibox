@@ -6,6 +6,7 @@ mod plan;
 mod probe;
 mod process;
 mod report;
+mod rust;
 mod store;
 mod systemd;
 mod transaction;
@@ -37,6 +38,8 @@ enum Action {
     Update,
     /// Recover an update or restore the installed build.
     Repair,
+    /// Choose which projects may use Rust. Restarts a running daemon.
+    Rust,
     #[value(hide = true)]
     Run,
 }
@@ -72,6 +75,15 @@ pub struct Args {
     /// Apply the preview with this hash.
     #[arg(long, value_name = "HASH")]
     approve: Option<String>,
+    /// With `rust`: let this project use the installed build's Rust image.
+    #[arg(long, value_name = "PROJECT", conflicts_with = "withdraw")]
+    allow: Option<String>,
+    /// With `--allow`: also let it use Forge, as a trusted development project.
+    #[arg(long, requires = "allow")]
+    forge: bool,
+    /// With `rust`: no longer let this project use Rust or Forge.
+    #[arg(long, value_name = "PROJECT")]
+    withdraw: Option<String>,
     #[arg(long, hide = true)]
     id: Option<String>,
 }

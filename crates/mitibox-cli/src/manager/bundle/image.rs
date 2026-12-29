@@ -60,13 +60,17 @@ pub(super) fn prepare(bundle: &Bundle) -> Result<(), String> {
 pub(super) fn is_present(bundle: &Bundle) -> Result<bool, String> {
     let checked = inspect_installed(&bundle.root)?;
     require_same(bundle, &checked)?;
+    is_pinned_present(&checked.image)
+}
+
+pub(super) fn is_pinned_present(reference: &str) -> Result<bool, String> {
     let podman = local_program()?;
     // Even `podman info` creates storage on first use. Only the approved apply path may do that.
     if !podman_storage_exists() {
         return Ok(false);
     }
     check_local_rootless(&podman)?;
-    let pinned = PinnedImageRef::parse(&checked.image).map_err(|e| e.message)?;
+    let pinned = PinnedImageRef::parse(reference).map_err(|e| e.message)?;
     present(&podman, &pinned)
 }
 

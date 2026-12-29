@@ -19,6 +19,7 @@ HOST_TOOLS = "/usr/bin:/bin"
 TIMEOUT = 30
 NAMES = ("mitibox", "mitiboxd", "mitibox-quotafs")
 IMAGE = "localhost/mitibox-node-shell@sha256:" + "a" * 64
+RUST_IMAGE = "localhost/mitibox-rust-shell@sha256:" + "e" * 64
 
 PODMAN_STUB = '''
 args = sys.argv[1:]
@@ -47,6 +48,18 @@ if args == ["image", "inspect", "--format", "json", IMAGE]:
     sys.exit(1)
 if args == ['image', 'inspect', '--format', 'json', IMAGE[:-64] + 'c' * 64]:
     print(json.dumps([{'Id': 'sha256:' + 'd' * 64, 'Digest': 'sha256:' + 'c' * 64}]))
+    sys.exit(0)
+if args == ["image", "inspect", "--format", "json", RUST_IMAGE]:
+    if (ROOT / "no-rust-image").exists():
+        sys.exit(1)
+    print(json.dumps([{"Id": "sha256:" + "f" * 64, "Digest": "sha256:" + "e" * 64}]))
+    sys.exit(0)
+# The daemon's toolchain probe, answered as rust-shell does.
+if args[:1] == ["run"] and args[-4:-1] == ["sha256:" + "f" * 64, "/bin/sh", "-c"]:
+    if (ROOT / "broken-rust-image").exists():
+        sys.exit("toolchain probe failed")
+    print("RUSTC_RELEASE=1.100.1\\nRUSTC_COMMIT=" + "1" * 40 + "\\nCARGO_VERSION=cargo 1.100.1\\n"
+          "TOOLCHAIN=1.100.1-x86_64-unknown-linux-gnu\\nTARGET=x86_64-unknown-linux-gnu")
     sys.exit(0)
 loaded = ROOT / 'home/.local/share/containers/storage/libpod'
 if args == ['load']:
@@ -127,7 +140,7 @@ class Fixture:
             "TMPDIR": str(root), "TOKIO_WORKER_THREADS": "2",
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.runtime}/no-bus",
         }
-        constants = f"ROOT = Path({str(root)!r})\nIMAGE = {IMAGE!r}\n"
+        constants = f"ROOT = Path({str(root)!r})\nIMAGE = {IMAGE!r}\nRUST_IMAGE = {RUST_IMAGE!r}\n"
         scripts = {
             "podman": PODMAN_STUB,
             "systemctl": 'with (ROOT / "unexpected-tools").open("a") as log: '
@@ -173,7 +186,8 @@ class Fixture:
             "protocol_version": self.protocol,
             "binaries": [{"name": name, "path": f"bin/{name}", "sha256": sha256(root / "bin" / name),
                           "size": (root / "bin" / name).stat().st_size} for name in NAMES],
-            "images": [{"profile": "node-shell", "reference": IMAGE, "required": True, "archive": None}],
+            "images": [{"profile": "node-shell", "reference": IMAGE, "required": True, "archive": None},
+                       {"profile": "rust-shell", "reference": RUST_IMAGE, "required": False, "archive": None}],
         }
         if broken:
             manifest['images'][0]['reference'] = IMAGE[:-64] + 'c' * 64

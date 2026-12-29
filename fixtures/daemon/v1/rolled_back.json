@@ -33,7 +33,9 @@
     "start": true,
     "stop": true,
     "disconnect_sessions": true,
-    "recover_update": false
+    "recover_update": false,
+    "rust": null,
+    "target_rust": null
   },
   "approval": null,
   "error": "Daemon did not become ready: wrong process"

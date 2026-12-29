@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 
 use super::probe::{Observation, State};
 use super::report::{Plan, Report};
+use super::rust::RustAccess;
 use super::store::Release;
 use super::{Action, Mode};
 
@@ -44,6 +45,8 @@ fn plan() -> Plan {
         stop: false,
         disconnect_sessions: false,
         recover_update: false,
+        rust: None,
+        target_rust: None,
     }
 }
 
@@ -113,6 +116,22 @@ fn launcher_previews_and_recovery() {
     });
     setup.preview(&"0".repeat(32)).unwrap();
     compare("setup_preview", &setup);
+    let mut rust = Report::new(Action::Rust);
+    rust.observation = observed(State::Healthy, None);
+    rust.plan = Some(Plan {
+        target: Some(release("a")),
+        start: true,
+        stop: true,
+        disconnect_sessions: true,
+        target_rust: Some(RustAccess {
+            image: format!("localhost/mitibox-rust-shell@sha256:{}", "c".repeat(64)),
+            projects: ["demo-app".into()].into(),
+            forge_projects: ["demo-app".into()].into(),
+        }),
+        ..plan()
+    });
+    rust.preview(&"2".repeat(32)).unwrap();
+    compare("rust_preview", &rust);
     let mut update = Report::new(Action::Update);
     update.observation = observed(State::Healthy, None);
     update.plan = Some(Plan {

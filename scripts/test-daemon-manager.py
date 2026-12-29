@@ -159,6 +159,60 @@ def preserve(f):
     return verify
 
 
+def rust(f, verify):
+    def access(data):
+        plan = data["plan"]["target_rust"]
+        return plan and (plan["projects"], plan["forge_projects"])
+
+    def capable():
+        _, out, _ = f.invoke(f.installed, "--json", "status", check=True)
+        return "rust_offline_deps_v1" in json.loads(out)["capabilities"]["supported"]
+
+    missing = f.root / "no-rust-image"
+    missing.touch()
+    report(f, "rust", "--allow", "demo", outcome="error", state="healthy")
+    missing.unlink()
+    roots = (f.home, f.runtime)
+    before = fixture.snapshot(*roots)
+    preview = report(f, "rust", "--allow", "demo", outcome="preview", state="healthy")
+    assert preview["plan"]["rust"] is None and preview["plan"]["disconnect_sessions"], preview
+    unmodified(before, *roots)
+    assert not capable()
+
+    # A daemon that can't start with Rust must not cost the owner the one that worked.
+    broken = f.root / "broken-rust-image"
+    broken.touch()
+    apply(f, "rust", "--allow", "demo", before="healthy", after="healthy", outcome="rolled_back")
+    broken.unlink()
+    assert report(f, "status", outcome="status", state="healthy")["plan"]["rust"] is None
+    assert not capable()
+    verify()
+
+    allowed = apply(f, "rust", "--allow", "demo", before="healthy", after="healthy")
+    assert access(allowed) == (["demo"], []) and capable(), allowed
+    argv = Path(f"/proc/{allowed['pid']}/cmdline").read_bytes().split(b"\0")
+    assert argv[argv.index(b"--rust-allow-project") + 1] == b"demo", argv
+    assert b"--trusted-dev-project" not in argv, argv
+    report(f, "rust", "--allow", "demo", outcome="unchanged", state="healthy")
+    # Forge is a further permission, and allowing another project keeps the first.
+    both = apply(f, "rust", "--allow", "other", "--forge", before="healthy", after="healthy")
+    assert access(both) == (["demo", "other"], ["other"]), both
+    apply(f, "restart", before="healthy", after="healthy")
+    assert capable(), "restart lost the permission"
+    apply(f, "stop", before="healthy", after="stopped")
+    one = apply(f, "rust", "--withdraw", "other", before="stopped", after="stopped")
+    assert access(one) == (["demo"], []), one
+    apply(f, "start", before="stopped", after="healthy")
+    # The daemon would read an empty list as every project, so the last one turns Rust off.
+    none = apply(f, "rust", "--withdraw", "demo", before="healthy", after="healthy")
+    assert access(none) is None and not capable(), none
+    report(f, "rust", "--withdraw", "demo", outcome="unchanged", state="healthy")
+    # Kept through the updates and the repair that follow.
+    apply(f, "rust", "--allow", "demo", before="healthy", after="healthy")
+    verify()
+    print("ok: Rust permission: preview, rollback, allow, Forge, restart and withdraw")
+
+
 def updates(f, verify):
     good, target = f.bundle("good-update")
     roots = (f.home, f.runtime, good)
@@ -230,8 +284,11 @@ def main():
             setup(f)
             lifecycle(f)
             verify = preserve(f)
+            rust(f, verify)
             previous = updates(f, verify)
             interrupt_and_repair(f, previous)
+            kept = report(f, "status", outcome="status", state="healthy")["plan"]["rust"]
+            assert kept and kept["projects"] == ["demo"], kept
             verify()
             apply(f, "stop", before="healthy", after="stopped")
             report(f, "status", outcome="status", state="stopped")

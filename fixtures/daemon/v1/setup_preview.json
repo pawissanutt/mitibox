@@ -28,8 +28,10 @@
     "start": true,
     "stop": false,
     "disconnect_sessions": false,
-    "recover_update": false
+    "recover_update": false,
+    "rust": null,
+    "target_rust": null
   },
-  "approval": "257dbccf4fd8bb2045f1e719e9235381d0a44e749a8ec2e26fe2afe2a1676cc2",
+  "approval": "0e83585446fba4d8d5ab9719d2c837305b44519ddf879264f48bb220bc328912",
   "error": null
 }

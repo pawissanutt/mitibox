@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{bundle::Bundle, systemd::Unit, Result};
+use super::{bundle::Bundle, rust::RustAccess, systemd::Unit, Result};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Release {
@@ -47,6 +47,9 @@ pub struct Config {
     pub claiming: bool,
     pub release: Release,
     pub pending: Option<Pending>,
+    // Left out while Rust is off, so builds without this field can still read the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust: Option<RustAccess>,
 }
 
 pub fn validate_path(path: &Path) -> Result<()> {
@@ -195,6 +198,9 @@ impl Config {
             {
                 return Err("Invalid build ID".into());
             }
+        }
+        if let Some(rust) = &config.rust {
+            rust.check()?;
         }
         config.check_registration()?;
         Ok(Some(config))

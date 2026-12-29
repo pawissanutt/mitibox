@@ -148,6 +148,10 @@ impl Manifest {
             .find(|i| i.profile == "node-shell" && i.required)
             .ok_or_else(|| "bundle.json must list node-shell as a required image".into())
     }
+
+    pub(super) fn rust_image(&self) -> Option<&Image> {
+        self.images.iter().find(|i| i.profile == "rust-shell")
+    }
 }
 
 fn validate_pin(reference: &str) -> Result<(), String> {

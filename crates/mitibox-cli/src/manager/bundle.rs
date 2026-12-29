@@ -17,6 +17,8 @@ pub(super) struct Bundle {
     pub build: String,
     pub version: String,
     pub image: String,
+    /// The optional image for Rust environments.
+    pub rust_image: Option<String>,
     pub archive: Option<PathBuf>,
     pub digest: String,
 }
@@ -41,6 +43,11 @@ pub fn prepare_image(bundle: &Bundle) -> Result<(), String> {
 
 pub(super) fn image_present(bundle: &Bundle) -> Result<bool, String> {
     image::is_present(bundle)
+}
+
+/// Whether local rootless Podman has this pinned image. Loads and creates nothing.
+pub(super) fn pinned_image_present(reference: &str) -> Result<bool, String> {
+    image::is_pinned_present(reference)
 }
 
 pub(super) fn check_prefix(prefix: &Path) -> Result<(), String> {
@@ -72,6 +79,7 @@ fn verify_tree(
             build: format!("{}-{}", manifest.version, &digest[..12]),
             version: manifest.version.clone(),
             image: node.reference.clone(),
+            rust_image: manifest.rust_image().map(|i| i.reference.clone()),
             archive: node.archive.as_ref().map(|a| root.join(&a.path)),
             digest,
         },

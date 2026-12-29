@@ -4,6 +4,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::probe::Observation;
+use super::rust::RustAccess;
 use super::store::Release;
 use super::{Action, Mode, Result};
 
@@ -25,6 +26,10 @@ pub struct Plan {
     pub stop: bool,
     pub disconnect_sessions: bool,
     pub recover_update: bool,
+    /// Which projects the registered daemon lets use Rust; null while Rust is off.
+    pub rust: Option<RustAccess>,
+    /// The same after this plan is applied.
+    pub target_rust: Option<RustAccess>,
 }
 
 #[derive(Serialize)]
@@ -37,6 +42,25 @@ pub struct Report {
     pub plan: Option<Plan>,
     pub approval: Option<String>,
     pub error: Option<String>,
+}
+
+fn names(rust: &Option<RustAccess>, forge: bool) -> String {
+    let names: Vec<_> = rust
+        .iter()
+        .flat_map(|r| {
+            if forge {
+                &r.forge_projects
+            } else {
+                &r.projects
+            }
+        })
+        .map(String::as_str)
+        .collect();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    }
 }
 
 impl Report {
@@ -126,6 +150,21 @@ impl Report {
                 if p.enable_at_login {
                     println!("Enable the user service at login.");
                 }
+                if self.action == Action::Rust {
+                    if let Some(rust) = &p.target_rust {
+                        println!("Rust image: {}", rust.image);
+                    }
+                    println!(
+                        "Projects that may use Rust: {}",
+                        names(&p.target_rust, false)
+                    );
+                    println!(
+                        "Of these, trusted and allowed Forge: {}",
+                        names(&p.target_rust, true)
+                    );
+                    println!("Rust environments of any other project cannot start.");
+                    println!("Build scripts run in each environment. Allow only code you trust.");
+                }
                 if p.disconnect_sessions {
                     println!(
                         "Stop the daemon. Live shells and service connections will disconnect."
@@ -151,6 +190,9 @@ impl Report {
         match self.outcome {
             "unchanged" => println!("No changes needed."),
             "applied" => println!("Change applied."),
+            "rolled_back" if self.action == Action::Rust => {
+                println!("Change failed. Restored the previous Rust permission.")
+            }
             "rolled_back" => println!("Update failed. Restored the previous build."),
             _ => {}
         }

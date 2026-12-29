@@ -23,7 +23,9 @@
     "start": false,
     "stop": false,
     "disconnect_sessions": false,
-    "recover_update": false
+    "recover_update": false,
+    "rust": null,
+    "target_rust": null
   },
   "approval": null,
   "error": null
