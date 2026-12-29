@@ -78,6 +78,8 @@ use crate::rust_warm_seed::{
 use crate::snapshot::{validate_ustar_snapshot, SnapshotEntryKind, SnapshotIndex};
 use mitibox_protocol::{DevelopmentMode, DevelopmentReport, ProjectId};
 
+use crate::retention::disk::Store as SnapshotStore;
+
 mod enforcement;
 pub(crate) mod verified_inputs;
 
@@ -1453,7 +1455,6 @@ impl StandaloneEnvRecord {
 struct PodmanState {
     next_seq: u64,
     snapshots: BTreeMap<SnapshotId, SnapshotMetadata>,
-    snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
     active_containers: BTreeMap<EnvironmentId, ActiveContainer>,
     retained_cache_reports: BTreeMap<EnvironmentId, RustCompilerReuseReport>,
     standalone_envs: BTreeMap<EnvironmentId, StandaloneEnvRecord>,
@@ -1470,53 +1471,19 @@ pub struct PodmanRuntime {
     standalone_instance_id: RuntimeInstanceId,
     state: Mutex<PodmanState>,
     snapshot_index: SnapshotIndex,
+    snapshot_io: Mutex<()>,
     verified_inputs: Mutex<Option<(EnvironmentId, verified_inputs::Index)>>,
 }
 
-fn load_persisted_snapshots(
-    state_dir: &Path,
-) -> (
-    BTreeMap<SnapshotId, SnapshotMetadata>,
-    BTreeMap<SnapshotDigest, SnapshotId>,
-) {
+fn load_persisted_snapshots(state_dir: &Path) -> Result<BTreeMap<SnapshotId, SnapshotMetadata>, ApiError> {
+    let store = SnapshotStore::open(state_dir)?;
     let mut snapshots = BTreeMap::new();
-    let mut by_digest = BTreeMap::new();
-    let snaps_dir = state_dir.join("snapshots");
-    let Ok(entries) = fs::read_dir(&snaps_dir) else {
-        return (snapshots, by_digest);
-    };
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') || !name_str.ends_with(".meta.json") {
-            continue;
+    for id in store.ids()? {
+        if let Ok(meta) = store.published(&id) {
+            snapshots.insert(id, meta);
         }
-        let meta_path = entry.path();
-        let Ok(meta_stat) = fs::symlink_metadata(&meta_path) else {
-            continue;
-        };
-        if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
-            continue;
-        }
-        let Ok(bytes) = read_file_nofollow(&meta_path) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_slice::<SnapshotMetadata>(&bytes) else {
-            continue;
-        };
-        let archive_path = snaps_dir.join(format!("{}.ustar", meta.snapshot_id));
-        let Ok(archive_stat) = fs::symlink_metadata(&archive_path) else {
-            continue;
-        };
-        if archive_stat.file_type().is_symlink() || !archive_stat.is_file() {
-            continue;
-        }
-        by_digest.insert(meta.digest.clone(), meta.snapshot_id.clone());
-        snapshots.insert(meta.snapshot_id.clone(), meta);
     }
-    (snapshots, by_digest)
+    Ok(snapshots)
 }
 
 impl PodmanRuntime {
@@ -1526,17 +1493,17 @@ impl PodmanRuntime {
     /// to running workloads on the host and never pulls images silently.
     pub fn new(config: PodmanRuntimeConfig) -> Result<Self, ApiError> {
         let preflight = Self::preflight(&config)?;
-        let (snapshots, snapshots_by_digest) = load_persisted_snapshots(&config.state_dir);
+        let snapshots = load_persisted_snapshots(&config.state_dir)?;
         Ok(Self {
             config,
             preflight,
             standalone_instance_id: RuntimeInstanceId::generate(),
             snapshot_index: SnapshotIndex::default(),
+            snapshot_io: Mutex::new(()),
             verified_inputs: Mutex::new(None),
             state: Mutex::new(PodmanState {
                 next_seq: 0,
                 snapshots,
-                snapshots_by_digest,
                 active_containers: BTreeMap::new(),
                 retained_cache_reports: BTreeMap::new(),
                 standalone_envs: BTreeMap::new(),
@@ -1715,6 +1682,7 @@ impl PodmanRuntime {
         let mut set = BTreeSet::new();
         set.insert(Capability::LifecycleV1);
         set.insert(Capability::SnapshotImportV1);
+        set.insert(Capability::SnapshotManagementV1);
         set.insert(Capability::ServiceStreamV1);
         set.insert(Capability::ShellAttachV1);
         set.insert(Capability::StreamCancellationV1);
@@ -1765,6 +1733,7 @@ impl PodmanRuntime {
                     Capability::TrustedDevelopmentV1 => "start mitiboxd with --trusted-dev-project ID",
                     Capability::LifecycleV1 => "lifecycle disabled",
                     Capability::SnapshotImportV1 => "snapshot import disabled",
+                    Capability::SnapshotManagementV1 => "snapshot management disabled",
                     Capability::StreamCancellationV1 => "stream cancellation disabled",
                 };
                 unsupported.push(UnsupportedCapability {
@@ -1813,13 +1782,6 @@ impl PodmanRuntime {
             .state_dir
             .join("snapshots")
             .join(format!("{snapshot_id}.ustar"))
-    }
-
-    fn snapshot_meta_path(&self, snapshot_id: &SnapshotId) -> PathBuf {
-        self.config
-            .state_dir
-            .join("snapshots")
-            .join(format!("{snapshot_id}.meta.json"))
     }
 
     fn env_dir_path(&self, env_id: &EnvironmentId) -> PathBuf {
@@ -2258,14 +2220,6 @@ fn derive_opaque_env_id(seq: u64) -> EnvironmentId {
     EnvironmentId::parse(format!("env_{hex_str}")).expect("derived env id is valid")
 }
 
-fn derive_opaque_snapshot_id(digest: &SnapshotDigest) -> SnapshotId {
-    let hex_part = digest
-        .as_str()
-        .strip_prefix("sha256:")
-        .expect("SnapshotDigest always has sha256: prefix");
-    SnapshotId::parse(format!("snap_{}", &hex_part[..32])).expect("derived snapshot id is valid")
-}
-
 impl RuntimeAdapter for PodmanRuntime {
     fn info(&self) -> RuntimeInfo {
         let state = self.state.lock().expect("podman state lock");
@@ -2294,29 +2248,29 @@ impl RuntimeAdapter for PodmanRuntime {
             &self.config.limits.snapshot,
         )?;
 
-        let snapshot_id = derive_opaque_snapshot_id(&validated.digest);
+        let snapshot_id = crate::retention::snapshot_id(&validated.digest);
         let validated = Arc::new(validated);
         if !self.config.trusted_dev_projects.is_empty() {
             self.snapshot_index.remember(&self.config.limits.snapshot, validated.clone());
         }
-        {
-            let state = self.state.lock().expect("podman state lock");
-            if let Some(existing_id) = state.snapshots_by_digest.get(&validated.digest) {
-                return Ok(state.snapshots[existing_id].clone());
-            }
-        }
-
+        let _io = self.snapshot_io.lock().expect("snapshot I/O lock");
+        let store = SnapshotStore::open(&self.config.state_dir)?;
         let meta = validated.to_metadata(snapshot_id.clone());
+        if self.state.lock().expect("podman state lock").snapshots.contains_key(&snapshot_id) {
+            if store.published(&snapshot_id)? != meta || store.bytes(&meta)? != req.archive_bytes {
+                return Err(ApiError::new(ErrorCode::Conflict, "stored snapshot does not match import"));
+            }
+            return Ok(meta);
+        }
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("metadata encode failed: {e}")))?;
-
-        write_atomic_private(&self.snapshot_archive_path(&snapshot_id), &req.archive_bytes)?;
-        write_atomic_private(&self.snapshot_meta_path(&snapshot_id), &meta_bytes)?;
-
+        if store.needs_archive(&meta)? {
+            write_atomic_private(&store.path(&snapshot_id, "ustar"), &req.archive_bytes)?;
+            store.sync()?;
+        }
+        write_atomic_private(&store.path(&snapshot_id, "meta.json"), &meta_bytes)?;
+        store.sync()?;
         let mut state = self.state.lock().expect("podman state lock");
-        state
-            .snapshots_by_digest
-            .insert(validated.digest.clone(), snapshot_id.clone());
         state.snapshots.insert(snapshot_id, meta.clone());
         Ok(meta)
     }
@@ -2324,6 +2278,19 @@ impl RuntimeAdapter for PodmanRuntime {
     fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, ApiError> {
         let state = self.state.lock().expect("podman state lock");
         Ok(state.snapshots.values().cloned().collect())
+    }
+
+    fn manage_snapshots(
+        &self,
+        pins: crate::retention::SnapshotPins,
+        query: crate::retention::SnapshotQuery,
+    ) -> Result<mitibox_protocol::Response, ApiError> {
+        let _io = self.snapshot_io.lock().expect("snapshot I/O lock");
+        let store = SnapshotStore::open(&self.config.state_dir)?;
+        store.run(pins, query, &self.config.limits.snapshot, |id| {
+            let mut state = self.state.lock().expect("podman state lock");
+            state.snapshots.remove(id);
+        })
     }
 
     fn trusted_development_allowed(&self, project: &ProjectId) -> bool {
@@ -2449,8 +2416,7 @@ impl RuntimeAdapter for PodmanRuntime {
             create_dir_mode(&staging_dir.join("mnt"), 0o700)?;
 
             let snapshot_archive_path = self.snapshot_archive_path(&snapshot.snapshot_id);
-            let archive_bytes = read_file_nofollow(&snapshot_archive_path)
-                .map_err(|e| runtime_err(format!("failed to read stored snapshot archive: {e}")))?;
+            let archive_bytes = SnapshotStore::open(&self.config.state_dir)?.bytes(&snapshot)?;
 
             let validating = Instant::now();
             let checked = self.snapshot_index.check(

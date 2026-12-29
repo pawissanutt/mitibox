@@ -8,6 +8,7 @@ pub mod error;
 pub mod frame;
 pub mod ids;
 pub mod messages;
+pub mod snapshots;
 pub mod types;
 pub mod version;
 
@@ -27,6 +28,10 @@ pub use messages::{
     OpenServiceStreamResponse, OpenShellRequest, OpenShellResponse, Request, RequestEnvelope,
     Response, ResponseEnvelope, RustCacheCleanupRequest, RustCacheCleanupResponse,
     RustCacheStatusRequest, ServerHello,
+};
+pub use snapshots::{
+    SnapshotCleanupRequest, SnapshotCleanupResponse, SnapshotInventory, SnapshotItem,
+    SnapshotProtection,
 };
 pub use types::{
     Capability, CapabilitySet, CowMechanism, DaemonLimits, DaemonStatus, DeclaredService,

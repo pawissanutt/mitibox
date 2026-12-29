@@ -1,0 +1,220 @@
+{
+  "fixture_version": "1.0",
+  "description": "Protocol 1.4 snapshot inventory, explicit cleanup preview, confirmed apply, and replay. IDs and confirmation tokens are illustrative.",
+  "capability": "snapshot_management_v1",
+  "exchanges": [
+    {
+      "name": "list_snapshots",
+      "request": {
+        "request_id": 2,
+        "request": { "method": "list_snapshots", "params": {} }
+      },
+      "response": {
+        "request_id": 2,
+        "status": "ok",
+        "response": {
+          "kind": "list_snapshots",
+          "data": {
+            "schema_version": 1,
+            "snapshots": [
+              {
+                "snapshot_id": "snap_0123456789abcdef",
+                "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "project_ids": [],
+                "allocated_bytes": 8192,
+                "environments": [],
+                "seed_ids": [],
+                "protected_reasons": []
+              },
+              {
+                "snapshot_id": "snap_fedcba9876543210",
+                "digest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                "project_ids": ["demo-project"],
+                "allocated_bytes": 8192,
+                "environments": [
+                  {
+                    "env_id": "env_0123456789abcdef",
+                    "profile": "rust_shell",
+                    "snapshot_id": "snap_fedcba9876543210",
+                    "state": { "state": "stopped" },
+                    "run_generation": 0
+                  }
+                ],
+                "seed_ids": ["rseed_0123456789abcdef"],
+                "protected_reasons": ["environment", "dependent_seed"]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "dry_run_returns_a_token",
+      "request": {
+        "request_id": 3,
+        "request": {
+          "method": "snapshot_cleanup",
+          "params": {
+            "operation_id": "cleanup-preview",
+            "snapshot_ids": ["snap_0123456789abcdef"],
+            "dry_run": true
+          }
+        }
+      },
+      "response": {
+        "request_id": 3,
+        "status": "ok",
+        "response": {
+          "kind": "snapshot_cleanup",
+          "data": {
+            "schema_version": 1,
+            "dry_run": true,
+            "candidates": ["snap_0123456789abcdef"],
+            "protected": [],
+            "confirmation": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "deleted": [],
+            "freed_bytes": 0,
+            "replayed": false
+          }
+        }
+      }
+    },
+    {
+      "name": "only_protected_snapshots_return_no_token",
+      "request": {
+        "request_id": 4,
+        "request": {
+          "method": "snapshot_cleanup",
+          "params": {
+            "operation_id": "cleanup-protected-preview",
+            "snapshot_ids": ["snap_abcdeffedcba0123"],
+            "dry_run": true
+          }
+        }
+      },
+      "response": {
+        "request_id": 4,
+        "status": "ok",
+        "response": {
+          "kind": "snapshot_cleanup",
+          "data": {
+            "schema_version": 1,
+            "dry_run": true,
+            "candidates": [],
+            "protected": [
+              {
+                "snapshot_id": "snap_abcdeffedcba0123",
+                "digest": null,
+                "project_ids": [],
+                "allocated_bytes": 4096,
+                "environments": [],
+                "seed_ids": [],
+                "protected_reasons": ["uncertain_ownership"]
+              }
+            ],
+            "confirmation": null,
+            "deleted": [],
+            "freed_bytes": 0,
+            "replayed": false
+          }
+        }
+      }
+    },
+    {
+      "name": "confirmed_apply_reports_deletion",
+      "request": {
+        "request_id": 5,
+        "request": {
+          "method": "snapshot_cleanup",
+          "params": {
+            "operation_id": "cleanup-apply",
+            "snapshot_ids": ["snap_0123456789abcdef"],
+            "dry_run": false,
+            "confirm": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      },
+      "response": {
+        "request_id": 5,
+        "status": "ok",
+        "response": {
+          "kind": "snapshot_cleanup",
+          "data": {
+            "schema_version": 1,
+            "dry_run": false,
+            "candidates": ["snap_0123456789abcdef"],
+            "protected": [],
+            "confirmation": null,
+            "deleted": ["snap_0123456789abcdef"],
+            "freed_bytes": 8192,
+            "replayed": false
+          }
+        }
+      }
+    },
+    {
+      "name": "apply_replay_reports_original_totals",
+      "request": {
+        "request_id": 6,
+        "request": {
+          "method": "snapshot_cleanup",
+          "params": {
+            "operation_id": "cleanup-apply",
+            "snapshot_ids": ["snap_0123456789abcdef"],
+            "dry_run": false,
+            "confirm": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      },
+      "response": {
+        "request_id": 6,
+        "status": "ok",
+        "response": {
+          "kind": "snapshot_cleanup",
+          "data": {
+            "schema_version": 1,
+            "dry_run": false,
+            "candidates": ["snap_0123456789abcdef"],
+            "protected": [],
+            "confirmation": null,
+            "deleted": ["snap_0123456789abcdef"],
+            "freed_bytes": 8192,
+            "replayed": true
+          }
+        }
+      }
+    }
+  ],
+  "invalid_requests": [
+    {
+      "name": "no_snapshot_scope",
+      "params": { "operation_id": "invalid", "snapshot_ids": [], "dry_run": true }
+    },
+    {
+      "name": "duplicate_snapshot_scope",
+      "params": {
+        "operation_id": "invalid",
+        "snapshot_ids": ["snap_0123456789abcdef", "snap_0123456789abcdef"],
+        "dry_run": true
+      }
+    },
+    {
+      "name": "unconfirmed_apply",
+      "params": {
+        "operation_id": "invalid",
+        "snapshot_ids": ["snap_0123456789abcdef"],
+        "dry_run": false
+      }
+    },
+    {
+      "name": "confirmed_dry_run",
+      "params": {
+        "operation_id": "invalid",
+        "snapshot_ids": ["snap_0123456789abcdef"],
+        "dry_run": true,
+        "confirm": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+  ],
+  "forbidden_scope_fields": ["all", "project_id", "path"]
+}

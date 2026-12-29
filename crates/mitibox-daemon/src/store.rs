@@ -4,7 +4,7 @@
 //! markers, and completed operation journal entries in `<state_dir>/daemon/state.json` (`0600`)
 //! inside a `0700` directory guarded by an exclusive `flock` (`daemon.lock`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -205,6 +205,8 @@ pub struct PersistedState {
     pub owner_uid: u32,
     pub environments: BTreeMap<EnvironmentId, PersistedEnvRecord>,
     pub operations: Vec<PersistedOperationRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub snapshot_projects: BTreeMap<SnapshotDigest, BTreeSet<mitibox_protocol::ProjectId>>,
 }
 
 impl PersistedState {
@@ -215,6 +217,7 @@ impl PersistedState {
             owner_uid,
             environments: BTreeMap::new(),
             operations: Vec::new(),
+            snapshot_projects: BTreeMap::new(),
         }
     }
 }

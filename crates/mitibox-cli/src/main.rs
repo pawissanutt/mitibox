@@ -5,6 +5,7 @@ mod forge;
 mod manager;
 mod service_cmd;
 mod shell_cmd;
+mod snapshot_cmd;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -63,6 +64,8 @@ use crate::shell_cmd::{handle_shell, resolve_generation, ShellAction};
         mitibox service ws <env_id> --name web --path /ws --send hello\n  \
         mitibox cache status\n  \
         mitibox cache cleanup --mode inactive-over-budget --dry-run\n  \
+        mitibox snapshot list\n  \
+        mitibox snapshot cleanup --snapshot <snapshot_id> --dry-run\n  \
         mitibox env stop <env_id> && mitibox env delete <env_id> --confirm <env_id>"
 )]
 struct Cli {
@@ -91,7 +94,7 @@ enum Command {
     Daemon(manager::Args),
     /// Display supported and explicitly unsupported capabilities advertised by the daemon.
     Capabilities,
-    /// Import immutable project snapshots (ustar archives or packed local directories).
+    /// Import, list and clean up immutable project snapshots.
     Snapshot {
         #[command(subcommand)]
         action: SnapshotAction,
@@ -483,7 +486,7 @@ enum RustAction {
 
 #[derive(Debug, Subcommand)]
 enum SnapshotAction {
-    /// Import a local ustar archive (or package a local directory with --from-dir) over the socket.
+    /// Import a ustar archive or a directory with --from-dir.
     ///
     /// Never mounts host directories into the daemon or container.
     Import {
@@ -494,6 +497,13 @@ enum SnapshotAction {
         #[arg(long)]
         op_id: Option<String>,
     },
+    /// List stored snapshots, their size and what protects them.
+    List,
+    /// Preview or delete selected snapshots. Cleanup is never automatic.
+    ///
+    /// For multiple IDs, repeat the flag: --snapshot ID1 --snapshot ID2.
+    #[command(override_usage = "mitibox snapshot cleanup --snapshot <ID> --dry-run [OPTIONS]\n       mitibox snapshot cleanup --snapshot <ID> --confirm <VALUE> [OPTIONS]")]
+    Cleanup(snapshot_cmd::CleanupArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -884,6 +894,15 @@ async fn run(cli: Cli) -> Result<i32, String> {
     {
         args.validate_rust_options()?;
     }
+    if let Command::Snapshot {
+        action: SnapshotAction::Cleanup(args),
+    } = cli.command
+    {
+        let socket_path = resolve_socket(cli.socket)?;
+        return snapshot_cmd::cleanup(args, &socket_path, cli.json)
+            .await
+            .map(|()| 0);
+    }
     let socket_path = resolve_socket(cli.socket)?;
     let mut client = MitiBoxClient::connect(&socket_path)
         .await
@@ -974,6 +993,15 @@ async fn run(cli: Cli) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Command::Snapshot {
+            action: SnapshotAction::List,
+        } => {
+            snapshot_cmd::list(&mut client, cli.json, &socket_path).await?;
+            Ok(0)
+        }
+        Command::Snapshot {
+            action: SnapshotAction::Cleanup(_),
+        } => unreachable!("handled before daemon connect"),
         Command::Env { action } => match action {
             EnvAction::List => {
                 let envs = client

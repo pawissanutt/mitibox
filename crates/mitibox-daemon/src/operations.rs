@@ -87,6 +87,15 @@ impl OperationJournal {
         Ok(Some(mark_replayed(entry.response.clone())))
     }
 
+    /// A reclaimed import must accept another upload, not replay a nonexistent copy.
+    pub fn retain_imports(&mut self, keep: impl Fn(&mitibox_protocol::SnapshotMetadata) -> bool) {
+        self.entries.retain(|_, entry| match &entry.response {
+            Response::ImportSnapshot(r) => keep(&r.snapshot),
+            _ => true,
+        });
+        self.order.retain(|op| self.entries.contains_key(op));
+    }
+
     /// Record a completed mutating operation outcome.
     pub fn record(&mut self, op_id: OperationId, fingerprint: String, response: Response) {
         if self.entries.contains_key(&op_id) {
@@ -130,6 +139,10 @@ pub fn mark_replayed(response: Response) -> Response {
         Response::DeleteEnvironment(mut r) => {
             r.replayed = true;
             Response::DeleteEnvironment(r)
+        }
+        Response::SnapshotCleanup(mut r) => {
+            r.replayed = true;
+            Response::SnapshotCleanup(r)
         }
         Response::RustCacheCleanup(mut r) => {
             r.replayed = true;

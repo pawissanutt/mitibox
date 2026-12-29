@@ -105,6 +105,7 @@ impl Default for FakeRuntimeConfig {
         let mut supported = BTreeSet::new();
         supported.insert(Capability::LifecycleV1);
         supported.insert(Capability::SnapshotImportV1);
+        supported.insert(Capability::SnapshotManagementV1);
         supported.insert(Capability::StreamCancellationV1);
         Self {
             ready: true,
@@ -246,6 +247,7 @@ struct FakeState {
     snapshots_by_digest: BTreeMap<SnapshotDigest, SnapshotId>,
     snapshot_lockfiles: BTreeMap<SnapshotId, String>,
     snapshot_archives: BTreeMap<SnapshotId, Vec<u8>>,
+    snapshot_incarnations: BTreeMap<SnapshotId, String>,
     environments: BTreeMap<EnvironmentId, FakeEnvRecord>,
     storage: BTreeMap<EnvironmentId, FakeStorage>,
     containers: BTreeMap<String, ObservedContainer>,
@@ -334,6 +336,7 @@ impl FakeRuntime {
                     }
                     Capability::TrustedDevelopmentV1 => "trusted development requires rootless Podman",
                     Capability::LifecycleV1 => "lifecycle disabled in fake runtime config",
+                    Capability::SnapshotManagementV1 => "snapshot management disabled in fake runtime config",
                     Capability::SnapshotImportV1 => {
                         "snapshot import disabled in fake runtime config"
                     }
@@ -1074,14 +1077,6 @@ fn derive_opaque_env_id(seq: u64) -> EnvironmentId {
     EnvironmentId::parse(format!("env_{hex_str}")).expect("derived env id is valid")
 }
 
-fn derive_opaque_snapshot_id(digest: &SnapshotDigest) -> SnapshotId {
-    let hex_part = digest
-        .as_str()
-        .strip_prefix("sha256:")
-        .expect("SnapshotDigest always has sha256: prefix");
-    SnapshotId::parse(format!("snap_{}", &hex_part[..32])).expect("derived snapshot id is valid")
-}
-
 fn derive_container_id(seq: u64, env_id: &EnvironmentId, gen: RunGeneration) -> String {
     hex::encode(Sha256::digest(
         format!("mitibox-fake-ctr-{seq}-{env_id}-{gen}").as_bytes(),
@@ -1129,7 +1124,7 @@ impl RuntimeAdapter for FakeRuntime {
             None
         });
 
-        let snapshot_id = derive_opaque_snapshot_id(&validated.digest);
+        let snapshot_id = crate::retention::snapshot_id(&validated.digest);
         let meta = validated.to_metadata(snapshot_id.clone());
         state
             .snapshots_by_digest
@@ -1140,6 +1135,7 @@ impl RuntimeAdapter for FakeRuntime {
         state
             .snapshot_archives
             .insert(snapshot_id.clone(), req.archive_bytes);
+        state.snapshot_incarnations.insert(snapshot_id.clone(), crate::generate_random_hex_16());
         state.snapshots.insert(snapshot_id, meta.clone());
         Ok(meta)
     }
@@ -1147,6 +1143,35 @@ impl RuntimeAdapter for FakeRuntime {
     fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, ApiError> {
         let state = self.state.lock().expect("fake state lock");
         Ok(state.snapshots.values().cloned().collect())
+    }
+
+    fn manage_snapshots(
+        &self,
+        mut pins: crate::retention::SnapshotPins,
+        query: crate::retention::SnapshotQuery,
+    ) -> Result<mitibox_protocol::Response, ApiError> {
+        self.require_capability(Capability::SnapshotManagementV1)?;
+        let _guard = self.config.rust.as_ref().map(|cfg| {
+            crate::retention::check_seeds(&mut pins, &cfg.state_dir)
+        }).transpose()?;
+        let mut state = self.state.lock().expect("fake state lock");
+        let ids = state.snapshots.keys().cloned().collect();
+        let mut removed = Vec::new();
+        let response = crate::retention::manage(&pins, query, ids, |id| {
+            crate::retention::CopyInfo {
+                digest: Some(state.snapshots[id].digest.clone()),
+                incarnation: state.snapshot_incarnations.get(id).cloned(),
+                allocated: 0,
+            }
+        }, |id, _| { removed.push(id.clone()); Ok(0) })?;
+        for id in removed {
+            let meta = state.snapshots.remove(&id).expect("confirmed snapshot");
+            state.snapshots_by_digest.remove(&meta.digest);
+            state.snapshot_archives.remove(&id);
+            state.snapshot_lockfiles.remove(&id);
+            state.snapshot_incarnations.remove(&id);
+        }
+        Ok(response)
     }
 
     fn provision_environment_storage(

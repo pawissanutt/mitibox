@@ -133,6 +133,18 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Return metadata for all snapshots persisted by this runtime backend.
     fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, ApiError>;
 
+    /// The daemon prevents new references from registration through deletion.
+    fn manage_snapshots(
+        &self,
+        _pins: crate::retention::SnapshotPins,
+        _query: crate::retention::SnapshotQuery,
+    ) -> Result<mitibox_protocol::Response, ApiError> {
+        Err(ApiError::unsupported_capability(
+            mitibox_protocol::Capability::SnapshotManagementV1,
+            "snapshot management is unavailable",
+        ))
+    }
+
     fn create_environment(&self, req: RuntimeCreateEnv) -> Result<EnvironmentDetail, ApiError>;
 
     /// Provision private environment storage bound to `ownership` and extract the snapshot once.

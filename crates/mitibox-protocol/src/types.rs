@@ -41,6 +41,8 @@ pub enum Capability {
     TrustedDevelopmentV1,
     /// Per-environment Rust build backend selection (protocol 1.2 and later).
     RustBuildBackendV1,
+    /// Snapshot inventory and confirmed cleanup (protocol 1.4 and later).
+    SnapshotManagementV1,
 }
 
 impl Capability {
@@ -56,6 +58,7 @@ impl Capability {
         Capability::RustCacheManagementV1,
         Capability::TrustedDevelopmentV1,
         Capability::RustBuildBackendV1,
+        Capability::SnapshotManagementV1,
     ];
 
     /// Whether the capability is defined by the negotiated v1 protocol version.
@@ -72,6 +75,7 @@ impl Capability {
             | Self::RustCacheManagementV1 => true,
             Self::TrustedDevelopmentV1 => version.minor >= 1,
             Self::RustBuildBackendV1 => version.minor >= 2,
+            Self::SnapshotManagementV1 => version.minor >= 4,
         }
     }
 }
@@ -90,6 +94,7 @@ impl fmt::Display for Capability {
             Self::RustCacheManagementV1 => "rust_cache_management_v1",
             Self::TrustedDevelopmentV1 => "trusted_development_v1",
             Self::RustBuildBackendV1 => "rust_build_backend_v1",
+            Self::SnapshotManagementV1 => "snapshot_management_v1",
         };
         f.write_str(s)
     }

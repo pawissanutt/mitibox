@@ -20,8 +20,9 @@ use mitibox_protocol::{
     ImportSnapshotResponse, OpenServiceStreamRequest, OpenShellRequest, OpenShellResponse,
     OperationId, ProjectId, ProtocolVersion, Request, RequestEnvelope, Response, ResponseEnvelope,
     RunGeneration, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheStatusReport,
-    RustCacheStatusRequest, ServerHello, ServiceInfo, ShellId, ShellSignal, SnapshotDigest,
-    SnapshotFormat, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    RustCacheStatusRequest, ServerHello, ServiceInfo, ShellId, ShellSignal, SnapshotCleanupRequest,
+    SnapshotCleanupResponse, SnapshotDigest, SnapshotFormat, SnapshotInventory, CONTROL_STREAM_ID,
+    MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
@@ -320,6 +321,59 @@ impl MitiBoxClient {
                 expected: "rust_cache_cleanup",
             }),
         }
+    }
+
+    /// List stored snapshots and the references that protect them from cleanup.
+    pub async fn list_snapshots(&mut self) -> Result<SnapshotInventory, ClientError> {
+        self.require_snapshot_management().map_err(ClientError::Api)?;
+        let mut after = None;
+        let mut snapshots = Vec::new();
+        loop {
+            let reply = self.rpc(Request::ListSnapshots { after: after.clone() }).await?;
+            let Response::ListSnapshots(mut page) = reply else {
+                return Err(ClientError::UnexpectedResponse { expected: "list_snapshots" });
+            };
+            if page.schema_version != 1 || page.next_after.as_ref().is_some_and(|cursor| {
+                after.as_ref().is_some_and(|last| cursor <= last)
+                    || page.snapshots.last().map(|s| &s.snapshot_id) != Some(cursor)
+            }) {
+                return Err(ClientError::UnexpectedResponse { expected: "snapshot inventory v1 with an advancing cursor" });
+            }
+            snapshots.append(&mut page.snapshots);
+            after = page.next_after;
+            if after.is_none() {
+                return Ok(SnapshotInventory { schema_version: 1, snapshots, next_after: None });
+            }
+        }
+    }
+
+    /// Preview cleanup for a set of snapshot IDs or apply it with the preview's confirmation.
+    pub async fn snapshot_cleanup(
+        &mut self,
+        req: SnapshotCleanupRequest,
+    ) -> Result<SnapshotCleanupResponse, ClientError> {
+        self.require_snapshot_management()
+            .map_err(|err| ClientError::Api(err.with_operation_id(req.operation_id.clone())))?;
+        match self.rpc(Request::SnapshotCleanup(req)).await? {
+            Response::SnapshotCleanup(result) => Ok(result),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "snapshot_cleanup",
+            }),
+        }
+    }
+
+    fn require_snapshot_management(&self) -> Result<(), ApiError> {
+        let capability = Capability::SnapshotManagementV1;
+        let reason = if !capability.is_defined_in(self.server_hello.negotiated_version) {
+            "requires negotiated protocol version 1.4 or later"
+        } else if !self.supports(capability) {
+            self.capabilities()
+                .unsupported_reason(capability)
+                .unwrap_or("not supported by active daemon")
+        } else {
+            return Ok(());
+        };
+        Err(ApiError::unsupported_capability(capability, reason))
     }
 
     /// Stream a bounded snapshot archive to the daemon over a dedicated binary stream.

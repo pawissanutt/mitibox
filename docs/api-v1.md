@@ -1,8 +1,8 @@
-# MitiBox Local API Specification (v1.3)
+# MitiBox Local API Specification (v1.4)
 
-Status: **v1.3 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
+Status: **v1.4 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
 
-This document defines the versioned local Unix-socket API, wire framing, opaque identifier model, bounded snapshot import format, runtime adapter boundary, and downstream client pinning rules for MitiBox.
+This document defines the versioned local Unix-socket API, wire framing, opaque identifiers, snapshot import and cleanup, the runtime adapter boundary, and downstream client pinning rules for MitiBox.
 
 MitiBox is standalone and has **no dependency on Kithyard**, its board, a Git checkout, or an agent.
 
@@ -70,7 +70,7 @@ Every message on the Unix socket uses a fixed 9-byte big-endian binary header fo
 The very first frame sent by a client after connecting MUST be `ControlJson` carrying `Request::Hello`. Any other method or frame type before handshake fails with `invalid_request` / `malformed_frame` and closes the connection. Handshakes must complete within the daemon's handshake timeout (default 5s).
 
 ### 3.2 Version Negotiation (`major.minor`)
-- Current protocol version: **`1.3`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 3`, `MIN_SUPPORTED_MINOR = 0`).
+- Current protocol version: **`1.4`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 4`, `MIN_SUPPORTED_MINOR = 0`).
 - `major` MUST match exactly. A client sending `0.x` or `2.x` receives `ErrorCode::ProtocolVersionMismatch` with `client_version`, `server_version`, and `server_min_version` in `error.details`, and the connection closes.
 - Within matching `major`, `negotiated_minor = min(client.minor, server.minor)` provided `client.minor >= server_min_minor`.
 
@@ -87,6 +87,7 @@ Capabilities are enumerated in `Capability`:
 - `rust_cache_management_v1` — opt-in unified Rust cache governance exposing allocated vs logical storage status, limits, reuse/fallback metrics, active pins, and safe bounded cleanup across `dependencies`, `compiler_cache`, and `warm_seeds`
 - `trusted_development_v1` — explicit per-project trusted startup on rootless Podman (protocol 1.1)
 - `rust_build_backend_v1` — Rust backend selection (protocol 1.2). This means the runtime understands the option, not that Forge is installed.
+- `snapshot_management_v1` — snapshot inventory and confirmed cleanup (protocol 1.4). Clients negotiating 1.0–1.3 receive this capability in neither list and cannot call its methods.
 
 `ServerHello` and `DaemonStatus` always return both `capabilities.supported` and `capabilities.unsupported` (each with a human-readable `reason`).
 - If a client lists an unsupported capability in `HelloRequest.required_capabilities`, the handshake fails with `ErrorCode::UnsupportedCapability`.
@@ -129,8 +130,8 @@ Podman container IDs, OCI bundle paths, image references, and host storage paths
 | :--- | :--- | :--- |
 | `EnvironmentId` | `env_<16..=64 lowercase hex>` | Daemon-issued opaque environment identity |
 | `RunGeneration` | `u64` (`0` = never started, `>= 1` = run) | Monotonically incremented on every successful `StartEnvironment` |
-| `SnapshotId` | `snap_<16..=64 lowercase hex>` | Daemon-issued immutable snapshot identity |
-| `SnapshotDigest` | `sha256:<64 lowercase hex>` | Content-addressed SHA-256 of the raw snapshot archive |
+| `SnapshotId` | `snap_<16..=64 lowercase hex>` | Daemon-issued, content-addressed snapshot identity |
+| `SnapshotDigest` | `sha256:<64 lowercase hex>` | SHA-256 of the raw snapshot archive; also the format of an opaque cleanup confirmation token |
 | `OperationId` | `1..=128` ASCII `[A-Za-z0-9._:-]` (not `.` or `..`) | Client-supplied idempotency key for mutating operations |
 | `ShellId` | `sh_<16..=64 lowercase hex>` | Opaque interactive shell session identifier |
 | `ServiceStreamId` | `svc_<16..=64 lowercase hex>` | Opaque internal loopback service stream identifier |
@@ -177,7 +178,7 @@ Every error response carries `{ code, message, retryable, operation_id?, details
   - Destructive operations (`start`, `delete`, and unverified `stop` on ambiguous ownership) are blocked with `ErrorCode::Conflict` and structured `details` (`env_state`, `ownership_status: "ambiguous"`, `recovery`). Unrelated and foreign containers are never killed or removed, and internal host paths, raw container IDs, and ownership tokens are never leaked over the wire.
   - When external ambiguity is resolved cleanly (zero conflicting containers and verified-owned storage), restarting `mitiboxd` automatically reconciles the environment back to `stopped` and releases held capacity. (`missing_running_container` remains `uncertain` until confirmed via `stop`.)
 - **Duplicate `OperationId` handling**:
-  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `CreateDevelopmentEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`, `RustCacheCleanup`) carry an `OperationId`.
+  - Mutating requests (`ImportSnapshot`, `CreateEnvironment`, `CreateDevelopmentEnvironment`, `StartEnvironment`, `StopEnvironment`, `DeleteEnvironment`, `RustCacheCleanup`, and `SnapshotCleanup` apply) carry an `OperationId`.
   - The daemon computes a canonical SHA-256 fingerprint of the request and checks its bounded durable operation journal and in-flight map:
     - Same `OperationId` + identical fingerprint (completed) -> returns the cached response with `replayed: true` without executing the runtime mutation again (including across daemon restarts).
     - Same `OperationId` + identical fingerprint (currently in flight) -> awaits the single active execution and returns its response with `replayed: true`.
@@ -212,6 +213,23 @@ Every error response carries `{ code, message, retryable, operation_id?, details
   - Requires an `OperationId` (idempotent replay with `replayed: true` and `duplicate_operation_conflict` on parameter mismatch).
   - Supports `mode` (`inactive_over_budget`, `corrupt_and_incomplete`, `version_mismatch`, `targeted`, `all_inactive`), optional `store`, `project_id`, opaque `entry_id` (`rdep_...`, `rseed_...`, `<ns_id>`, or `<ns_id>:<action_key>`), optional `target_free_bytes`, and `dry_run`.
   - Never removes actively pinned entries, private source, or retained environment data. When budget pressure remains or a targeted entry is pinned, returns `within_budget: false` (when over budget), `skipped_pinned_entries`, `reclaimed_entry_count`, `skipped_pinned_count`, `details_truncated` (bounded to fit `MAX_FRAME_PAYLOAD_BYTES`), and an explicit `refusal_reason`. See [`docs/rust-cache-storage.md`](rust-cache-storage.md) for the full governance, shared-block accounting, and recovery specification.
+
+### 5.6 Snapshot Inventory and Cleanup (`snapshot_management_v1`)
+
+`list_snapshots` takes `params: {}` for the first page. When `next_after` is present, pass it as `params.after` to get the next page in snapshot ID order. Pages contain at most 128 items. The Rust client and CLI collect all pages. Each page reflects the current store, not a reservation. The response carries a `SnapshotInventory` with `schema_version: 1` and `snapshots`, an array of `SnapshotItem` values. Each item has `snapshot_id`, `digest` (null if unknown), `allocated_bytes`, known `project_ids`, referencing `environments` (compact `EnvironmentSummary` values), `seed_ids`, and `protected_reasons`.
+
+Project associations come from Rust or trusted development environments and dependent seeds. A snapshot ID identifies content, not project ownership. Protection reasons are `environment`, `in_flight_import`, `in_flight_create`, `dependent_seed`, and `uncertain_ownership`. Invalid archive/metadata pairs are protected even when no references are known.
+
+`snapshot_cleanup` takes `operation_id`, `snapshot_ids` (1–128 distinct IDs), `dry_run`, and optional `confirm`. There is no implicit scope: the daemon considers only the supplied IDs. Unknown IDs yield `not_found`. An invalid request, such as a dry run with a confirmation or an apply without one, yields `invalid_request`.
+
+1. Preview with `dry_run: true` and no `confirm`. The response identifies eligible `candidates` by ID and returns the `protected` items with their reasons. It includes an opaque `confirmation` in `sha256:<64 lowercase hex>` form only if at least one requested snapshot is eligible. A dry run does not delete or journal anything.
+2. Apply with `dry_run: false`, the same set of IDs, and `confirm` set to the preview's token. The stateless token binds the daemon, the sorted requested and eligible ID sets, and their snapshot incarnations. A token does not authorize a different set, changed eligibility, or a replacement snapshot with the same content ID; a mismatch returns `conflict`. Run a fresh preview before trying again.
+
+The `snapshot_cleanup` response includes `schema_version: 1`, `dry_run`, `candidates`, `protected`, `confirmation` (null without a token), `deleted`, `freed_bytes`, and `replayed`. On apply, `freed_bytes` counts `st_blocks * 512` for singly linked files actually removed, not the logical archive size or blocks still referenced by hard links. The in-memory fake runtime reports zero.
+
+Apply is journaled by `operation_id`. An exact retry of a completed apply returns the original `deleted` and `freed_bytes` with `replayed: true`. Do not add replayed bytes to a cleanup total again. If deletion is interrupted and snapshots remain, preview the remaining IDs and apply with a new operation ID. Importing again after cleanup can require a new upload even with the original import operation ID.
+
+The Rust client exposes `MitiBoxClient::list_snapshots` and `MitiBoxClient::snapshot_cleanup`. At the CLI, use `mitibox snapshot list`, then `mitibox snapshot cleanup --snapshot ID --dry-run`. Repeat `--snapshot` to select multiple IDs. To apply, repeat the same selection with `--confirm sha256:…` instead of `--dry-run`.
 
 ---
 
@@ -282,7 +300,7 @@ Downstream Rust consumers (for example, a standalone tool or a Kithyard client a
    mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    mitibox-protocol = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    ```
-   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.3`) are locked reproducibly.
+   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.4`) are locked reproducibly.
 
 3. **Language-agnostic contract pinning via golden fixtures**:
-   - Non-Rust clients can vendor the versioned wire fixtures under `fixtures/protocol/v1/` (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`) and verify their framing, capability checks, error codes, and JSON serialization against `PROTOCOL_VERSION = 1.3`.
+   - Non-Rust clients can vendor the versioned wire fixtures in `fixtures/protocol/v1/`, listed in `manifest.json`. Use them to verify framing, capability checks, error codes, and JSON serialization against protocol 1.4. `snapshot_management.json` covers inventory, cleanup preview, apply, and replay.

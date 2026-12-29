@@ -1045,3 +1045,185 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_lists_and_cleans_up_named_snapshots_against_fake_runtime() {
+    let bin = mitibox_bin();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Help and argument errors need no daemon.
+    let help = Command::new(bin)
+        .args(["snapshot", "cleanup", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for flag in ["--snapshot", "--dry-run", "--confirm", "--op-id"] {
+        assert!(help_text.contains(flag), "missing {flag}: {help_text}");
+    }
+
+    let missing_sock = dir.path().join("does-not-exist.sock");
+    let missing_sock = missing_sock.to_str().unwrap();
+    let id = "snap_0000000000000001";
+    let token = format!("sha256:{}", "0".repeat(64));
+    let mut too_many = vec!["--dry-run".to_string()];
+    for n in 0..129 {
+        too_many.extend(["--snapshot".to_string(), format!("snap_{n:016x}")]);
+    }
+    let cases: [(Vec<&str>, &str); 5] = [
+        (vec!["--dry-run"], "--snapshot"),
+        (vec!["--snapshot", id], "--dry-run"),
+        (
+            vec!["--snapshot", id, "--dry-run", "--confirm", &token],
+            "cannot be used with",
+        ),
+        (
+            vec!["--snapshot", id, "--snapshot", id, "--dry-run"],
+            "duplicate snapshot ID",
+        ),
+        (too_many.iter().map(String::as_str).collect(), "1..=128"),
+    ];
+    for (args, expected) in cases {
+        let out = Command::new(bin)
+            .args(["--socket", missing_sock, "snapshot", "cleanup"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "accepted {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+
+    let sock = dir.path().join("private/mitiboxd.sock");
+    let daemon = MitiBoxDaemon::start(
+        DaemonConfig::new(&sock),
+        Arc::new(FakeRuntime::default_fake()),
+    )
+    .await
+    .unwrap();
+    let sock_str = daemon.socket_path().to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .args(["--socket", &sock_str])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run_ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let run_json = |args: &[&str]| -> Value { serde_json::from_str(&run_ok(args)).unwrap() };
+
+    assert_eq!(run_ok(&["snapshot", "list"]), "(no snapshots)\n");
+    assert_eq!(
+        run_json(&["--json", "snapshot", "list"]),
+        serde_json::json!({ "schema_version": 1, "snapshots": [] })
+    );
+
+    let import = |contents: &str| {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("file.txt"), contents).unwrap();
+        let path = source.path().to_str().unwrap();
+        let imported = run_json(&["--json", "snapshot", "import", path, "--from-dir"]);
+        imported["snapshot"]["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let used = import("used by an environment\n");
+    let unused = import("not used\n");
+    let created = run_json(&["--json", "env", "create", "--snapshot", &used]);
+    let env_id = created["environment"]["env_id"].as_str().unwrap();
+
+    let listed = run_json(&["--json", "snapshot", "list"]);
+    let items = listed["snapshots"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let item = |id: &str| items.iter().find(|i| i["snapshot_id"] == id).unwrap();
+    assert_eq!(
+        item(&used)["protected_reasons"],
+        serde_json::json!(["environment"])
+    );
+    assert_eq!(item(&used)["environments"][0]["env_id"], env_id);
+    assert_eq!(item(&unused)["protected_reasons"], serde_json::json!([]));
+    let list_text = run_ok(&["snapshot", "list"]);
+    assert!(list_text.contains(env_id), "{list_text}");
+    assert!(list_text.contains("protected: used by an environment"));
+    assert!(list_text.contains("cleanup:     eligible"));
+
+    let select = [
+        "snapshot",
+        "cleanup",
+        "--snapshot",
+        &used,
+        "--snapshot",
+        &unused,
+    ];
+    let preview_args = [&["--json"][..], &select, &["--dry-run"]].concat();
+    let preview = run_json(&preview_args);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["candidates"], serde_json::json!([unused]));
+    assert_eq!(preview["protected"][0]["snapshot_id"], used.as_str());
+    assert_eq!(preview["deleted"], serde_json::json!([]));
+    let confirmation = preview["confirmation"].as_str().unwrap();
+
+    let preview_text = run_ok(&preview_args[1..]);
+    assert!(
+        preview_text.contains("nothing was deleted"),
+        "{preview_text}"
+    );
+    assert!(preview_text.contains(confirmation), "{preview_text}");
+
+    let wrong = run(&[&select[..], &["--confirm", &token]].concat());
+    assert!(!wrong.status.success());
+    let wrong_err = String::from_utf8_lossy(&wrong.stderr);
+    assert!(
+        wrong_err.contains("[conflict]") && wrong_err.contains("with `--dry-run`"),
+        "{wrong_err}"
+    );
+    let after_wrong = run_json(&["--json", "snapshot", "list"]);
+    assert_eq!(after_wrong["snapshots"].as_array().unwrap().len(), 2);
+
+    let apply = [
+        &["--json"][..],
+        &select[..],
+        &[
+            "--confirm",
+            confirmation,
+            "--op-id",
+            "op_cli_snapshot_cleanup_1",
+        ],
+    ]
+    .concat();
+    let applied = run_json(&apply);
+    assert_eq!(applied["deleted"], serde_json::json!([unused]));
+    assert_eq!(applied["replayed"], false);
+    let replayed = run_json(&apply);
+    assert_eq!(replayed["deleted"], applied["deleted"]);
+    assert_eq!(replayed["freed_bytes"], applied["freed_bytes"]);
+    assert_eq!(replayed["replayed"], true);
+    let replayed_text = run_ok(&apply[1..]);
+    assert!(
+        replayed_text.contains("replayed:     yes"),
+        "{replayed_text}"
+    );
+
+    let remaining = run_json(&["--json", "snapshot", "list"]);
+    assert_eq!(remaining["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["snapshots"][0]["snapshot_id"], used.as_str());
+
+    let gone = run(&["snapshot", "cleanup", "--snapshot", &unused, "--dry-run"]);
+    assert!(!gone.status.success());
+    let gone_err = String::from_utf8_lossy(&gone.stderr);
+    assert!(
+        gone_err.contains("[not_found]") && gone_err.contains("mitibox snapshot list"),
+        "{gone_err}"
+    );
+
+    daemon.shutdown().await;
+}

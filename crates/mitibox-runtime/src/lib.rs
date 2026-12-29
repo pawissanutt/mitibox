@@ -18,6 +18,7 @@ pub mod rust_deps;
 pub mod rust_forge;
 pub mod rust_warm_seed;
 pub mod snapshot;
+pub mod retention;
 
 pub use adapter::{
     ProvisionedStorage, RuntimeAdapter, RuntimeCreateEnv, RuntimeImportSnapshot, RuntimeInfo,

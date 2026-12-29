@@ -16,7 +16,24 @@
           }
         }
       },
-      "expected_negotiated_version": { "major": 1, "minor": 0 }
+      "expected_negotiated_version": { "major": 1, "minor": 0 },
+      "forbidden_capabilities": ["snapshot_management_v1"]
+    },
+    {
+      "name": "v1_3_client_does_not_receive_snapshot_management",
+      "request": {
+        "request_id": 1,
+        "request": {
+          "method": "hello",
+          "params": {
+            "client_version": { "major": 1, "minor": 3 },
+            "client_name": "strict-v1-3-client",
+            "required_capabilities": []
+          }
+        }
+      },
+      "expected_negotiated_version": { "major": 1, "minor": 3 },
+      "forbidden_capabilities": ["snapshot_management_v1"]
     },
     {
       "name": "newer_minor_v1_5_client_negotiates_down_to_server_minor",
@@ -31,7 +48,7 @@
           }
         }
       },
-      "expected_negotiated_version": { "major": 1, "minor": 3 }
+      "expected_negotiated_version": { "major": 1, "minor": 4 }
     }
   ],
   "required_unsupported_capabilities_on_fake_runtime": [

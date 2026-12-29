@@ -3,7 +3,7 @@
 //! Invariants:
 //! - Every mutating transition writes its durable intent (`Creating`/`Starting`/`Stopping`/`Deleting`
 //!   plus `PendingOperation`) to `DaemonStateStore` BEFORE invoking `RuntimeAdapter`.
-//! - No mutex is held across `.await` or blocking runtime subprocess calls (`spawn_blocking`).
+//! - The daemon core mutex is released before awaiting runtime calls (`spawn_blocking`).
 //! - Host capacity is reserved atomically BEFORE start and released ONLY after verified exit or
 //!   verified start rollback.
 //! - Ambiguous ownership or storage ALWAYS transitions to `EnvironmentState::Uncertain`, blocks
@@ -58,6 +58,8 @@ pub enum DaemonError {
     #[error("startup reconciliation failed: {0}")]
     Reconcile(#[from] ApiError),
 }
+
+mod snapshots;
 
 type OpResult = Result<Response, ApiError>;
 
@@ -164,6 +166,7 @@ pub struct LifecycleManager {
     service_streams: Arc<ServiceStreamLimiter>,
     shells: Arc<ShellManager>,
     core: Mutex<DaemonCore>,
+    snapshot_gate: snapshots::SnapshotGate,
 }
 
 impl LifecycleManager {
@@ -195,10 +198,18 @@ impl LifecycleManager {
         shell_limits: ShellLimits,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Result<Self, DaemonError> {
-        let (store, persisted) = match state_dir {
+        let (store, mut persisted) = match state_dir {
             Some(dir) => DaemonStateStore::open_persistent(dir)?,
             None => DaemonStateStore::ephemeral(),
         };
+        // Upgrade older state while project information is still available.
+        for rec in persisted.environments.values() {
+            let project = rec.development.as_ref().and_then(|d| d.project_id.as_ref())
+                .or_else(|| rec.rust_config.as_ref().map(|r| &r.project_id));
+            if let Some(project) = project {
+                persisted.snapshot_projects.entry(rec.snapshot_digest.clone()).or_default().insert(project.clone());
+            }
+        }
         let instance_id = persisted.instance_id.clone();
         let journal = OperationJournal::from_persisted(max_journal_entries, persisted.operations.clone());
         let capacity = CapacityLedger::new(host_capacity);
@@ -209,6 +220,7 @@ impl LifecycleManager {
             access: Arc::new(AccessRegistry::new()),
             service_streams: Arc::new(ServiceStreamLimiter::new(max_total_service_streams)),
             shells: ShellManager::new(shell_limits),
+            snapshot_gate: snapshots::SnapshotGate::default(),
             core: Mutex::new(DaemonCore {
                 store,
                 persisted,
@@ -282,6 +294,26 @@ impl LifecycleManager {
         let rt_info = self.runtime.info();
         if !rt_info.capabilities.supports(Capability::LifecycleV1) {
             return Ok(());
+        }
+
+        // A crash after unpublishing a pair can leave an old import reply on disk.
+        if rt_info.capabilities.supports(Capability::SnapshotManagementV1) {
+            let live = self.call_runtime(|rt| rt.list_snapshots()).await?;
+            let mut core = self.core.lock().await;
+            let live: HashSet<_> = live.into_iter().map(|m| m.digest).collect();
+            core.journal.retain_imports(|meta| live.contains(&meta.digest));
+            // Before 1.4, the last project association may survive only in a create reply.
+            let persisted = &mut core.persisted;
+            for op in &persisted.operations {
+                let Response::CreateEnvironment(r) = &op.response else { continue };
+                let env = &r.environment;
+                if !live.contains(&env.snapshot_digest) { continue; }
+                let project = env.development.as_ref().and_then(|d| d.project_id.as_ref())
+                    .or_else(|| env.rust.as_ref().map(|r| &r.dependency_reuse.project_id));
+                if let Some(project) = project {
+                    persisted.snapshot_projects.entry(env.snapshot_digest.clone()).or_default().insert(project.clone());
+                }
+            }
         }
 
         let observed = self
@@ -1234,8 +1266,12 @@ impl LifecycleManager {
             BeginOp::Proceed(t) => t,
         };
 
+        let pin = self.pin_upload(req.declared_digest.clone()).await;
         let res = match self
-            .call_runtime(move |rt| rt.import_snapshot(req))
+            .call_runtime(move |rt| {
+                let _pin = pin;
+                rt.import_snapshot(req)
+            })
             .await
         {
             Ok(snapshot) => {
@@ -1380,6 +1416,7 @@ impl LifecycleManager {
             timings: DevelopmentTimings::default(),
         };
         let op_id = req.operation_id;
+        let pin = self.pin_snapshot(snapshots::Pin::Create(req.snapshot_id.clone())).await;
         let snapshot_meta = {
             let snaps = self.call_runtime(|rt| rt.list_snapshots()).await?;
             snaps
@@ -1435,6 +1472,9 @@ impl LifecycleManager {
                 capacity_reserved: false,
                 uncertain_kind: None,
             };
+            if let Some(project) = report.project_id.as_ref().or_else(|| req.rust.as_ref().map(|r| &r.project_id)) {
+                core.persisted.snapshot_projects.entry(rec.snapshot_digest.clone()).or_default().insert(project.clone());
+            }
             core.persisted.environments.insert(env_id.clone(), rec);
             if let Err(e) = core.save() {
                 core.persisted.environments.remove(&env_id);
@@ -1443,6 +1483,7 @@ impl LifecycleManager {
             (env_id, storage_ownership)
         };
 
+        drop(pin); // The durable Creating record now protects the snapshot.
         let rt_req = RuntimeCreateEnv {
             snapshot_id: req.snapshot_id,
             name: req.name,

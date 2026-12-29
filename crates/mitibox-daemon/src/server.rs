@@ -729,6 +729,8 @@ async fn handle_connection(
             | Request::StartEnvironment { .. }
             | Request::StopEnvironment { .. }
             | Request::DeleteEnvironment { .. }
+            | Request::ListSnapshots { .. }
+            | Request::SnapshotCleanup(_)
             | Request::RustCacheCleanup(_) => {
                 // Spawn mutating lifecycle operations detached so client disconnects leave work
                 // running AND concurrent service streams on the same socket stay responsive.
@@ -1202,6 +1204,7 @@ async fn handle_import_snapshot_mux(
         .await;
     }
 
+    let upload_pin = state.lifecycle.pin_upload(req.declared_digest.clone()).await;
     match state
         .lifecycle
         .check_duplicate_before_work(&req.operation_id, &fingerprint)
@@ -1279,6 +1282,7 @@ async fn handle_import_snapshot_mux(
     let wtx = writer_tx.clone();
     let streams_for_guard = conn_streams.clone();
     stream_tasks.spawn(async move {
+        let _upload_pin = upload_pin;
         let _guard = UploadCloseGuard {
             stream_id,
             streams: streams_for_guard,
@@ -1399,6 +1403,13 @@ async fn dispatch_request(
     request.check_backend_version(negotiated)?;
     let fingerprint = request.canonical_fingerprint();
     let lifecycle = state.lifecycle.clone();
+    if matches!(request, Request::ListSnapshots { .. } | Request::SnapshotCleanup(_)) {
+        let capability = Capability::SnapshotManagementV1;
+        if !capability.is_defined_in(negotiated) || !lifecycle.runtime().info().capabilities.supports(capability) {
+            return Err(ApiError::unsupported_capability(capability,
+                "snapshot management requires protocol 1.4 and runtime support"));
+        }
+    }
 
     let mut response = match request {
         Request::Hello(_) => Err(ApiError::new(
@@ -1407,6 +1418,8 @@ async fn dispatch_request(
         )),
         Request::Status => lifecycle.status().await.map(Response::Status),
         Request::ImportSnapshot(_) => unreachable!("handled in streaming path"),
+        Request::ListSnapshots { after } => lifecycle.list_snapshots(after).await,
+        Request::SnapshotCleanup(req) => lifecycle.snapshot_cleanup(req, fingerprint).await,
         Request::CreateEnvironment(req) => tokio::spawn(async move {
             lifecycle.create_environment(req, fingerprint).await
         })

@@ -14,7 +14,7 @@ From a verified, unpacked Linux bundle, run `./bin/mitibox daemon setup --bundle
 
 - [`docs/install.md`](docs/install.md): Standalone bundle installation, existing-installation detection, rollback, and how to build a bundle.
 - [`docs/doctor.md`](docs/doctor.md): The versioned `mitibox doctor --json` setup check: statuses, codes and steps.
-- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.3`, compatible with `v1.0` through `v1.2`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
+- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.4`, compatible with `v1.0` through `v1.3`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
 - [`docs/rust-forge.md`](docs/rust-forge.md): Prepare pinned Prism Forge tools offline and prewarm compiled units for independent trusted environments. Plain Cargo remains the default.
@@ -26,7 +26,7 @@ From a verified, unpacked Linux bundle, run `./bin/mitibox daemon setup --bundle
 - [`profiles/rust-shell/`](profiles/rust-shell/): Opt-in reproducible offline Rust OCI profile (`Containerfile` and digest-pinned `build-local-profile.sh`).
 - [`examples/offline-node-web/`](examples/offline-node-web/): Self-contained offline Node.js HTTP + WebSocket + TCP half-close example project and offline dependency prep instructions.
 - [`examples/offline-rust-app/`](examples/offline-rust-app/): Minimal offline Rust app template and dependency preparation guide.
-- [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`).
+- [`fixtures/protocol/v1/`](fixtures/protocol/v1/): Versioned golden JSON contract fixtures (`manifest.json`, `client_compatibility.json`, `version_mismatch.json`, `malformed_inputs.json`, `duplicate_requests.json`, `shell_pty_sessions.json`, `service_streams.json`, `snapshot_management.json`).
 - [`fixtures/doctor/v1/`](fixtures/doctor/v1/): One golden `mitibox doctor --json` report per setup problem.
 - [`fixtures/daemon/v1/`](fixtures/daemon/v1/): Launcher examples of `mitibox daemon --json` status, approval and rollback reports.
 - [`fixtures/rust-warm-seed/`](fixtures/rust-warm-seed/): Self-contained multi-crate Rust regression fixture (local path crate, build script file/env tracking, removable module) for warm seed CoW tests.
@@ -144,7 +144,21 @@ mitibox cache cleanup --mode corrupt-and-incomplete
 mitibox cache status --offline --state-dir "$HOME/.local/share/mitibox"
 ```
 
-Every control-plane, inspect, HTTP, and WebSocket subcommand accepts `--json` for scripting and `--socket <path>` / `MITIBOX_SOCKET` to target a specific daemon socket. Run `mitibox --help`, `mitibox env --help`, `mitibox shell --help`, `mitibox service --help`, or `mitibox cache --help` for full usage.
+List stored snapshots and delete the ones you no longer need. Cleanup only considers the IDs you name, and MitiBox never deletes snapshots on its own:
+
+```bash
+mitibox snapshot list
+mitibox snapshot cleanup --snapshot "$SNAP_ID" --dry-run
+mitibox snapshot cleanup --snapshot "$SNAP_ID" --confirm "$CONFIRMATION"
+```
+
+1. Run `snapshot list`. Each entry shows its digest, allocated bytes, any known projects, environments and Rust seeds, and whether it is eligible for cleanup or why it is protected.
+2. Run `snapshot cleanup` with `--dry-run` and 1 to 128 different `--snapshot` IDs. It lists the eligible and protected snapshots, and prints a confirmation value if any are eligible. Nothing is deleted.
+3. Set `CONFIRMATION` to the value you reviewed. Run the command again with the same IDs, replacing `--dry-run` with `--confirm` and that value. If the set of eligible snapshots has changed, the command fails with `conflict`; run a new dry run.
+
+A snapshot is protected while an environment uses it, while it is being imported or used to create an environment, while a Rust seed depends on it, or while its ownership is uncertain. To be able to retry a confirmed cleanup, for example after a lost connection, pass `--op-id` on the first run and reuse it. A completed cleanup replays its original result without deleting anything more. If interrupted mid-deletion, list the remaining IDs and confirm a new preview.
+
+Every control-plane, inspect, HTTP, and WebSocket subcommand accepts `--json` for scripting and `--socket <path>` / `MITIBOX_SOCKET` to target a specific daemon socket. Run `mitibox --help`, `mitibox env --help`, `mitibox shell --help`, `mitibox service --help`, `mitibox cache --help`, or `mitibox snapshot --help` for full usage.
 
 ### Trusted development (optional)
 
@@ -250,7 +264,7 @@ cargo test -p mitibox-runtime --test rust_compiler_cache_host   # Real-Cargo hos
 cargo test -p mitibox-daemon --test rust_warm_seeds             # Opt-in warm Cargo seed trust, policy, fallback, and refusal rules
 cargo test -p mitibox-runtime --test rust_cache_storage         # Bounded Rust cache budgets, pins, concurrency, crash recovery, versions
 cargo test -p mitibox-daemon --test rust_cache_governance       # Local API cache status/cleanup, restart reconciliation, disabled stores
-cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, shell, service, cache, errors
+cargo test -p mitibox-cli --test cli_smoke                      # Standalone CLI help, lifecycle, snapshots, shell, service, cache, errors
 cargo test -p mitibox-cli doctor                                # Setup check verdicts and golden reports
 cargo test -p mitibox-cli --test doctor_install                 # Bundle install, repair, rollback and doctor in a disposable home
 cargo clippy --workspace --all-targets -- -D warnings           # Strict lint check

@@ -10,7 +10,8 @@ use mitibox_protocol::{
     DevelopmentMode, EnvironmentState, ErrorCode, Frame, FrameLimits, FrameType, HelloRequest,
     ImportSnapshotRequest, OpenServiceStreamRequest, OpenShellRequest, OperationId, ProjectId,
     ProtocolVersion, Request, RequestEnvelope, ResourceProfile, Response, ResponseEnvelope,
-    RunGeneration, ShellMode, SnapshotDigest, SnapshotFormat, CONTROL_STREAM_ID, PROTOCOL_VERSION,
+    RunGeneration, ShellMode, SnapshotCleanupRequest, SnapshotDigest, SnapshotFormat,
+    CONTROL_STREAM_ID, PROTOCOL_VERSION,
 };
 use mitibox_runtime::{FakeRuntime, UstarBuilder};
 use serde_json::Value;
@@ -91,6 +92,19 @@ async fn fixture_client_compatibility_and_no_podman_handles_leaked() {
                 assert_eq!(hello.negotiated_version, expected, "case {case_name}");
                 assert!(hello.runtime.ready);
                 assert!(hello.runtime.is_test_runtime);
+                if let Some(forbidden) = case["forbidden_capabilities"].as_array() {
+                    let status = control_rpc(&mut stream, 2, Request::Status).await;
+                    assert_eq!(status["response"]["kind"], "status");
+                    let status_capabilities = &status["response"]["data"]["capabilities"];
+                    for name in forbidden {
+                        let cap: Capability = serde_json::from_value(name.clone()).unwrap();
+                        assert!(!hello.capabilities.supports(cap));
+                        assert!(hello.capabilities.unsupported_reason(cap).is_none());
+                        assert!(!status_capabilities
+                            .to_string()
+                            .contains(name.as_str().unwrap()));
+                    }
+                }
             }
             other => panic!("case {case_name}: unexpected outcome {other:?}"),
         }
@@ -100,6 +114,7 @@ async fn fixture_client_compatibility_and_no_podman_handles_leaked() {
     let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
     assert!(client.supports(Capability::LifecycleV1));
     assert!(client.supports(Capability::SnapshotImportV1));
+    assert!(client.supports(Capability::SnapshotManagementV1));
     assert!(client.supports(Capability::StreamCancellationV1));
 
     for cap_val in fixture["required_unsupported_capabilities_on_fake_runtime"]
@@ -781,6 +796,25 @@ async fn snapshot_upload_supports_multi_chunk_flow_control_and_explicit_cancella
         other => panic!("expected Cancelled error, got {other:?}"),
     }
 
+    // A concurrent reimport of the first archive pins it before the first byte arrives.
+    let ready = control_rpc(&mut raw, 3, Request::ImportSnapshot(ImportSnapshotRequest {
+        operation_id: OperationId::parse("op_pending_reimport").unwrap(),
+        format: SnapshotFormat::UstarV1,
+        declared_bytes: big_archive.len() as u64,
+        declared_digest: imported.snapshot.digest,
+    })).await;
+    assert_eq!(ready["response"]["kind"], "import_snapshot_upload_ready");
+    let preview = client.snapshot_cleanup(SnapshotCleanupRequest {
+        operation_id: OperationId::parse("while-uploading").unwrap(),
+        snapshot_ids: vec![imported.snapshot.snapshot_id],
+        dry_run: true,
+        confirm: None,
+    }).await.unwrap();
+    assert_eq!(preview.protected[0].protected_reasons,
+        [mitibox_protocol::SnapshotProtection::InFlightImport]);
+    assert!(preview.confirmation.is_none());
+    drop(raw);
+
     // Confirm only the first snapshot was persisted (cancelled one was discarded).
     let status = client.status().await.unwrap();
     assert_eq!(status.snapshot_count, 1);
@@ -794,6 +828,7 @@ fn fixture_manifest_and_service_streams_contract_are_complete_and_valid() {
     let proto_ver: ProtocolVersion =
         serde_json::from_value(manifest["protocol_version"].clone()).unwrap();
     assert_eq!(proto_ver, PROTOCOL_VERSION);
+    assert_eq!(manifest["contract_version"], PROTOCOL_VERSION.to_string());
     assert_eq!(
         manifest["crate_version"].as_str().unwrap(),
         env!("CARGO_PKG_VERSION")
@@ -842,4 +877,169 @@ fn fixture_manifest_and_service_streams_contract_are_complete_and_valid() {
             "invalid service stream target '{name}' must fail validation"
         );
     }
+}
+
+#[test]
+fn fixture_snapshot_management_round_trips_strict_wire_shapes() {
+    let fixture = load_fixture("snapshot_management.json");
+    let cap: Capability = serde_json::from_value(fixture["capability"].clone()).unwrap();
+    assert_eq!(cap, Capability::SnapshotManagementV1);
+    assert_eq!(cap.to_string(), fixture["capability"].as_str().unwrap());
+
+    for case in fixture["exchanges"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let request: RequestEnvelope = serde_json::from_value(case["request"].clone()).unwrap();
+        let response: ResponseEnvelope = serde_json::from_value(case["response"].clone()).unwrap();
+        assert_eq!(request.request_id, response.request_id, "{name}");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            case["request"],
+            "{name}"
+        );
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            case["response"],
+            "{name}"
+        );
+        match (&request.request, &response.outcome) {
+            (
+                Request::ListSnapshots { after: None },
+                ResponseOutcome::Ok {
+                    response: Response::ListSnapshots(_),
+                },
+            ) => {}
+            (
+                Request::SnapshotCleanup(req),
+                ResponseOutcome::Ok {
+                    response: Response::SnapshotCleanup(result),
+                },
+            ) => {
+                assert_eq!(req.validate(), Ok(()), "{name}");
+                assert_eq!(req.dry_run, result.dry_run, "{name}");
+            }
+            _ => panic!("{name}: unexpected request or response kind"),
+        }
+    }
+
+    for case in fixture["invalid_requests"].as_array().unwrap() {
+        let req: SnapshotCleanupRequest = serde_json::from_value(case["params"].clone()).unwrap();
+        assert!(req.validate().is_err(), "{}", case["name"]);
+    }
+
+    let mut params = fixture["exchanges"][1]["request"]["request"]["params"].clone();
+    for field in fixture["forbidden_scope_fields"].as_array().unwrap() {
+        let name = field.as_str().unwrap();
+        params[name] = Value::Bool(true);
+        assert!(
+            serde_json::from_value::<SnapshotCleanupRequest>(params.clone()).is_err(),
+            "{name}"
+        );
+        params.as_object_mut().unwrap().remove(name);
+    }
+}
+
+#[tokio::test]
+async fn fixture_snapshot_management_gates_old_clients_and_replays_apply() {
+    let fixture = load_fixture("snapshot_management.json");
+    let preview: RequestEnvelope =
+        serde_json::from_value(fixture["exchanges"][1]["request"].clone()).unwrap();
+    let Request::SnapshotCleanup(mut preview) = preview.request else {
+        panic!("expected snapshot_cleanup fixture");
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("private/mitiboxd.sock");
+    let daemon = MitiBoxDaemon::start(
+        DaemonConfig::new(&sock),
+        Arc::new(FakeRuntime::default_fake()),
+    )
+    .await
+    .unwrap();
+    let mut legacy = MitiBoxClient::connect_with_config(
+        daemon.socket_path(),
+        ClientConfig {
+            client_version: ProtocolVersion::new(1, 3),
+            ..ClientConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        legacy.list_snapshots().await,
+        Err(ClientError::Api(err)) if err.code == ErrorCode::UnsupportedCapability
+    ));
+    assert!(matches!(
+        legacy.snapshot_cleanup(preview.clone()).await,
+        Err(ClientError::Api(err)) if err.code == ErrorCode::UnsupportedCapability
+            && err.operation_id.as_ref() == Some(&preview.operation_id)
+    ));
+
+    let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
+    let mut imported = Vec::new();
+    for i in 0..2 {
+        let snapshot = client
+            .import_snapshot(
+                OperationId::parse(format!("wire-snapshot-{i}")).unwrap(),
+                SnapshotFormat::UstarV1,
+                &build_sample_archive(format!("console.log({i});\n").as_bytes()),
+            )
+            .await
+            .unwrap();
+        imported.push(snapshot.snapshot);
+    }
+    let inventory = client.list_snapshots().await.unwrap();
+    assert_eq!(inventory.schema_version, 1);
+    assert_eq!(inventory.snapshots.len(), 2);
+    assert!(inventory.snapshots.iter().any(|item| {
+        item.snapshot_id == imported[0].snapshot_id
+            && item.digest.as_ref() == Some(&imported[0].digest)
+            && item.protected_reasons.is_empty()
+    }));
+
+    preview.snapshot_ids = vec![imported[0].snapshot_id.clone()];
+    let planned = client.snapshot_cleanup(preview.clone()).await.unwrap();
+    assert!(planned.dry_run);
+    assert_eq!(planned.candidates, preview.snapshot_ids);
+    assert!(planned.deleted.is_empty());
+    assert_eq!(planned.freed_bytes, 0);
+    assert!(!planned.replayed);
+
+    let mut apply = preview;
+    apply.dry_run = false;
+    apply.confirm = Some(
+        planned
+            .confirmation
+            .expect("eligible snapshots yield a token"),
+    );
+    let result = client.snapshot_cleanup(apply.clone()).await.unwrap();
+    assert!(!result.dry_run);
+    assert_eq!(result.deleted, apply.snapshot_ids);
+    assert_eq!(
+        result.freed_bytes, 0,
+        "fake runtime stores no snapshot files"
+    );
+    assert!(!result.replayed);
+    let replay = client.snapshot_cleanup(apply).await.unwrap();
+    assert_eq!(
+        replay,
+        mitibox_protocol::SnapshotCleanupResponse {
+            replayed: true,
+            ..result
+        }
+    );
+    let remaining = client.list_snapshots().await.unwrap();
+    assert_eq!(remaining.snapshots.len(), 1);
+    assert_eq!(remaining.snapshots[0].snapshot_id, imported[1].snapshot_id);
+
+    let missing = SnapshotCleanupRequest {
+        operation_id: OperationId::parse("wire-missing-snapshot").unwrap(),
+        snapshot_ids: vec![imported[0].snapshot_id.clone()],
+        dry_run: true,
+        confirm: None,
+    };
+    assert!(matches!(
+        client.snapshot_cleanup(missing).await,
+        Err(ClientError::Api(err)) if err.code == ErrorCode::NotFound
+    ));
+    daemon.shutdown().await;
 }

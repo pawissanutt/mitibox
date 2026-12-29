@@ -6,6 +6,7 @@ use crate::ids::{
     EnvironmentId, OperationId, ProjectId, RunGeneration, ServiceStreamId, ShellId, SnapshotDigest,
     SnapshotId,
 };
+use crate::snapshots::{SnapshotCleanupRequest, SnapshotCleanupResponse, SnapshotInventory};
 use crate::types::{
     validate_env_name, Capability, CapabilitySet, DaemonLimits, DaemonStatus, DeclaredService,
     EnvironmentDetail, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RuntimeHealth,
@@ -442,6 +443,11 @@ pub enum Request {
     Hello(HelloRequest),
     Status,
     ImportSnapshot(ImportSnapshotRequest),
+    ListSnapshots {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<SnapshotId>,
+    },
+    SnapshotCleanup(SnapshotCleanupRequest),
     CreateEnvironment(CreateEnvironmentRequest),
     CreateDevelopmentEnvironment(CreateDevelopmentEnvironmentRequest),
     ListEnvironments,
@@ -535,6 +541,7 @@ impl Request {
     pub fn operation_id(&self) -> Option<&OperationId> {
         match self {
             Self::ImportSnapshot(r) => Some(&r.operation_id),
+            Self::SnapshotCleanup(r) if !r.dry_run => Some(&r.operation_id),
             Self::CreateEnvironment(r) => Some(&r.operation_id),
             Self::CreateDevelopmentEnvironment(r) => Some(&r.create.operation_id),
             Self::StartEnvironment { operation_id, .. }
@@ -562,6 +569,8 @@ pub enum Response {
     Status(DaemonStatus),
     ImportSnapshotUploadReady(ImportSnapshotUploadReady),
     ImportSnapshot(ImportSnapshotResponse),
+    ListSnapshots(SnapshotInventory),
+    SnapshotCleanup(SnapshotCleanupResponse),
     CreateEnvironment(CreateEnvironmentResponse),
     ListEnvironments {
         environments: Vec<EnvironmentSummary>,

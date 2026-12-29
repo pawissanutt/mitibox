@@ -1250,7 +1250,8 @@ fn build_seed(req: &BuildRustWarmSeedRequest, kind: SeedKind) -> Result<BuiltRus
         reservation = reserve(actual_sealed_alloc, "warm_seed_build_exact")?;
     }
 
-    // Atomic publish via rename + parent fsync.
+    // Serialize publication with the snapshot dependency scan and unlink.
+    let _publish_guard = crate::retention::seed_publish_guard(&req.state_dir)?;
     if let Err(e) = fs::rename(&stage_root, &final_seed_dir) {
         if final_seed_dir.exists() {
             let (_, existing_manifest) =
@@ -2643,12 +2644,12 @@ pub fn fallback_warm_seed_report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::snapshot::UstarBuilder;
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn make_synthetic_seed(
+    pub(crate) fn make_synthetic_seed(
         state_dir: &Path,
         project_id: &str,
         boundary: &str,
