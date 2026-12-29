@@ -87,7 +87,8 @@ own outputs into the seed store.
    Failed builds publish nothing.
 3. **Post-build audit & immutability**:
    - Discards `backing/home` completely (no secret-bearing homes).
-   - Verifies `backing/data` contains only `cargo-target` (no unrelated service state).
+   - Rejects unrelated state in `backing/data`. A Forge producer can also write `forge/`, but a
+     target seed keeps only `cargo-target` from that directory, not the Forge home or unit store.
    - Removes `.cargo-lock` if present and breaks legitimate Cargo-internal hardlinks
      (`target/debug/deps/<bin>-<hash>` <-> `target/debug/<bin>`) into independent copies while
      preserving exact nanosecond `mtime`s and rejecting any hardlink escaping `target_dir`.
