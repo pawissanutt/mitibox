@@ -97,7 +97,7 @@ impl From<Plan> for RustStoragePreflightRequest {
             dependency_bytes: bytes(p.dependency_mib),
             staging_bytes: p.staging_mib.map(bytes),
             scratch_free_bytes: if p.dependency_mib > 0 {
-                doctor::probe::available_bytes(&std::env::temp_dir())
+                doctor::probe::scratch_available_bytes(&std::env::temp_dir())
             } else {
                 None
             },

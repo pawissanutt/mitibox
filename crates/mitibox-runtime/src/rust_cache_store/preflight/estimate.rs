@@ -90,10 +90,7 @@ pub(super) fn estimate(r: &Request) -> Result<Estimate, ApiError> {
     let growth = add(copies, r.private_growth_bytes.unwrap_or(0))?;
     let invalidated = add(growth, r.invalidation_bytes.unwrap_or(0))?;
     // quotafs charges file lengths and entries, not exclusive CoW blocks.
-    let private_peak = add(
-        r.retained_bytes,
-        r.quota_growth_bytes.unwrap_or(0).max(copies),
-    )?;
+    let private_peak = add(r.retained_bytes, r.quota_growth_bytes.unwrap_or(0))?;
     // The producer's quota is clamped to its shared reservation less manifest space.
     let seed_peak = match r.seed_quota_bytes {
         Some(quota) => seed_peak.max(add(quota, MANIFEST_HEADROOM_BYTES)?),

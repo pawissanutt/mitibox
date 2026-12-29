@@ -1020,6 +1020,17 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
     assert!(lower_text.contains("known subtotal"));
     assert!(short_text.contains("Project cache: raise the cap"));
     assert!(short_text.contains("Temporary filesystem:"));
+    let bad_scratch = Command::new(bin)
+        .env("TMPDIR", corrupt.join("bundle.manifest.json"))
+        .args(["--socket", &sock_str, "rust", "preflight", "--project", "cli-rust"])
+        .args(cold_args)
+        .args(["--dependency-mib", "1", "--staging-mib", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_scratch.status.code(), Some(3));
+    let result: Value = serde_json::from_slice(&bad_scratch.stdout).unwrap();
+    assert_eq!(result["verdict"], "uncertain");
+    assert!(result["request"]["scratch_free_bytes"].is_null());
 
     // Startup reconciliation already cleaned `.staging-999999-cli`, leaving corrupt bundle.
     assert!(!incomplete.exists());

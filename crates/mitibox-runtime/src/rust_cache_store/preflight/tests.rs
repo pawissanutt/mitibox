@@ -70,6 +70,9 @@ fn store_copies_are_private_but_target_growth_is_not_inferred_from_a_full_copy()
     assert_eq!(store.peaks.peak_bytes, 25 * MIB);
     assert_eq!(store.project.additional_bytes, 14 * MIB + 65536);
     assert_eq!(store.private_peak_bytes, 9 * MIB);
+    // The sealed allocation includes a manifest not copied into the environment.
+    r.quota_growth_bytes = Some(5 * MIB - 4096);
+    assert_eq!(plan(&r).private_peak_bytes, 5 * MIB - 4096);
     for mode in [Mode::CargoTarget, Mode::ForgeTarget] {
         r.mode = mode;
         r.quota_growth_bytes = Some(4 * MIB);
