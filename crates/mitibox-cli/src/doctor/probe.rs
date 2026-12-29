@@ -682,7 +682,7 @@ fn closest_existing(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-fn available_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn available_bytes(path: &Path) -> Option<u64> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: `path` is NUL-terminated and `stat` is writable; it is read only after success.

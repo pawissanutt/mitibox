@@ -983,7 +983,10 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
             .output()
             .unwrap()
     };
-    let cold_args = ["--mode", "cold", "--private-growth-mib", "24", "--invalidation-mib", "8"];
+    let cold_args = [
+        "--mode", "cold", "--private-growth-mib", "24", "--invalidation-mib", "8",
+        "--quota-growth-mib", "34",
+    ];
     let cold = preflight(&[&cold_args[..], &["--json"]].concat());
     assert!(cold.status.success(), "{}", String::from_utf8_lossy(&cold.stderr));
     let plan: Value = serde_json::from_slice(&cold.stdout).unwrap();
@@ -999,6 +1002,7 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
     let seed = [
         "--mode", "forge-target", "--seed-mib", "6760", "--seed-build-mib", "7270",
         "--dependency-mib", "128", "--staging-mib", "256", "--invalidation-mib", "2048",
+        "--seed-quota-mib", "7400", "--quota-growth-mib", "2500",
     ];
     let unknown = preflight(&seed);
     assert_eq!(unknown.status.code(), Some(3));
@@ -1015,6 +1019,7 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
     assert!(lower_text.contains("Environments unknown · invalidated unknown"));
     assert!(lower_text.contains("known subtotal"));
     assert!(short_text.contains("Project cache: raise the cap"));
+    assert!(short_text.contains("Temporary filesystem:"));
 
     // Startup reconciliation already cleaned `.staging-999999-cli`, leaving corrupt bundle.
     assert!(!incomplete.exists());

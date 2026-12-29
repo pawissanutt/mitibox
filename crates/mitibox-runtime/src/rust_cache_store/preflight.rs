@@ -113,18 +113,14 @@ impl RustCacheStoreManager {
             })
         };
         use RustCacheStoreKind::{Dependencies, WarmSeeds};
+        let shared_peak = add(r.dependency_bytes, seed_peak)?;
         let project = budget(
             None,
             Some(&r.project_id),
             limits.project_budget_bytes(&r.project_id),
-            peaks.seed_creation_bytes,
+            shared_peak,
         )?;
-        let global = budget(
-            None,
-            None,
-            limits.global_max_bytes,
-            peaks.seed_creation_bytes,
-        )?;
+        let global = budget(None, None, limits.global_max_bytes, shared_peak)?;
         let dependencies = budget(
             Some(Dependencies),
             None,
@@ -148,6 +144,10 @@ impl RustCacheStoreManager {
             free_bytes,
             peaks,
             disk_shortfall_bytes: free_bytes.map(|n| required.saturating_sub(n)),
+            scratch_shortfall_bytes: r
+                .staging_bytes
+                .zip(r.scratch_free_bytes)
+                .map(|(usage, free)| usage.saturating_sub(free)),
             project,
             global,
             dependencies,
@@ -156,7 +156,7 @@ impl RustCacheStoreManager {
             warm_seeds_enabled: !limits.is_store_disabled(WarmSeeds),
             seed_persistent_bytes,
             seed_shortfall_bytes: r
-                .seed_build_bytes
+                .seed_quota_bytes
                 .unwrap_or(0)
                 .saturating_sub(seed_persistent_bytes),
             persistent_bytes,

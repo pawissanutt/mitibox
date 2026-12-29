@@ -27,6 +27,9 @@ pub struct RustStoragePreflightRequest {
     /// Temporary vendor tree, Cargo home and preparation workspace.
     #[serde(default)]
     pub staging_bytes: Option<u64>,
+    /// Available bytes on the preparation caller's temporary filesystem.
+    #[serde(default)]
+    pub scratch_free_bytes: Option<u64>,
     /// Shared seed size. Forge store copies also cost this much per environment.
     #[serde(default)]
     pub seed_bytes: u64,
@@ -36,7 +39,13 @@ pub struct RustStoragePreflightRequest {
     /// Producer workspace peak before sealing. Unknown if omitted for a new seed.
     #[serde(default)]
     pub seed_build_bytes: Option<u64>,
-    /// Existing private usage per stopped environment. Already on disk.
+    /// Peak logical quota charge during seed production, including entry overhead.
+    #[serde(default)]
+    pub seed_quota_bytes: Option<u64>,
+    /// Peak new quota charge per copy, including restore, overhead and invalidation.
+    #[serde(default)]
+    pub quota_growth_bytes: Option<u64>,
+    /// Existing quota usage per stopped environment. Already on disk.
     #[serde(default)]
     pub retained_bytes: u64,
     /// Per-environment growth including sources and build scratch, excluding store copies.
@@ -99,6 +108,7 @@ pub struct RustStoragePreflightReport {
     pub free_bytes: Option<u64>,
     pub peaks: StoragePeaks,
     pub disk_shortfall_bytes: Option<u64>,
+    pub scratch_shortfall_bytes: Option<u64>,
     pub project: StorageBudget,
     pub global: StorageBudget,
     pub dependencies: StorageBudget,
@@ -108,6 +118,7 @@ pub struct RustStoragePreflightReport {
     pub seed_persistent_bytes: u64,
     pub seed_shortfall_bytes: u64,
     pub persistent_bytes: u64,
+    /// Persistent quota charge, distinct from new physical disk allocation.
     pub private_peak_bytes: u64,
     pub private_shortfall_bytes: u64,
     pub host_limit_mib: u64,

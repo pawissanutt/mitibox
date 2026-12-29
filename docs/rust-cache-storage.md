@@ -23,15 +23,15 @@ These are example planning inputs, not measurements of a particular project:
 # Two private builds from a new bundle. Include old and new artifacts on invalidation.
 mitibox rust preflight --project demo --mode cold --environments 2 \
   --dependency-mib 128 --staging-mib 256 --private-growth-mib 900 \
-  --invalidation-mib 600 --headroom-mib 1024
+  --invalidation-mib 600 --quota-growth-mib 1600 --headroom-mib 1024
 
 # One shared target producer, then a private clone. Unknown CoW growth stays unknown.
 mitibox rust preflight --project demo --mode forge-target --seed-mib 6760 \
-  --seed-build-mib 7270 --dependency-mib 128 --staging-mib 256 --json
+  --seed-build-mib 7270 --seed-quota-mib 7400 --dependency-mib 128 --staging-mib 256 --json
 
 # Reuse a stopped environment. Take its quota from env inspect, not a new profile.
 mitibox rust preflight --project demo --mode retained --retained-mib 1200 \
-  --writable-disk-mib 2048 --private-growth-mib 40 --invalidation-mib 400
+  --writable-disk-mib 2048 --private-growth-mib 40 --invalidation-mib 400 --quota-growth-mib 480
 ```
 
 ### Choose estimates and limits
@@ -47,19 +47,30 @@ and shared memory. Host reservations charge the whole environment quota at start
 
 - **Dependencies:** omit `--dependency-mib` to reuse a bundle. For new staging include the
   sealed bundle with manifests and give `--staging-mib` for the simultaneous temporary vendor
-  tree, Cargo home and preparation workspace. The disk estimate assumes these share the state
-  filesystem. If `TMPDIR` or any store is on a different mount, check that mount separately.
+  tree, Cargo home and preparation workspace. The CLI checks free space in the caller's
+  temporary directory (`TMPDIR` on Linux). API callers supply `scratch_free_bytes` from the
+  preparation host. Missing scratch capacity prevents a pass. The state peak conservatively
+  includes staging even if scratch is on another mount. Check separately mounted stores
+  independently. A disabled dependency store blocks staging and reuse, including resume.
 - **Seeds:** use `cargo-target`, `forge-target` or `forge-store` with `--seed-mib`. Supply
   `--seed-build-mib` for a new producer's peak workspace, including temporary target and store
   data and any hardlink expansion. If omitted, the sealed size is only a lower bound.
   Use `--reuse-seed` only for an already published seed. The preflight checks storage, not
   seed identity, trust or compatibility. The shared peak takes the larger of the build plus
-  a 64 KiB manifest allowance and the sealed allocation. A store-only seed can cost much more to produce than to keep.
+  a 64 KiB manifest allowance and the sealed allocation. The shared reservation must also
+  cover the producer's quota charge plus that allowance. A store-only seed can cost much
+  more to produce than to keep.
 - **Private storage:** include project, home, build outputs and scratch in `--private-growth-mib`
   for each copy. A Forge store is copied in full on top of that. For target seeds supply a
   private delta measured with the intended storage mechanism. The 6.60 GiB Forge and 9.83 GiB
   Cargo full-copy seed measurements are neither private growth estimates nor runtime timings.
-  For `retained`, existing usage counts against each quota but is already on disk.
+- **Quota charges:** estimate `--seed-quota-mib` for a new producer and `--quota-growth-mib`
+  per environment through invalidation, separately from physical disk growth. Include
+  logical file lengths once per inode plus 4 KiB per directory entry. Include the whole
+  Forge store copy or reflinked target even if extents are shared. For kernel overlay count
+  the private upper layer, not the lower seed. Allow for initial snapshot and clone admission
+  checks too. For `retained`, `--retained-mib` is existing quota usage, already on disk;
+  give only the additional charge as growth. Missing quota estimates prevent a pass.
 - **Invalidation:** give extra private growth with old artifacts still present, or explicitly
   pass `--invalidation-mib 0` to exclude a rebuild. To publish a replacement bundle or seed,
   count it as new; existing entries remain charged. Shared bytes count once, private growth

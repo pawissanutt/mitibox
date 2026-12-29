@@ -12,6 +12,9 @@ fn request() -> Request {
         seed_writable_disk_mib: 64,
         dependency_bytes: 2 * MIB,
         staging_bytes: Some(6 * MIB),
+        scratch_free_bytes: Some(6 * MIB),
+        quota_growth_bytes: Some(4 * MIB),
+        seed_quota_bytes: None,
         seed_bytes: 0,
         reuse_seed: false,
         seed_build_bytes: None,
@@ -59,6 +62,8 @@ fn store_copies_are_private_but_target_growth_is_not_inferred_from_a_full_copy()
     r.mode = Mode::ForgeStore;
     r.seed_bytes = 5 * MIB;
     r.seed_build_bytes = Some(12 * MIB);
+    r.seed_quota_bytes = Some(12 * MIB);
+    r.quota_growth_bytes = Some(9 * MIB);
     let plan = |req: &Request| m.plan_storage(req, &[], 160, 0, Some(100 * MIB)).unwrap();
     let store = plan(&r);
     assert_eq!(store.peaks.environments_bytes, 23 * MIB);
@@ -67,11 +72,12 @@ fn store_copies_are_private_but_target_growth_is_not_inferred_from_a_full_copy()
     assert_eq!(store.private_peak_bytes, 9 * MIB);
     for mode in [Mode::CargoTarget, Mode::ForgeTarget] {
         r.mode = mode;
+        r.quota_growth_bytes = Some(4 * MIB);
         r.private_growth_bytes = None;
         let lower = plan(&r);
         assert_eq!(lower.verdict, StorageVerdict::Uncertain);
         assert!(lower.preset.is_none());
-        assert_eq!(lower.private_peak_bytes, MIB);
+        assert_eq!(lower.private_peak_bytes, 4 * MIB);
         r.private_growth_bytes = Some(3 * MIB);
         let target = plan(&r);
         assert_eq!(target.peaks.peak_bytes, 15 * MIB);
@@ -79,6 +85,8 @@ fn store_copies_are_private_but_target_growth_is_not_inferred_from_a_full_copy()
     }
     r.seed_build_bytes = None;
     assert_eq!(plan(&r).verdict, StorageVerdict::Uncertain);
+    assert_eq!(plan(&r).warm_seeds.additional_bytes, 12 * MIB + 65536);
+    r.seed_quota_bytes = None;
     assert_eq!(plan(&r).warm_seeds.additional_bytes, 5 * MIB);
     r.reuse_seed = true;
     assert_eq!(plan(&r).peaks.peak_bytes, 10 * MIB);
@@ -92,6 +100,8 @@ fn effective_limits_and_reversible_minimums_respect_concurrent_host_capacity() {
     r.seed_bytes = 30 * MIB;
     r.seed_build_bytes = Some(60 * MIB);
     r.invalidation_bytes = Some(55 * MIB);
+    r.seed_quota_bytes = Some(60 * MIB);
+    r.quota_growth_bytes = Some(58 * MIB);
     let mut limits = m.budgets();
     limits
         .per_project_max_bytes
@@ -177,6 +187,29 @@ fn active_writers_and_pins_are_not_reaped_or_treated_as_free_space() {
 }
 
 #[test]
+fn a_small_reflink_delta_can_exceed_quota_and_scratch_has_its_own_limit() {
+    let (_dir, m) = fixture();
+    let mut r = request();
+    let plan = |r: &Request| m.plan_storage(r, &[], 200, 0, Some(20 * MIB)).unwrap();
+    r.scratch_free_bytes = Some(6 * MIB - 1);
+    assert_eq!(plan(&r).scratch_shortfall_bytes, Some(1));
+    assert_eq!(plan(&r).verdict, StorageVerdict::Insufficient);
+    r.scratch_free_bytes = None;
+    assert_eq!(plan(&r).verdict, StorageVerdict::Uncertain);
+    r.scratch_free_bytes = Some(6 * MIB);
+    r.mode = Mode::CargoTarget;
+    r.seed_bytes = 55 * MIB;
+    r.reuse_seed = true;
+    r.quota_growth_bytes = None;
+    assert_eq!(plan(&r).verdict, StorageVerdict::Uncertain);
+    r.quota_growth_bytes = Some(60 * MIB);
+    let report = plan(&r);
+    assert_eq!(report.disk_shortfall_bytes, Some(0));
+    assert_eq!(report.private_shortfall_bytes, 10 * MIB);
+    assert_eq!(report.verdict, StorageVerdict::Insufficient);
+}
+
+#[test]
 fn missing_data_disabled_stores_and_impossible_inputs_never_pass() {
     let (_dir, m) = fixture();
     let mut r = request();
@@ -190,6 +223,8 @@ fn missing_data_disabled_stores_and_impossible_inputs_never_pass() {
     let mut limits = m.budgets();
     limits.disabled_stores.insert(Dependencies);
     m.set_budgets(limits).unwrap();
+    assert_eq!(plan(&r).unwrap().verdict, StorageVerdict::Insufficient);
+    r.dependency_bytes = 0;
     assert_eq!(plan(&r).unwrap().verdict, StorageVerdict::Insufficient);
     r.private_growth_bytes = Some(u64::MAX);
     assert_eq!(plan(&r).unwrap_err().code, ErrorCode::InvalidRequest);

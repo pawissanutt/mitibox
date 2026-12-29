@@ -23,6 +23,9 @@ pub(super) fn estimate(r: &Request) -> Result<Estimate, ApiError> {
             "only a store or target needs a positive seed size and optional positive build peak",
         ));
     }
+    if r.seed_quota_bytes.is_some() && (!seeded || r.reuse_seed) {
+        return Err(invalid("a producer quota estimate requires a new seed"));
+    }
     if r.reuse_seed && (!seeded || r.seed_build_bytes.is_some()) {
         return Err(invalid(
             "reuse requires a seed and excludes a new producer build",
@@ -39,6 +42,15 @@ pub(super) fn estimate(r: &Request) -> Result<Estimate, ApiError> {
         return Err(invalid("staging requires a new dependency bundle"));
     }
     let mut unknowns = Vec::new();
+    if r.dependency_bytes > 0 && r.scratch_free_bytes.is_none() {
+        unknowns.push("Free space for dependency scratch is unknown.".into());
+    }
+    if seeded && !r.reuse_seed && r.seed_quota_bytes.is_none() {
+        unknowns.push("Estimate the seed builder's logical quota charge.".into());
+    }
+    if r.quota_growth_bytes.is_none() {
+        unknowns.push("Estimate new quota charges, including any reflinked files.".into());
+    }
     if r.dependency_bytes > 0 && r.staging_bytes.is_none() {
         unknowns.push("Measure dependency preparation scratch, including the vendor tree.".into());
     }
@@ -77,7 +89,16 @@ pub(super) fn estimate(r: &Request) -> Result<Estimate, ApiError> {
     };
     let growth = add(copies, r.private_growth_bytes.unwrap_or(0))?;
     let invalidated = add(growth, r.invalidation_bytes.unwrap_or(0))?;
-    let private_peak = add(r.retained_bytes, invalidated)?;
+    // quotafs charges file lengths and entries, not exclusive CoW blocks.
+    let private_peak = add(
+        r.retained_bytes,
+        r.quota_growth_bytes.unwrap_or(0).max(copies),
+    )?;
+    // The producer's quota is clamped to its shared reservation less manifest space.
+    let seed_peak = match r.seed_quota_bytes {
+        Some(quota) => seed_peak.max(add(quota, MANIFEST_HEADROOM_BYTES)?),
+        None => seed_peak,
+    };
     let concurrent = |n: u64| {
         add(
             shared,

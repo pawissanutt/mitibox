@@ -1,8 +1,10 @@
+mod report;
 use super::*;
 use mitibox_protocol::{
     RustStorageMode, RustStoragePreflightReport as Report, RustStoragePreflightRequest,
     StorageBudget, StorageVerdict,
 };
+use report::print_report;
 
 pub(super) const SEED_DISK_MIB: u32 = 512;
 const MIB: u64 = 1024 * 1024;
@@ -18,7 +20,7 @@ enum Mode {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Use allocated MiB, not logical file sizes. Missing growth estimates give a\nlower bound. Exit 0: fits the estimates. Exit 3: shortfall or unknowns."
+    after_help = "Use allocated MiB for disk and logical sizes plus 4 KiB per entry for quota.\nExit 0: fits the estimates. Exit 3: shortfall or unknowns."
 )]
 pub(super) struct Plan {
     /// Project whose shared cache budget applies.
@@ -45,7 +47,15 @@ pub(super) struct Plan {
     /// Seed producer peak before sealing.
     #[arg(long)]
     seed_build_mib: Option<u32>,
-    /// Existing usage per stopped copy. Also pass its writable quota.
+    /// Seed builder's peak quota charge, including entry overhead.
+    #[arg(long)]
+    seed_quota_mib: Option<u32>,
+    /// Peak new quota charge per copy through invalidation.
+    ///
+    /// Include reflinked files or the full Forge store copy.
+    #[arg(long)]
+    quota_growth_mib: Option<u32>,
+    /// Existing quota usage per stopped copy. Pass its limit too.
     #[arg(long, requires = "writable_disk_mib")]
     retained_mib: Option<u32>,
     /// Private growth per copy, excluding Forge store copies.
@@ -86,6 +96,13 @@ impl From<Plan> for RustStoragePreflightRequest {
             seed_writable_disk_mib: p.seed_writable_disk_mib,
             dependency_bytes: bytes(p.dependency_mib),
             staging_bytes: p.staging_mib.map(bytes),
+            scratch_free_bytes: if p.dependency_mib > 0 {
+                doctor::probe::available_bytes(&std::env::temp_dir())
+            } else {
+                None
+            },
+            seed_quota_bytes: p.seed_quota_mib.map(bytes),
+            quota_growth_bytes: p.quota_growth_mib.map(bytes),
             seed_bytes: bytes(p.seed_mib),
             reuse_seed: p.reuse_seed,
             seed_build_bytes: p.seed_build_mib.map(bytes),
@@ -118,132 +135,4 @@ pub(super) async fn run(plan: Plan, socket: PathBuf, json: bool) -> Result<i32, 
     } else {
         3
     })
-}
-
-fn mib(bytes: u64) -> String {
-    if bytes > 0 && bytes < MIB / 100 {
-        "<0.01".into()
-    } else if bytes % MIB == 0 {
-        (bytes / MIB).to_string()
-    } else {
-        format!("{:.2}", bytes as f64 / MIB as f64)
-    }
-}
-
-fn budget(label: &str, b: &StorageBudget) {
-    println!(
-        "{label:<14} {:>9} {:>9} {:>9} {:>9} {:>9}",
-        mib(b.allocated_bytes),
-        mib(b.pinned_bytes),
-        mib(b.reserved_bytes),
-        mib(b.additional_bytes),
-        b.limit_bytes.map(mib).unwrap_or_else(|| "none".into())
-    );
-}
-
-fn print_report(r: &Report) {
-    let status = match r.verdict {
-        StorageVerdict::Fits => "Fits the estimates",
-        StorageVerdict::Insufficient => "Not enough capacity",
-        StorageVerdict::Uncertain => "More information needed",
-    };
-    let p = &r.request;
-    let peaks = &r.peaks;
-    println!("{status} · {}", p.project_id);
-    if !r.unknowns.is_empty() {
-        println!("Only known costs are shown. Actual peaks may be higher.");
-        for line in &r.unknowns {
-            println!("  {line}");
-        }
-        if p.private_growth_bytes.is_none() {
-            println!("  Supply --private-growth-mib for each copy.");
-        }
-        if p.invalidation_bytes.is_none() {
-            println!("  Supply --invalidation-mib for the rebuild.");
-        }
-        println!();
-    }
-    let staging_unknown = p.dependency_bytes > 0 && p.staging_bytes.is_none();
-    let seed_unknown = p.seed_bytes > 0 && !p.reuse_seed && p.seed_build_bytes.is_none();
-    let growth_unknown = p.private_growth_bytes.is_none();
-    let rebuild_unknown = growth_unknown || p.invalidation_bytes.is_none();
-    let peak = |bytes, unknown| {
-        if unknown {
-            "unknown".to_string()
-        } else {
-            mib(bytes)
-        }
-    };
-    let label = if staging_unknown || seed_unknown || rebuild_unknown {
-        "known subtotal"
-    } else {
-        "new at peak"
-    };
-    println!(
-        "Disk (MiB): {} free, {} {label}, {} to leave free",
-        r.free_bytes.map(mib).unwrap_or_else(|| "unknown".into()),
-        mib(peaks.peak_bytes),
-        mib(p.headroom_bytes)
-    );
-    println!(
-        "  Staging {} · seed {}\n  Environments {} · invalidated {}",
-        peak(peaks.dependency_staging_bytes, staging_unknown),
-        peak(peaks.seed_creation_bytes, seed_unknown),
-        peak(peaks.environments_bytes, growth_unknown),
-        peak(peaks.invalidation_bytes, rebuild_unknown)
-    );
-    println!(
-        "\n{:<14}{:>10}{:>10}{:>10}{:>10}{:>10}",
-        "Cache (MiB)", "Used", "Pinned", "Reserved", "New peak", "Limit"
-    );
-    budget("Project", &r.project);
-    budget("Global", &r.global);
-    budget("Dependencies", &r.dependencies);
-    budget("Warm seeds", &r.warm_seeds);
-    println!("Pinned bytes are included in used space.");
-    println!("\nWritable disk (MiB)");
-    if let Some(build) = p.seed_build_bytes {
-        println!(
-            "  Seed builder: peak {}, persistent cap {} of {} total",
-            mib(build),
-            mib(r.seed_persistent_bytes),
-            p.seed_writable_disk_mib
-        );
-    }
-    println!(
-        "  Per copy: peak {}, persistent cap {} of {} total",
-        if rebuild_unknown {
-            if r.private_peak_bytes == 0 {
-                "unknown".into()
-            } else {
-                format!("at least {}", mib(r.private_peak_bytes))
-            }
-        } else {
-            mib(r.private_peak_bytes)
-        },
-        mib(r.persistent_bytes),
-        p.writable_disk_mib
-    );
-    println!(
-        "  Host: {} reserved of {}, plus {} × {} requested",
-        r.host_reserved_mib, r.host_limit_mib, p.environments, p.writable_disk_mib
-    );
-    if !r.advice.is_empty() {
-        println!();
-        for line in &r.advice {
-            println!("{line}");
-        }
-    }
-    if let Some(s) = &r.preset {
-        println!("\nSuggested minimums for this project (not applied):");
-        if let Some(n) = s.project_max_bytes {
-            println!("  mitiboxd: --rust-cache-project {}={n}", s.project_id);
-        }
-        if let Some(n) = s.seed_writable_disk_mib {
-            println!("  rust seed build: --writable-disk-mib {n}");
-        }
-        if let Some(n) = s.writable_disk_mib {
-            println!("  env create: --writable-disk-mib {n}");
-        }
-    }
 }

@@ -24,8 +24,12 @@ pub(super) fn recommend(report: &mut Report) -> Result<(), ApiError> {
     let r = &report.request;
     let advice = &mut report.advice;
     let mut blocked = false;
-    if r.dependency_bytes > 0 && !report.dependencies_enabled {
-        advice.push("Dependency staging is disabled. Use a prepared bundle.".into());
+    if !report.dependencies_enabled {
+        advice.push("Dependencies are disabled. Even prepared bundles need this store.".into());
+        blocked = true;
+    }
+    if let Some(n) = report.scratch_shortfall_bytes.filter(|&n| n > 0) {
+        advice.push(format!("Free {} for staging or change TMPDIR.", size(n)));
         blocked = true;
     }
     if r.seed_bytes > 0 && !report.warm_seeds_enabled {
@@ -68,7 +72,7 @@ pub(super) fn recommend(report: &mut Report) -> Result<(), ApiError> {
         .transpose()?;
     let mut seed_writable_disk_mib = None;
     if report.seed_shortfall_bytes > 0 {
-        seed_writable_disk_mib = minimum_total(r.seed_build_bytes.unwrap_or(0));
+        seed_writable_disk_mib = minimum_total(r.seed_quota_bytes.unwrap_or(0));
         advice.push(format!(
             "Seed builder needs {} more persistent space.",
             size(report.seed_shortfall_bytes)
