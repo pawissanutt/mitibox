@@ -76,7 +76,9 @@ def check_measurements(rows, plan):
         number(row, "verify_us", 1)
         seeds[row["engine"]] = producer(row["result"], row["verification"], row["engine"], bundle)
     require(seeds["cargo"]["seed_id"] != seeds["forge"]["seed_id"], "reused seed ID across backends")
-    expect(seeds["cargo"], base_snapshot_digest=seeds["forge"]["base_snapshot_digest"])
+    # Comparing producers to each other misses a config file filtered out by both.
+    for seed in seeds.values():
+        expect(seed, base_snapshot_digest=rows[5]["snapshot"]["digest"])
     number(rows[4], "scan_us", 1)
     cache_status(rows[4]["status"], setup, seeds)
 

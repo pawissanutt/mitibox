@@ -125,7 +125,8 @@ class EvidenceTests(unittest.TestCase):
         for path, value in [((2, "result", "manifest", "forge_target"), None),
                             ((2, "result", "build_report", "backend"), "cargo"), ((2, "verification", "verified"), False),
                             ((3, "result", "reused_existing"), True), ((4, "scan_us"), None),
-                            ((1, "bundle_allocated_bytes"), 99999), ((4, "status", "stores"), []),
+                            ((1, "bundle_allocated_bytes"), 99999), ((1, "bundle_allocated_bytes"), 1),
+                            ((4, "status", "stores"), []),
                             ((4, "status", "stores", 1, "entries", 0, "health"), "corrupt"),
                             ((4, "status", "stores", 1, "entries", 1, "entry_id"), "rseed_" + "f" * 32),
                             ((8, "container", "image_id"), "sha256:" + "b" * 64), ((9, "container", "generation"), "2"),
@@ -156,6 +157,18 @@ class EvidenceTests(unittest.TestCase):
                 code, result = check(rows)
                 self.assertEqual((code, result["status"]), (1, "failed"))
                 self.assertNotIn("trials", result)
+
+    def test_both_producers_and_clones_can_agree_on_the_wrong_base(self):
+        rows = fixture()
+        other = "sha256:" + "d" * 64
+        for row in rows[2:4]:
+            row["result"]["manifest"]["base_snapshot_digest"] = other
+        for row in rows[5:-1]:
+            if row["mode"] == "cow":
+                row["inspect"]["rust"]["warm_seed"]["base_snapshot_digest"] = other
+        code, result = check(rows)
+        self.assertEqual(code, 1)
+        self.assertIn("base_snapshot_digest", result["reason"])
 
     def test_wrong_snapshot_even_when_import_and_inspect_agree(self):
         rows = fixture()

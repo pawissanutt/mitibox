@@ -1,7 +1,9 @@
-"""Pure-data fixtures for native benchmark preflight records."""
+"""Small fixtures for native benchmark inputs and preflight records."""
 
 import copy
 import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import bench_runtime_inputs as inputs
@@ -12,7 +14,7 @@ def record():
     value.update({
         "run_id": "separately-validated", "node_image_ref": "localhost/node@sha256:" + "a" * 64,
         "node_image_id": "sha256:" + "b" * 64, "rust_image_id": "sha256:" + "c" * 64,
-        "host_cargo_version": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "host_cargo_version": "cargo 1.100.1 (3acc79c0c 2026-11-05)", "runtime_tree_sha256": "e" * 64,
         "registry_crates_verified": 629, "local_rootless": True, "cgroup_version": 2,
         "native_fuse": True, "native_quota": True, "cow_mechanism": "reflink",
         "release_binary_sha256s": {name: "d" * 64 for name in
@@ -42,6 +44,29 @@ class InputTests(unittest.TestCase):
         data["build"]["argv"].clear()
         self.assertEqual(inputs.manifest()["build"]["argv"][0], "build")
 
+    def test_runtime_export_excludes_nested_cargo_before_any_candidate_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export, base = root / "export", root / "base"
+            target = export / inputs.legacy.EDIT_TARGET_REL
+            target.parent.mkdir(parents=True)
+            target.write_text(inputs.legacy.EDIT_ANCHOR)
+            for name in ("Cargo.toml", "Cargo.lock"):
+                (export / name).touch()
+            app = Path("apps/kithyard-app")
+            for directory in (export, export / app):
+                (directory / ".cargo").mkdir(parents=True)
+                (directory / ".cargo/config.toml").write_text("[build]")
+            (export / app / "Cargo.toml").touch()
+            original = inputs.legacy.check_export_and_strip_dot_cargo(export)
+            self.assertTrue((export / app / ".cargo/config.toml").is_file())
+            digest = inputs.copy_runtime_base(export, base)
+            self.assertNotEqual(digest, original["source_tree_sha256"])
+            self.assertFalse(list(base.rglob(".cargo")))
+            self.assertTrue((base / app / "Cargo.toml").is_file())
+            self.assertEqual((base / inputs.legacy.EDIT_TARGET_REL).read_text(), inputs.legacy.EDIT_ANCHOR)
+            self.assertEqual(digest, inputs.legacy.compute_source_tree_sha256(base))
+
     def test_valid_and_template(self):
         inputs.validate_preflight(record())
         data = record()
@@ -53,7 +78,7 @@ class InputTests(unittest.TestCase):
     def test_missing_and_malformed_evidence(self):
         cases = [
             ("event", "wrong"), ("inputs", []), ("node_image_ref", "node:latest"),
-            ("node_image_id", "b" * 64), ("rust_image_id", None),
+            ("node_image_id", "b" * 64), ("rust_image_id", None), ("runtime_tree_sha256", inputs.guest.TREE),
             ("host_cargo_version", "cargo 1.100.1"), ("registry_crates_verified", True),
             ("local_rootless", 1), ("cgroup_version", "2"), ("native_fuse", False),
             ("native_quota", False), ("cow_mechanism", "copy"), ("isolation", []),

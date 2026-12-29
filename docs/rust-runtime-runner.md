@@ -70,25 +70,27 @@ profile=(--state-dir "$STATE" --image "$RUST" --podman-bin /usr/bin/podman)
    On that filesystem test a nonempty scratch file with `cp --reflink=always`, distinct inodes and
    an independent write. Otherwise require `podman unshare "$BIN/mitibox-quotafs" --probe-overlay
    --probe-dir "$R/probe"`. Record `reflink` or `kernel_overlay`; neither means blocked.
-3. Export, strip host `.cargo`, verify the sanitized tree including executable bits and stage the
-   629 locked archives and index entries. Set `REPO` and `CACHE` to the read-only inputs. The
-   following uses only the build comparison's data helpers, not its container or trial loop.
+3. Set `REPO` and `CACHE` to the read-only inputs. Verify `build_only_tree_sha256` after removing
+   root `.cargo`. **Do not import that tree.** The producer also skips `apps/kithyard-app/.cargo/`.
+   Copy with the manifest's runtime exclusions before preparing dependencies, seeds or any candidate.
+   Keep `umask 077` for extraction and production so directories are 0700 and files 0600 or 0700.
 
 ```bash
 git init --bare "$R/archive.git"
 GIT_OBJECT_DIRECTORY="$REPO/.git/objects" git -C "$R/archive.git" archive -o "$R/base.tar" "$REV"
-mkdir "$BASE"; tar -xf "$R/base.tar" -C "$BASE"
+mkdir "$R/export"; tar --no-same-permissions -xf "$R/base.tar" -C "$R/export"
 python3 -I -B - "$S" "$R" "$CACHE" <<'PY'
 import sys, json
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from bench_runtime_inputs import legacy, manifest
+from bench_runtime_inputs import copy_runtime_base, legacy, manifest
 root, cache = map(Path, sys.argv[2:])
-base = root / 'base'
+export, base = root / 'export', root / 'base'
 pins = manifest()['kithyard']
-meta = legacy.check_export_and_strip_dot_cargo(base)
-if (meta['source_tree_sha256'], meta['cargo_lock_sha256']) != (pins['tree_sha256'], pins['lock_sha256']):
+meta = legacy.check_export_and_strip_dot_cargo(export)
+if (meta['source_tree_sha256'], meta['cargo_lock_sha256']) != (pins['build_only_tree_sha256'], pins['lock_sha256']):
     raise SystemExit('wrong source or lock')
+meta['runtime_tree_sha256'] = copy_runtime_base(export, base)
 registry = legacy.stage_local_registry_from_cargo_home(cache, (base / 'Cargo.lock').read_text(), root / 'registry')
 if registry['crate_count'] != pins['registry_crates']:
     raise SystemExit('incomplete registry')
@@ -119,9 +121,9 @@ use `node` inside it to write one byte to `/data/check`, then `fs.truncateSync('
 Require `ENOSPC` with free space on the backing disk and the original length unchanged. Stop and
 delete the probe as below. Only then set `native_quota: true`; preserve the probe log under the run ID.
 
-Fill the first plan row with **observed** values, including approval and destruction policy, and
-replace `forge_verify` with the JSON from `forge.json`. Confirm each `inputs` pin against the staged
-evidence. Append that row to `events.jsonl` with `jq -c`, then check the one row:
+Fill the first plan row with **observed** values, including approval, destruction policy and the
+printed `runtime_tree_sha256` (filtered file tree, not the ustar snapshot digest). Use `forge.json`
+for `forge_verify`. Confirm the pins, append that row to `events.jsonl` with `jq -c` and check it:
 `"${report[@]}" preflight <"$R/events.jsonl"`. Exit 3 means blocked; exit 0 (`ready`) checks the
 supplied record only. It does not establish authorization, inspect the VM or start anything.
 
@@ -143,8 +145,10 @@ done
 "${mb[@]}" cache status >"$R/cache.json"
 ```
 
-Append `setup` (including `rust prepare` wall time, bundle ID and allocated bytes under
-`$STATE/rust-deps/bundles/$BUNDLE`), the two `producer` rows, then `cache`. Time each command.
+Append `setup` (including `rust prepare` wall time and bundle ID), both `producer` rows, then `cache`.
+For `bundle_allocated_bytes` take `allocated_bytes` from the `dependencies` entry with `entry_id`
+equal to `$BUNDLE` in `cache.json`. It counts regular files only, `st_blocks * 512` once per device
+and inode. Do not use `du -s`: it includes directory blocks. Time each command.
 Use Forge first to leave more headroom for the next reservation. These are **target** producers,
 not `--forge-store`. Each adds JSON compiler diagnostics internally. For `result` use the seed
 build JSON minus the large inventory (`jq 'del(.manifest.workspace_entries)'`); keep originals.
@@ -166,7 +170,7 @@ use the same verified bundle, dev profile, incremental on and no flags or featur
   `original` → `a` → `b` strings. Check the old bytes occur once and the new bytes are absent;
   replace only that file atomically, preserving its mode. Time each edit. Never reimport for B.
 
-For each row, set `DIR`, `engine`, `mode` and `COW` from these inputs. Record commands separately:
+For each row, set `DIR`, `engine`, `mode`, first `variant` and `COW` as above. Time commands separately:
 
 ```bash
 extra=()
@@ -179,6 +183,11 @@ if [[ $mode == cow ]]; then
 fi
 imported=$("${mb[@]}" snapshot import --from-dir "$DIR" | jq -ec .snapshot)
 snap=$(jq -er .snapshot_id <<<"$imported")
+if [[ $mode == reference && $variant == base ]]; then
+  base_digest=$(jq -er .digest <<<"$imported")
+  jq -es --arg d "$base_digest" 'length == 2 and all(.[]; .manifest.base_snapshot_digest == $d)' \
+    "$R/cargo.json" "$R/forge.json"
+fi
 id=$("${mb[@]}" env create --snapshot "$snap" --profile rust-shell --project kithyard-bench \
   --trusted-dev-project kithyard-bench --rust-bundle "$BUNDLE" --rust-backend "$engine" \
   --rust-target "$TARGET" "${caps[@]}" "${extra[@]}" | jq -er .environment.env_id)
@@ -203,9 +212,8 @@ generation 1 and image ID via inspect. In `container`, record the full bare `id`
 and the values of `mitibox.env_id`, `mitibox.bench_run_id` and `mitibox.generation` as `env_id`,
 `run_id` and `generation` (strings). Before each build check the guest `cargo --version` and
 `command -v cargo`: Forge must use `/mitibox/rust/forge/cargo` with `FORGE_NO_LLVM_FALLBACK=1`;
-plain Cargo must be the pinned tool. Record the first version line as `guest_cargo_version` and
-`forge_no_llvm_fallback` as the guest variable's string value (null for Cargo). Keep compiler stderr
-and fresh Cargo timings. Time only
+plain Cargo must be the pinned tool. Record `guest_cargo_version` (first line) and `forge_no_llvm_fallback`
+(guest variable string, null for Cargo). Keep compiler stderr and fresh Cargo timings. Time only
 `podman exec -e CARGO_INCREMENTAL=1 "$cid" cargo "${argv[@]}"` as `compile_us`. Record cgroup
 `memory.events` deltas (`max` as `memory_max_events`, `oom`, `oom_kill`) per build. Fail on nonzero exit, OOM, quota error,
 backend mismatch or target-code fallback. Build scripts and the prebuilt standard library can use LLVM.

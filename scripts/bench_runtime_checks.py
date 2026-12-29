@@ -92,6 +92,9 @@ def cache_status(cache, setup, seeds):
         for entry in store["entries"]:
             expect(entry, store=kind, health="valid", project_id=legacy.PROJECT_ID)
             minimum = entries.pop(entry["entry_id"])
+            # Setup takes the bundle charge from this entry. Seed manifests omit their own blocks.
+            if kind == "dependencies":
+                expect(entry, allocated_bytes=minimum)
             charged += number(entry, "allocated_bytes", minimum)
         require(not entries and charged == size, f"inconsistent {kind} inventory")
     require(not wanted and total <= budget, "missing store or cache over budget")
