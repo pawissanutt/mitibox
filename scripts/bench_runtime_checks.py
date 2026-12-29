@@ -78,16 +78,14 @@ def producer(result, verification, engine, bundle):
 def cache_status(cache, setup, seeds):
     budget = LIMITS["cache_mib"] << 20
     expect(cache["limits"], global_max_bytes=budget, default_per_project_max_bytes=budget)
-    wanted = {"dependencies": {setup["bundle_id"]: setup["bundle_allocated_bytes"]},
+    wanted = {"compiler_cache": {}, "dependencies": {setup["bundle_id"]: setup["bundle_allocated_bytes"]},
               "warm_seeds": {s["seed_id"]: s["allocated_bytes"] for s in seeds.values()}}
     total = 0
     for store in cache["stores"]:
         kind = store["store"]
         size = number(store, "allocated_bytes")
         total += size
-        if kind == "compiler_cache":
-            require(size == 0, "unexpected compiler cache data")
-            continue
+        require(kind in wanted, f"unexpected or duplicate cache store: {kind}")
         entries = wanted.pop(kind)
         expect(store, enabled=True, entries_truncated=False, entry_count=len(entries))
         charged = 0
@@ -102,8 +100,10 @@ def cache_status(cache, setup, seeds):
 
 def trial_inputs(row, preflight, variant, snapshots):
     snapshot = row["snapshot"]
-    snap_id = identifier(snapshot, "snapshot_id", r"snap_[0-9a-f]{16,64}")
     digest = identifier(snapshot, "digest", r"sha256:[0-9a-f]{64}")
+    # The pinned native runtime derives its snapshot ID from the first 16 digest bytes.
+    snap_id = "snap_" + digest.removeprefix("sha256:")[:32]
+    expect(snapshot, snapshot_id=snap_id)
     expect(row["inspect"], snapshot_id=snap_id, snapshot_digest=digest)
     if row["mode"] == "reference":
         require(digest not in snapshots.values(), "identical reference snapshots")

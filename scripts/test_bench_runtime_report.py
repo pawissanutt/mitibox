@@ -50,7 +50,8 @@ def fixture():
                    result={"reused_existing": False, "manifest": seed, "build_report": producer})
     stores = []
     for kind, ids, size in (("dependencies", [BUNDLE], 512),
-                            ("warm_seeds", [s["seed_id"] for s in seeds.values()], 4096)):
+                            ("warm_seeds", [s["seed_id"] for s in seeds.values()], 4096),
+                            ("compiler_cache", [], 0)):
         entries = [dict(store=kind, entry_id=key, health="valid", project_id="kithyard-bench",
                         allocated_bytes=size) for key in ids]
         stores.append(dict(store=kind, entries=entries, enabled=True, entries_truncated=False,
@@ -77,14 +78,16 @@ def fixture():
         version = "forge v0.2.4 (fixture)" if engine == "forge" else report.PINS["tools"]["cargo_version"]
         env = f"env_{index:032x}"
         variant = row["builds"][0]["variant"]
-        digest = "sha256:" + {"base": "b", "edit-a": "a", "edit-b": "c"}[variant] * 64
+        prefix = {"base": "b", "edit-a": "a", "edit-b": "c"}[variant]
+        digest = "sha256:" + prefix * 64
+        snap_id = "snap_" + prefix * 32
         row.update(dict.fromkeys(report.WALL, 200), deleted=True, quota_errors=0, guest_cargo_version=version,
                    forge_no_llvm_fallback="1" if engine == "forge" else None,
-                   snapshot=dict(snapshot_id=f"snap_{index:032x}", digest=digest),
+                   snapshot=dict(snapshot_id=snap_id, digest=digest),
                    container=dict(id=f"{index:064x}", image_id=rows[0]["rust_image_id"], env_id=env,
                                   run_id="native-fixture", generation="1"),
                    inspect={"env_id": env, "profile": "rust_shell", "state": {"state": "running"},
-                            "snapshot_id": f"snap_{index:032x}", "snapshot_digest": digest,
+                            "snapshot_id": snap_id, "snapshot_digest": digest,
                             "run_generation": 1, "rust": rust, "development": dev})
         for build in row["builds"]:
             digest = {"base": "0", "edit-a": "1", "edit-b": "2"}[build["variant"]]
@@ -156,7 +159,17 @@ class EvidenceTests(unittest.TestCase):
 
     def test_wrong_snapshot_even_when_import_and_inspect_agree(self):
         rows = fixture()
+        rows[8]["inspect"]["snapshot_id"] = rows[8]["snapshot"]["snapshot_id"] = "snap_" + "b" * 32
+        self.assertEqual(check(rows)[0], 1)
         rows[8]["inspect"]["snapshot_digest"] = rows[8]["snapshot"]["digest"] = BASE
+        self.assertEqual(check(rows)[0], 1)
+
+    def test_unfiltered_cache_status_needs_one_empty_compiler_store(self):
+        rows = fixture()
+        stores = rows[4]["status"]["stores"]
+        compiler = stores.pop()
+        self.assertEqual(check(rows)[0], 1)
+        stores.extend([compiler, compiler])
         self.assertEqual(check(rows)[0], 1)
 
     def test_seed_rejection_survives_aborted_cleanup(self):
