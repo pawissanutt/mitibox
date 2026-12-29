@@ -40,11 +40,7 @@ impl LifecycleManager {
         }
         let id = req.operation_id.clone();
         let ticket = match self.begin_operation(&id, &fingerprint).await? {
-            BeginOp::Completed(r) => {
-                // An earlier unlink can succeed even if its receipt could not be saved.
-                self.core.lock().await.ensure_durable()?;
-                return Ok(r);
-            }
+            BeginOp::Completed(r) => return Ok(r),
             BeginOp::AwaitInFlight(rx) => return Self::await_in_flight(rx).await,
             BeginOp::Proceed(t) => t,
         };

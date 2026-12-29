@@ -1148,6 +1148,11 @@ impl LifecycleManager {
     async fn begin_operation(&self, op_id: &OperationId, fingerprint: &str) -> Result<BeginOp, ApiError> {
         let mut core = self.core.lock().await;
         if let Some(replayed) = core.journal.check(op_id, fingerprint)? {
+            // Keep the receipt in the bounded journal until its save is durable.
+            // A concurrent completion could otherwise evict it before a retry saves.
+            if matches!(replayed, Response::SnapshotCleanup(_)) {
+                core.ensure_durable()?;
+            }
             return Ok(BeginOp::Completed(replayed));
         }
         if let Some(inflight) = core.in_flight.get(op_id) {
