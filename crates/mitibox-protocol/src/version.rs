@@ -7,9 +7,11 @@ use crate::error::{ApiError, ErrorCode};
 /// Current wire protocol major version.
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// Current wire protocol minor version.
-pub const PROTOCOL_MINOR: u16 = 4;
+pub const PROTOCOL_MINOR: u16 = 5;
 /// Minimum minor version supported within `PROTOCOL_MAJOR`.
 pub const MIN_SUPPORTED_MINOR: u16 = 0;
+
+pub(crate) const RUST_STORAGE_PREFLIGHT_VERSION: ProtocolVersion = ProtocolVersion::new(1, 5);
 
 /// Current protocol version implemented by this crate.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {

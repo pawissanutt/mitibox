@@ -14,7 +14,7 @@ From a verified, unpacked Linux bundle, run `./bin/mitibox daemon setup --bundle
 
 - [`docs/install.md`](docs/install.md): Standalone bundle installation, existing-installation detection, rollback, and how to build a bundle.
 - [`docs/doctor.md`](docs/doctor.md): The versioned `mitibox doctor --json` setup check: statuses, codes and steps.
-- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.4`, compatible with `v1.0` through `v1.3`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
+- [`docs/api-v1.md`](docs/api-v1.md): Full versioned local API specification (`v1.5`, compatible with `v1.0` through `v1.4`), wire framing, capabilities, error codes, and downstream contract pinning without relative path dependencies.
 - [`docs/runtime-podman.md`](docs/runtime-podman.md): Rootless Podman prerequisites, image preparation, Linux storage quota architecture, resource limits, data lifetime, and recovery semantics.
 - [`docs/rust-offline-deps.md`](docs/rust-offline-deps.md): Opt-in offline Rust profile, immutable vendored Cargo dependency preparation, policy scoping, and separate reuse reporting.
 - [`docs/rust-forge.md`](docs/rust-forge.md): Prepare pinned Prism Forge tools offline and prewarm compiled units for independent trusted environments. Plain Cargo remains the default.
@@ -134,6 +134,8 @@ mitibox service http <env_id> --name web --method POST --path /echo --body 'hell
 mitibox service ws <env_id> --name web --path /ws --send 'hello-ws'
 printf 'payload' | mitibox service connect <env_id> --port 3001
 ```
+
+Before warming a Rust project, [check disk space and project limits](docs/rust-cache-storage.md#plan-a-rust-build) with `mitibox rust preflight`. It suggests settings without changing budgets or deleting data.
 
 Inspect and reclaim opt-in Rust cache storage safely (respects active pins and never deletes private source or retained environment data):
 

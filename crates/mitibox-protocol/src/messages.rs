@@ -14,7 +14,8 @@ use crate::types::{
     RustCacheStoreKind, RustEnvironmentConfig, ServiceInfo, ShellMode, ShellSignal, SnapshotFormat,
     SnapshotMetadata,
 };
-use crate::version::ProtocolVersion;
+use crate::version::{ProtocolVersion, RUST_STORAGE_PREFLIGHT_VERSION};
+use crate::{RustStoragePreflightReport, RustStoragePreflightRequest};
 
 /// Envelope for every client-to-daemon JSON control frame (`stream_id = 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,9 +506,26 @@ pub enum Request {
     },
     RustCacheStatus(RustCacheStatusRequest),
     RustCacheCleanup(RustCacheCleanupRequest),
+    RustStoragePreflight(RustStoragePreflightRequest),
 }
 
 impl Request {
+    /// Check version-gated requests and options before sending or dispatching them.
+    pub fn check_version(&self, negotiated: ProtocolVersion) -> Result<(), ApiError> {
+        if matches!(self, Self::RustStoragePreflight(_))
+            && negotiated < RUST_STORAGE_PREFLIGHT_VERSION
+        {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                format!(
+                    "Rust storage preflight requires negotiated protocol version \
+                     {RUST_STORAGE_PREFLIGHT_VERSION} or later"
+                ),
+            ));
+        }
+        self.check_backend_version(negotiated)
+    }
+
     /// Check both creation paths before sending or dispatching a backend request.
     pub fn check_backend_version(&self, negotiated: ProtocolVersion) -> Result<(), ApiError> {
         let create = match self {
@@ -590,6 +608,7 @@ pub enum Response {
     CancelOperation(CancelOperationResponse),
     RustCacheStatus(Box<RustCacheStatusReport>),
     RustCacheCleanup(RustCacheCleanupResponse),
+    RustStoragePreflight(Box<RustStoragePreflightReport>),
 }
 
 #[cfg(test)]

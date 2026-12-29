@@ -20,9 +20,10 @@ use mitibox_protocol::{
     ImportSnapshotResponse, OpenServiceStreamRequest, OpenShellRequest, OpenShellResponse,
     OperationId, ProjectId, ProtocolVersion, Request, RequestEnvelope, Response, ResponseEnvelope,
     RunGeneration, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheStatusReport,
-    RustCacheStatusRequest, ServerHello, ServiceInfo, ShellId, ShellSignal, SnapshotCleanupRequest,
-    SnapshotCleanupResponse, SnapshotDigest, SnapshotFormat, SnapshotInventory, CONTROL_STREAM_ID,
-    MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    RustCacheStatusRequest, RustStoragePreflightReport, RustStoragePreflightRequest, ServerHello,
+    ServiceInfo, ShellId, ShellSignal, SnapshotCleanupRequest, SnapshotCleanupResponse,
+    SnapshotDigest, SnapshotFormat, SnapshotInventory, CONTROL_STREAM_ID, MAX_FRAME_PAYLOAD_BYTES,
+    PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
@@ -358,6 +359,20 @@ impl MitiBoxClient {
             Response::SnapshotCleanup(result) => Ok(result),
             _ => Err(ClientError::UnexpectedResponse {
                 expected: "snapshot_cleanup",
+            }),
+        }
+    }
+
+    /// Preview Rust workload storage requirements without reserving capacity or cleaning caches.
+    /// Requires protocol 1.5 and `RustCacheManagementV1`.
+    pub async fn rust_storage_preflight(
+        &mut self,
+        req: RustStoragePreflightRequest,
+    ) -> Result<RustStoragePreflightReport, ClientError> {
+        match self.rpc(Request::RustStoragePreflight(req)).await? {
+            Response::RustStoragePreflight(report) => Ok(*report),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "rust_storage_preflight",
             }),
         }
     }
@@ -866,7 +881,7 @@ impl MitiBoxClient {
     }
 
     async fn rpc(&mut self, request: Request) -> Result<Response, ClientError> {
-        request.check_backend_version(self.server_hello.negotiated_version)?;
+        request.check_version(self.server_hello.negotiated_version)?;
         let (req_id, mut rx) = self.send_request(request).await?;
         let res = Self::recv_rpc_msg(&self.conn, req_id, &mut rx).await;
         self.remove_pending_rpc(req_id);

@@ -1400,7 +1400,7 @@ async fn dispatch_request(
     request: Request,
     negotiated: ProtocolVersion,
 ) -> Result<Response, ApiError> {
-    request.check_backend_version(negotiated)?;
+    request.check_version(negotiated)?;
     let fingerprint = request.canonical_fingerprint();
     let lifecycle = state.lifecycle.clone();
     if matches!(request, Request::ListSnapshots { .. } | Request::SnapshotCleanup(_)) {
@@ -1538,6 +1538,10 @@ async fn dispatch_request(
             .rust_cache_status(req)
             .await
             .map(|r| Response::RustCacheStatus(Box::new(r))),
+        Request::RustStoragePreflight(req) => lifecycle
+            .rust_storage_preflight(req)
+            .await
+            .map(|r| Response::RustStoragePreflight(Box::new(r))),
         Request::RustCacheCleanup(req) => tokio::spawn(async move {
             lifecycle.rust_cache_cleanup(req, fingerprint).await
         })

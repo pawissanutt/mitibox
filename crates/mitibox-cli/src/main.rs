@@ -6,6 +6,7 @@ mod manager;
 mod service_cmd;
 mod shell_cmd;
 mod snapshot_cmd;
+mod storage;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -301,7 +302,7 @@ enum RustSeedAction {
         memory_mib: u32,
         #[arg(long, default_value_t = 64)]
         pids_max: u32,
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = storage::SEED_DISK_MIB)]
         writable_disk_mib: u32,
         #[arg(long, env = "MITIBOX_STATE_DIR")]
         state_dir: Option<PathBuf>,
@@ -349,6 +350,8 @@ enum RustSeedAction {
 
 #[derive(Debug, Subcommand)]
 enum RustAction {
+    /// Check disk space and cache limits before a Rust build. Changes nothing.
+    Preflight(storage::Plan),
     /// Prepare and verify Forge tools for a pinned Rust image.
     Forge {
         #[command(subcommand)]
@@ -875,6 +878,9 @@ async fn run(cli: Cli) -> Result<i32, String> {
         return doctor::run(args, resolve_socket(cli.socket).ok(), cli.json).await;
     }
     if let Command::Rust { action } = cli.command {
+        if let RustAction::Preflight(plan) = *action {
+            return storage::run(plan, resolve_socket(cli.socket)?, cli.json).await;
+        }
         return run_rust_local_command(*action, cli.json).map(|()| 0);
     }
     if let Command::Cache { ref action } = cli.command {
@@ -1926,6 +1932,7 @@ fn parse_build_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, S
 
 fn run_rust_local_command(action: RustAction, json_output: bool) -> Result<(), String> {
     match action {
+        RustAction::Preflight(_) => unreachable!("handled by the daemon"),
         RustAction::Forge { action } => forge::run(action, json_output),
         RustAction::Seed { action } => match action {
             RustSeedAction::Build {

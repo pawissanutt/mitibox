@@ -5,15 +5,18 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use mitibox_client::{ClientError, MitiBoxClient};
+use mitibox_client::{ClientConfig, ClientError, MitiBoxClient};
 use mitibox_daemon::{DaemonConfig, MitiBoxDaemon};
+use mitibox_protocol::frame::async_io::{read_frame, write_frame};
+use mitibox_protocol::messages::ResponseOutcome;
 use mitibox_protocol::{
-    Capability, CreateEnvironmentRequest, EnvironmentProfile, ErrorCode, OperationId, ProjectId,
-    ResourceProfile, RustCacheBudgetConfig, RustCacheCleanupMode, RustCacheCleanupRequest,
+    Capability, CreateEnvironmentRequest, EnvironmentProfile, ErrorCode, Frame, FrameLimits,
+    HelloRequest, OperationId, ProjectId, ProtocolVersion, Request, RequestEnvelope, ResourceProfile,
+    Response, ResponseEnvelope, RustCacheBudgetConfig, RustCacheCleanupMode, RustCacheCleanupRequest,
     RustCacheStatusRequest, RustCacheStoreKind, RustCompilerCacheMode, RustCompilerReuseReport,
-    RustDepBundleId, RustEnvironmentConfig, RustWarmBuildSettings, RustWarmSeedConfig,
-    RustWarmSeedId, RustWarmSeedMode, RustWarmSeedOutcome, SnapshotDigest, SnapshotFormat,
-    SnapshotLimits, TrustBoundaryId,
+    RustDepBundleId, RustEnvironmentConfig, RustStoragePreflightRequest, RustWarmBuildSettings,
+    RustWarmSeedConfig, RustWarmSeedId, RustWarmSeedMode, RustWarmSeedOutcome, SnapshotDigest,
+    SnapshotFormat, SnapshotLimits, StorageVerdict, TrustBoundaryId,
 };
 use mitibox_runtime::rust_cache_wire::{sha256_hex, WireArtifactPayload};
 use mitibox_runtime::{
@@ -24,6 +27,36 @@ use mitibox_runtime::{
     StoreActionInput, TrustedProducerContext, VerifiedImageToolchain,
 };
 use sha2::{Digest, Sha256};
+use tokio::net::UnixStream;
+
+fn storage_preflight_request(project_id: &str) -> RustStoragePreflightRequest {
+    serde_json::from_value(serde_json::json!({
+        "project_id": project_id,
+        "mode": "cold",
+        "writable_disk_mib": 128,
+        "seed_writable_disk_mib": 512,
+        "private_growth_bytes": 1024,
+        "invalidation_bytes": 2048,
+        "environments": 2
+    }))
+    .unwrap()
+}
+
+async fn control_rpc(stream: &mut UnixStream, request_id: u64, request: Request) -> ResponseOutcome {
+    let frame = Frame::control_json(&RequestEnvelope {
+        request_id,
+        request,
+    })
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    let frame = read_frame(stream, FrameLimits::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_slice(&frame.payload).unwrap();
+    assert_eq!(envelope.request_id, request_id);
+    envelope.outcome
+}
 
 fn current_toolchain() -> (RustToolchainRecord, VerifiedImageToolchain, std::path::PathBuf) {
     let rustc_out = Command::new("rustc").args(["-Vv"]).output().unwrap();
@@ -290,6 +323,15 @@ async fn cache_management_is_opt_in_and_default_runtime_reports_unsupported() {
         err,
         ClientError::Api(api) if api.code == ErrorCode::UnsupportedCapability
     ));
+    let err = client
+        .rust_storage_preflight(storage_preflight_request("demo"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Api(api) if api.code == ErrorCode::UnsupportedCapability
+            && api.details.get("capability").map(String::as_str) == Some("rust_cache_management_v1")
+    ));
     daemon.shutdown().await;
 }
 
@@ -462,6 +504,8 @@ async fn daemon_cache_governance_status_cleanup_restart_reconciliation_and_disab
     let sock = tmp.path().join("sock/mitiboxd.sock");
     let mut dcfg = DaemonConfig::new(&sock);
     dcfg.state_dir = Some(state_dir.clone());
+    dcfg.host_capacity.max_total_writable_disk_mib =
+        u64::from(ResourceProfile::default().writable_disk_mib) + 128;
     let daemon = MitiBoxDaemon::start(dcfg.clone(), rt.clone()).await.unwrap();
     let mut client = MitiBoxClient::connect(daemon.socket_path()).await.unwrap();
     assert!(client.supports(Capability::RustCacheManagementV1));
@@ -579,6 +623,86 @@ async fn daemon_cache_governance_status_cleanup_restart_reconciliation_and_disab
     assert!(status.total_allocated_bytes >= status.total_logical_bytes);
     assert!(status.pinned_allocated_bytes > 0);
     assert!(status.reclaimable_allocated_bytes > 0);
+
+    // Storage preflight uses the same pins and budget policy, and snapshots the actual
+    // writable disk reservation of the running environment (not the stopped environment).
+    let req = storage_preflight_request(project_id.as_str());
+    assert_eq!(
+        client.server_hello().negotiated_version,
+        ProtocolVersion::new(1, 5)
+    );
+    let preflight = client.rust_storage_preflight(req.clone()).await.unwrap();
+    assert_eq!(preflight.request, req);
+    assert_eq!(
+        preflight.host_limit_mib,
+        dcfg.host_capacity.max_total_writable_disk_mib
+    );
+    assert_eq!(
+        preflight.host_reserved_mib,
+        u64::from(env_a.resources.writable_disk_mib)
+    );
+    assert_eq!(preflight.host_shortfall_mib, 128);
+    assert_eq!(preflight.verdict, StorageVerdict::Insufficient);
+    assert_eq!(
+        daemon.reserved_capacity().await.writable_disk_mib,
+        preflight.host_reserved_mib
+    );
+    assert_eq!(preflight.project.limit_bytes, Some(1));
+    assert_eq!(preflight.global.limit_bytes, Some(1));
+    assert_eq!(preflight.global.pinned_bytes, status.pinned_allocated_bytes);
+    assert_eq!(preflight.global.reserved_bytes, status.total_reserved_bytes);
+    assert!(!serde_json::to_string(&preflight)
+        .unwrap()
+        .contains(state_dir.to_str().unwrap()));
+
+    // Protocol 1.4 supports snapshot management but not the new cache method.
+    let old_version = ProtocolVersion::new(1, 4);
+    let mut old = MitiBoxClient::connect_with_config(
+        daemon.socket_path(),
+        ClientConfig {
+            client_version: old_version,
+            ..ClientConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(old.supports(Capability::RustCacheManagementV1));
+    assert!(old.supports(Capability::SnapshotManagementV1));
+    old.list_snapshots().await.unwrap();
+    assert!(matches!(
+        old.rust_storage_preflight(req.clone()).await,
+        Err(ClientError::Api(err)) if err.code == ErrorCode::UnsupportedCapability
+    ));
+    old.rust_cache_status(RustCacheStatusRequest::default())
+        .await
+        .unwrap();
+
+    // A raw client cannot bypass the negotiated version check in the daemon.
+    let mut raw = UnixStream::connect(daemon.socket_path()).await.unwrap();
+    let hello = control_rpc(
+        &mut raw,
+        1,
+        Request::Hello(HelloRequest {
+            client_version: old_version,
+            client_name: "legacy-preflight-test".into(),
+            client_impl_version: None,
+            required_capabilities: vec![Capability::RustCacheManagementV1],
+        }),
+    )
+    .await;
+    assert!(matches!(
+        hello,
+        ResponseOutcome::Ok { response: Response::Hello(hello) }
+            if hello.negotiated_version == old_version
+    ));
+    let reply = control_rpc(&mut raw, 2, Request::RustStoragePreflight(req)).await;
+    assert!(matches!(
+        reply,
+        ResponseOutcome::Err { error }
+            if error.code == ErrorCode::UnsupportedCapability && error.message.contains("1.5")
+    ));
+    drop(raw);
+    drop(old);
 
     // 2. Dry-run cleanup reports plan without deleting anything.
     let dry = client

@@ -10,6 +10,87 @@ Default `node_shell` behavior and non-Rust daemon configurations are unchanged: 
 
 ---
 
+## Plan a Rust build
+
+Run `mitibox rust preflight` against the Rust-enabled daemon **before** preparing dependencies,
+building a seed or starting copies. It reads the state filesystem, active cache policy, pins,
+reservations and host writable capacity. It does not run Cargo, reserve space, change settings,
+reap stale writers or evict entries. Use the same daemon and state directory for the build.
+
+These are example planning inputs, not measurements of a particular project:
+
+```bash
+# Two private builds from a new bundle. Include old and new artifacts on invalidation.
+mitibox rust preflight --project demo --mode cold --environments 2 \
+  --dependency-mib 128 --staging-mib 256 --private-growth-mib 900 \
+  --invalidation-mib 600 --headroom-mib 1024
+
+# One shared target producer, then a private clone. Unknown CoW growth stays unknown.
+mitibox rust preflight --project demo --mode forge-target --seed-mib 6760 \
+  --seed-build-mib 7270 --dependency-mib 128 --staging-mib 256 --json
+
+# Reuse a stopped environment. Take its quota from env inspect, not a new profile.
+mitibox rust preflight --project demo --mode retained --retained-mib 1200 \
+  --writable-disk-mib 2048 --private-growth-mib 40 --invalidation-mib 400
+```
+
+### Choose estimates and limits
+
+CLI estimates use whole MiB (1,048,576 bytes). Round allocated blocks up. The typed
+`MitiBoxClient::rust_storage_preflight` and `--json` use bytes except for `_mib` fields.
+Pass the actual `writable_disk_mib` of the intended environment and of the seed producer.
+The CLI uses `env create`'s `ResourceProfile` default (2,048 MiB) and `rust seed build`'s
+separate default (512 MiB) unless overridden with `--writable-disk-mib` and
+`--seed-writable-disk-mib`. For Kithyard or a benchmark, use the resources sent by that
+caller, not an assumed Kithyard default. The persistent portion excludes `/run`, `/tmp`
+and shared memory. Host reservations charge the whole environment quota at start.
+
+- **Dependencies:** omit `--dependency-mib` to reuse a bundle. For new staging include the
+  sealed bundle with manifests and give `--staging-mib` for the simultaneous temporary vendor
+  tree, Cargo home and preparation workspace. The disk estimate assumes these share the state
+  filesystem. If `TMPDIR` or any store is on a different mount, check that mount separately.
+- **Seeds:** use `cargo-target`, `forge-target` or `forge-store` with `--seed-mib`. Supply
+  `--seed-build-mib` for a new producer's peak workspace, including temporary target and store
+  data and any hardlink expansion. If omitted, the sealed size is only a lower bound.
+  Use `--reuse-seed` only for an already published seed. The preflight checks storage, not
+  seed identity, trust or compatibility. The shared peak takes the larger of the build plus
+  a 64 KiB manifest allowance and the sealed allocation. A store-only seed can cost much more to produce than to keep.
+- **Private storage:** include project, home, build outputs and scratch in `--private-growth-mib`
+  for each copy. A Forge store is copied in full on top of that. For target seeds supply a
+  private delta measured with the intended storage mechanism. The 6.60 GiB Forge and 9.83 GiB
+  Cargo full-copy seed measurements are neither private growth estimates nor runtime timings.
+  For `retained`, existing usage counts against each quota but is already on disk.
+- **Invalidation:** give extra private growth with old artifacts still present, or explicitly
+  pass `--invalidation-mib 0` to exclude a rebuild. To publish a replacement bundle or seed,
+  count it as new; existing entries remain charged. Shared bytes count once, private growth
+  once per concurrent start. Disk needs the largest phase peak plus active cache reservations
+  and `--headroom-mib`, not the sum of all phases. Reserve margin for snapshots, other writers
+  and filesystem overhead. Active host quotas are capacity commitments, not measured disk use.
+
+### Act on the result
+
+Exit 0 means the estimated bytes fit without counting any eviction. Exit 3 means `insufficient` or `uncertain`.
+Known deficits take priority. Missing scratch, growth or invalidation estimates give lower
+bounds, not zero-cost writes. Missing filesystem data or uncertain pins also prevent a pass.
+An invalid request, unavailable daemon, older protocol or missing capability fails rather than
+substituting default budgets. A preflight is not admission: space can change, estimates may be
+low and real writers still reserve, evict or refuse under the policies below. A required seed
+can fail validation. If using fallback, check `cold` separately before relying on it.
+
+When only project or writable limits need changing, the report gives an optional minimum
+preset. To select it, add the reported `--rust-cache-project demo=BYTES` to the existing
+`mitiboxd` startup arguments for that project and restart. Repeat for distinct project IDs.
+Pass the indicated `--writable-disk-mib` separately to that project's `rust seed build` and
+`env create` commands. Recheck with those quotas. To undo, restore the previous startup
+arguments and restart, then omit the per-command overrides. This neither resizes existing
+copies nor changes global or store limits. Never edit `budgets.json` by hand.
+
+If a stricter global or store cap, disabled store, host capacity, fixed retained quota or free
+space still blocks the plan, a project override alone won't help. Check `cache status` for
+pins before considering cleanup. Prefer a smaller package set or fewer copies on a tight
+host. For repeated edits, retaining a compatible private target avoids another producer and
+clone. For a one-off build, a cold private target avoids paying for a seed.
+
 ## 1. Unified Store Layout, Versioning, Trust & Invalidation Rules
 
 All three stores live under private `0700` directories inside `<state_dir>`, structurally separate

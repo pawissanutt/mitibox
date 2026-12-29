@@ -9,9 +9,9 @@ use mitibox_protocol::{
     EnvironmentId, EnvironmentProfile, EnvironmentState, EnvironmentSummary, ErrorCode,
     ResourceProfile, RunGeneration, RuntimeHealth, RustCacheBudgetConfig, RustCacheCleanupRequest,
     RustCacheCleanupResponse, RustCacheReuseSummary, RustCacheStatusReport, RustCacheStatusRequest,
-    RustCompilerReuseReport, RustEnvironmentStatus, RustWarmSeedMode, ServiceInfo, ServiceStatus,
-    ServiceStreamId, ShellId, ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata,
-    UnsupportedCapability,
+    RustCompilerReuseReport, RustEnvironmentStatus, RustStoragePreflightReport,
+    RustStoragePreflightRequest, RustWarmSeedMode, ServiceInfo, ServiceStatus, ServiceStreamId,
+    ShellId, ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
 use sha2::{Digest, Sha256};
 
@@ -287,6 +287,7 @@ pub struct FakeRuntime {
     config: FakeRuntimeConfig,
     standalone_instance_id: RuntimeInstanceId,
     state: Arc<Mutex<FakeState>>,
+    cache_manager: Mutex<Option<Arc<RustCacheStoreManager>>>,
 }
 
 impl FakeRuntime {
@@ -295,6 +296,7 @@ impl FakeRuntime {
             config,
             standalone_instance_id: RuntimeInstanceId::generate(),
             state: Arc::new(Mutex::new(FakeState::default())),
+            cache_manager: Mutex::new(None),
         }
     }
 
@@ -2152,6 +2154,35 @@ impl RuntimeAdapter for FakeRuntime {
         mgr.cleanup(req, env_pins)
     }
 
+    fn rust_storage_preflight(
+        &self,
+        req: &RustStoragePreflightRequest,
+        env_pins: &[EnvironmentCachePin],
+        host_limit_mib: u64,
+        host_reserved_mib: u64,
+    ) -> Result<RustStoragePreflightReport, ApiError> {
+        self.require_ready()?;
+        self.require_capability(Capability::RustCacheManagementV1)?;
+        if self.config.rust.is_none() {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                "fake runtime has no Rust state_dir configured",
+            ));
+        }
+        let manager = self
+            .cache_manager
+            .lock()
+            .expect("fake cache manager lock")
+            .clone()
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "Rust cache manager is not initialized",
+                )
+            })?;
+        manager.storage_preflight(req, env_pins, host_limit_mib, host_reserved_mib)
+    }
+
     fn reconcile_rust_cache_stores(
         &self,
         env_pins: &[EnvironmentCachePin],
@@ -2166,7 +2197,9 @@ impl RuntimeAdapter for FakeRuntime {
         let mgr =
             RustCacheStoreManager::open(&rust_cfg.state_dir, self.config.cache_budgets.clone())?;
         mgr.save_budgets(&self.config.cache_budgets)?;
-        mgr.reconcile_on_startup(env_pins)
+        let report = mgr.reconcile_on_startup(env_pins)?;
+        *self.cache_manager.lock().expect("fake cache manager lock") = Some(Arc::new(mgr));
+        Ok(report)
     }
 }
 

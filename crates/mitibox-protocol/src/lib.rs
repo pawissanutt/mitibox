@@ -9,6 +9,7 @@ pub mod frame;
 pub mod ids;
 pub mod messages;
 pub mod snapshots;
+pub mod storage;
 pub mod types;
 pub mod version;
 
@@ -32,6 +33,10 @@ pub use messages::{
 pub use snapshots::{
     SnapshotCleanupRequest, SnapshotCleanupResponse, SnapshotInventory, SnapshotItem,
     SnapshotProtection,
+};
+pub use storage::{
+    RustStorageMode, RustStoragePreflightReport, RustStoragePreflightRequest, StorageBudget,
+    StoragePeaks, StoragePreset, StorageVerdict,
 };
 pub use types::{
     Capability, CapabilitySet, CowMechanism, DaemonLimits, DaemonStatus, DeclaredService,

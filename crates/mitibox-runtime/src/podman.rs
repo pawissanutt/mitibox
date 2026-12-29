@@ -28,9 +28,10 @@ use mitibox_protocol::{
     ErrorCode, NetworkMode, ResourceProfile, RunGeneration, RuntimeHealth, RustCacheBudgetConfig,
     RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheReuseSummary,
     RustCacheStatusReport, RustCacheStatusRequest, RustCacheStoreKind, RustCompilerReuseReport,
-    RustEnvironmentConfig, RustEnvironmentStatus, RustWarmBuildSettings, RustWarmSeedId,
-    RustWarmSeedMode, RustWarmSeedReport, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId,
-    ShellSignal, SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
+    RustEnvironmentConfig, RustEnvironmentStatus, RustStoragePreflightReport,
+    RustStoragePreflightRequest, RustWarmBuildSettings, RustWarmSeedId, RustWarmSeedMode,
+    RustWarmSeedReport, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellSignal,
+    SnapshotDigest, SnapshotId, SnapshotMetadata, UnsupportedCapability,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -4213,6 +4214,23 @@ impl RuntimeAdapter for PodmanRuntime {
             ));
         };
         rp.cache_manager.cleanup(req, env_pins)
+    }
+
+    fn rust_storage_preflight(
+        &self,
+        req: &RustStoragePreflightRequest,
+        env_pins: &[EnvironmentCachePin],
+        host_limit_mib: u64,
+        host_reserved_mib: u64,
+    ) -> Result<RustStoragePreflightReport, ApiError> {
+        let Some(ref rp) = self.preflight.rust_profile else {
+            return Err(ApiError::unsupported_capability(
+                Capability::RustCacheManagementV1,
+                "bounded Rust cache storage management requires --rust-image <repo>@sha256:<digest>",
+            ));
+        };
+        rp.cache_manager
+            .storage_preflight(req, env_pins, host_limit_mib, host_reserved_mib)
     }
 
     fn reconcile_rust_cache_stores(

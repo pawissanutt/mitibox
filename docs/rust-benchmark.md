@@ -315,8 +315,9 @@ The new `--output-dir` contains:
   `dependencies -> compiler_cache -> warm_seeds`).
 - **Disk budgets for Kithyard `dev` profile**: Full debuginfo builds of `kithyard` + `kithyard-daemon`
   allocate ~9.9 GiB in `/data/cargo-target` (or ~11.6 GiB in a sealed warm seed after breaking
-  Cargo-internal binary hardlinks), exceeding MitiBox's default 512 MiB writable disk cap and
-  4 GiB per-project cache ceiling. A retained `warm-private` target undergoing an invalidating
+  Cargo-internal binary hardlinks). This exceeds the standalone seed builder's 512 MiB default,
+  `env create`'s 2,048 MiB default and the 4 GiB project cache default. [Check the actual quotas](rust-cache-storage.md#plan-a-rust-build)
+  before comparing modes. A retained `warm-private` target undergoing an invalidating
   `RUSTFLAGS` change accumulates both artifact sets (~16.0 GiB total) because Cargo keeps prior
   hashed artifacts in `target/`. Pass explicit `--writable-disk-mib 24576` and `--cache-max-mib 32768`.
 - **Do not extrapolate beyond the measured scope**: This benchmark measures the standalone Kithyard

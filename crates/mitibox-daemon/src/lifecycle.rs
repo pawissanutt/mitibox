@@ -22,8 +22,8 @@ use mitibox_protocol::{
     DeleteEnvironmentResponse, EnvironmentDetail, EnvironmentId, EnvironmentProfile,
     EnvironmentState, EnvironmentSummary, ErrorCode, ImportSnapshotResponse, OperationId, Response,
     RunGeneration, RustCacheCleanupRequest, RustCacheReuseSummary, RustCacheStatusReport,
-    RustCacheStatusRequest, RustWarmSeedOutcome, ServiceInfo, ServiceStatus, ShellCloseReason,
-    PROTOCOL_VERSION,
+    RustCacheStatusRequest, RustStoragePreflightReport, RustStoragePreflightRequest,
+    RustWarmSeedOutcome, ServiceInfo, ServiceStatus, ShellCloseReason, PROTOCOL_VERSION,
 };
 use mitibox_protocol::messages::LifecycleMutationResponse;
 use mitibox_runtime::{
@@ -408,10 +408,18 @@ impl LifecycleManager {
     async fn collect_env_cache_pins_and_reuse(
         &self,
     ) -> (Vec<EnvironmentCachePin>, RustCacheReuseSummary) {
-        let records: Vec<PersistedEnvRecord> = {
+        let records = {
             let core = self.core.lock().await;
             core.persisted.environments.values().cloned().collect()
         };
+        self.summarize_env_cache(records, true)
+    }
+
+    fn summarize_env_cache(
+        &self,
+        records: Vec<PersistedEnvRecord>,
+        include_reuse: bool,
+    ) -> (Vec<EnvironmentCachePin>, RustCacheReuseSummary) {
         let mut pins = Vec::new();
         let mut reuse = RustCacheReuseSummary::default();
 
@@ -486,6 +494,9 @@ impl LifecycleManager {
                 compiler_cache_namespace_id: None,
             });
 
+            if !include_reuse {
+                continue;
+            }
             if let Some(mut rust_status) = rec.rust_status {
                 if let Some(live) = self.runtime.rust_compiler_cache_report(&rec.env_id) {
                     rust_status.compiler_cache = live;
@@ -534,11 +545,7 @@ impl LifecycleManager {
         (pins, reuse)
     }
 
-    /// Return bounded Rust cache status across dependency, compiler, and warm seed stores.
-    pub async fn rust_cache_status(
-        &self,
-        req: RustCacheStatusRequest,
-    ) -> Result<RustCacheStatusReport, ApiError> {
+    fn require_rust_cache_management(&self) -> Result<(), ApiError> {
         let rt_info = self.runtime.info();
         if !rt_info
             .capabilities
@@ -553,9 +560,39 @@ impl LifecycleManager {
                 reason,
             ));
         }
+        Ok(())
+    }
+
+    /// Return bounded Rust cache status across dependency, compiler, and warm seed stores.
+    pub async fn rust_cache_status(
+        &self,
+        req: RustCacheStatusRequest,
+    ) -> Result<RustCacheStatusReport, ApiError> {
+        self.require_rust_cache_management()?;
         let (env_pins, reuse) = self.collect_env_cache_pins_and_reuse().await;
         self.call_runtime(move |rt| rt.rust_cache_status(&req, &env_pins, Some(reuse)))
             .await
+    }
+
+    /// Preview the storage headroom for a Rust workload without reserving capacity.
+    pub async fn rust_storage_preflight(
+        &self,
+        req: RustStoragePreflightRequest,
+    ) -> Result<RustStoragePreflightReport, ApiError> {
+        self.require_rust_cache_management()?;
+        let (records, host_limit_mib, host_reserved_mib) = {
+            let core = self.core.lock().await;
+            (
+                core.persisted.environments.values().cloned().collect(),
+                core.capacity.limits().max_total_writable_disk_mib,
+                core.capacity.usage().writable_disk_mib,
+            )
+        };
+        let (env_pins, _) = self.summarize_env_cache(records, false);
+        self.call_runtime(move |rt| {
+            rt.rust_storage_preflight(&req, &env_pins, host_limit_mib, host_reserved_mib)
+        })
+        .await
     }
 
     /// Run safe, bounded Rust cache cleanup with idempotent OperationId support.
@@ -564,21 +601,8 @@ impl LifecycleManager {
         req: RustCacheCleanupRequest,
         fingerprint: String,
     ) -> Result<Response, ApiError> {
-        let rt_info = self.runtime.info();
-        if !rt_info
-            .capabilities
-            .supports(Capability::RustCacheManagementV1)
-        {
-            let reason = rt_info
-                .capabilities
-                .unsupported_reason(Capability::RustCacheManagementV1)
-                .unwrap_or("bounded Rust cache management is not enabled");
-            return Err(ApiError::unsupported_capability(
-                Capability::RustCacheManagementV1,
-                reason,
-            )
-            .with_operation_id(req.operation_id));
-        }
+        self.require_rust_cache_management()
+            .map_err(|e| e.with_operation_id(req.operation_id.clone()))?;
         req.validate()
             .map_err(|e| ApiError::from(e).with_operation_id(req.operation_id.clone()))?;
 

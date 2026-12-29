@@ -976,6 +976,46 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
         .await
         .unwrap();
 
+    let preflight = |args: &[&str]| {
+        Command::new(bin)
+            .args(["--socket", &sock_str, "rust", "preflight", "--project", "cli-rust"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let cold_args = ["--mode", "cold", "--private-growth-mib", "24", "--invalidation-mib", "8"];
+    let cold = preflight(&[&cold_args[..], &["--json"]].concat());
+    assert!(cold.status.success(), "{}", String::from_utf8_lossy(&cold.stderr));
+    let plan: Value = serde_json::from_slice(&cold.stdout).unwrap();
+    assert_eq!(plan["verdict"], "fits");
+    assert_eq!(
+        plan["request"]["writable_disk_mib"],
+        mitibox_protocol::ResourceProfile::default().writable_disk_mib
+    );
+    assert_eq!(plan["request"]["seed_writable_disk_mib"], 512);
+    let fit = preflight(&cold_args);
+    assert!(String::from_utf8_lossy(&fit.stdout).contains("Fits the estimates"));
+
+    let seed = [
+        "--mode", "forge-target", "--seed-mib", "6760", "--seed-build-mib", "7270",
+        "--dependency-mib", "128", "--staging-mib", "256", "--invalidation-mib", "2048",
+    ];
+    let unknown = preflight(&seed);
+    assert_eq!(unknown.status.code(), Some(3));
+    let text = String::from_utf8(unknown.stdout).unwrap();
+    assert!(text.contains("copy-on-write") && !text.contains("--rust-cache-project"));
+    let short = preflight(&[&seed[..], &["--private-growth-mib", "384"]].concat());
+    assert_eq!(short.status.code(), Some(3));
+    let short_text = String::from_utf8(short.stdout).unwrap();
+    assert!(short_text.contains("Not enough capacity"));
+    assert!(!short_text.contains(state_dir.to_str().unwrap()));
+    let lower = preflight(&["--mode", "cargo-target", "--seed-mib", "9400", "--reuse-seed"]);
+    assert_eq!(lower.status.code(), Some(3));
+    let lower_text = String::from_utf8(lower.stdout).unwrap();
+    assert!(lower_text.contains("Environments unknown · invalidated unknown"));
+    assert!(lower_text.contains("known subtotal"));
+    assert!(short_text.contains("Project cache: raise the cap"));
+
     // Startup reconciliation already cleaned `.staging-999999-cli`, leaving corrupt bundle.
     assert!(!incomplete.exists());
     assert!(corrupt.exists());

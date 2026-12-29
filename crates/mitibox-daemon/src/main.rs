@@ -95,6 +95,10 @@ struct Cli {
     #[arg(long)]
     rust_cache_project_max_bytes: Option<u64>,
 
+    /// Override one project's cache ceiling in bytes. Repeat for other projects.
+    #[arg(long, value_name = "PROJECT=BYTES", value_parser = project_budget, requires = "rust_image", conflicts_with = "fake_runtime")]
+    rust_cache_project: Vec<(ProjectId, u64)>,
+
     /// Optional per-store cap in MiB for the Rust dependency bundle store.
     #[arg(long)]
     rust_deps_max_mib: Option<u64>,
@@ -130,6 +134,14 @@ struct Cli {
     /// Maximum total reserved writable disk budget in MiB.
     #[arg(long)]
     max_total_writable_disk_mib: Option<u64>,
+}
+
+fn project_budget(raw: &str) -> Result<(ProjectId, u64), String> {
+    let (project, bytes) = raw.split_once('=').ok_or("expected PROJECT=BYTES")?;
+    Ok((
+        ProjectId::parse(project).map_err(|e| e.to_string())?,
+        bytes.parse().map_err(|_| "expected a nonnegative byte count")?,
+    ))
 }
 
 fn default_state_dir() -> Result<PathBuf, String> {
@@ -220,6 +232,12 @@ async fn main() -> ExitCode {
         }
         if let Some(bytes) = cli.rust_cache_project_max_bytes {
             cache_budgets.default_per_project_max_bytes = Some(bytes);
+        }
+        for (project, bytes) in cli.rust_cache_project {
+            if cache_budgets.per_project_max_bytes.insert(project.clone(), bytes).is_some() {
+                eprintln!("error: duplicate --rust-cache-project for {project}");
+                return ExitCode::from(2);
+            }
         }
         if let Some(mib) = cli.rust_deps_max_mib {
             cache_budgets

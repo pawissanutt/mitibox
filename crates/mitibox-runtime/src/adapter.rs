@@ -7,8 +7,9 @@ use mitibox_protocol::{
     EnvironmentId, EnvironmentProfile, EnvironmentSummary, ResourceProfile, RunGeneration,
     RuntimeHealth, RustCacheCleanupRequest, RustCacheCleanupResponse, RustCacheReuseSummary,
     RustCacheStatusReport, RustCacheStatusRequest, RustCompilerReuseReport, RustEnvironmentConfig,
-    RustEnvironmentStatus, ServiceInfo, ServiceStatus, ServiceStreamId, ShellId, ShellMode,
-    ShellSignal, SnapshotDigest, SnapshotFormat, SnapshotId, SnapshotMetadata,
+    RustEnvironmentStatus, RustStoragePreflightReport, RustStoragePreflightRequest, ServiceInfo,
+    ServiceStatus, ServiceStreamId, ShellId, ShellMode, ShellSignal, SnapshotDigest, SnapshotFormat,
+    SnapshotId, SnapshotMetadata,
 };
 
 use crate::ownership::{ObservedContainer, RunOwnership, StorageInspection, StorageOwnership};
@@ -342,6 +343,24 @@ pub trait RuntimeAdapter: Send + Sync {
         let reason = caps
             .unsupported_reason(Capability::RustCacheManagementV1)
             .unwrap_or("bounded Rust cache management is not enabled on this runtime");
+        Err(ApiError::unsupported_capability(
+            Capability::RustCacheManagementV1,
+            reason,
+        ))
+    }
+
+    /// Preview host and cache storage headroom without reserving or reclaiming it.
+    fn rust_storage_preflight(
+        &self,
+        _req: &RustStoragePreflightRequest,
+        _env_pins: &[EnvironmentCachePin],
+        _host_limit_mib: u64,
+        _host_reserved_mib: u64,
+    ) -> Result<RustStoragePreflightReport, ApiError> {
+        let caps = self.info().capabilities;
+        let reason = caps
+            .unsupported_reason(Capability::RustCacheManagementV1)
+            .unwrap_or("Rust storage preflight is not enabled on this runtime");
         Err(ApiError::unsupported_capability(
             Capability::RustCacheManagementV1,
             reason,

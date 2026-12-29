@@ -5562,6 +5562,8 @@ fn bound_cleanup_response_wire_size(resp: &mut RustCacheCleanupResponse) {
     }
 }
 
+mod preflight;
+
 #[cfg(test)]
 mod clone_handoff;
 

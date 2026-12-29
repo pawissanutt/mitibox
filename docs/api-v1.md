@@ -1,6 +1,6 @@
-# MitiBox Local API Specification (v1.4)
+# MitiBox Local API Specification (v1.5)
 
-Status: **v1.4 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
+Status: **v1.5 Draft Contract** (implemented by `mitibox-protocol`, `mitibox-runtime`, `mitibox-daemon`, `mitibox-client`, and `mitibox-cli`).
 
 This document defines the versioned local Unix-socket API, wire framing, opaque identifiers, snapshot import and cleanup, the runtime adapter boundary, and downstream client pinning rules for MitiBox.
 
@@ -70,7 +70,7 @@ Every message on the Unix socket uses a fixed 9-byte big-endian binary header fo
 The very first frame sent by a client after connecting MUST be `ControlJson` carrying `Request::Hello`. Any other method or frame type before handshake fails with `invalid_request` / `malformed_frame` and closes the connection. Handshakes must complete within the daemon's handshake timeout (default 5s).
 
 ### 3.2 Version Negotiation (`major.minor`)
-- Current protocol version: **`1.4`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 4`, `MIN_SUPPORTED_MINOR = 0`).
+- Current protocol version: **`1.5`** (`PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 5`, `MIN_SUPPORTED_MINOR = 0`).
 - `major` MUST match exactly. A client sending `0.x` or `2.x` receives `ErrorCode::ProtocolVersionMismatch` with `client_version`, `server_version`, and `server_min_version` in `error.details`, and the connection closes.
 - Within matching `major`, `negotiated_minor = min(client.minor, server.minor)` provided `client.minor >= server_min_minor`.
 
@@ -206,6 +206,7 @@ Every error response carries `{ code, message, retryable, operation_id?, details
 - Control-plane cancellation is requested via `CancelOperation { operation_id }`.
 
 ### 5.5 Rust Cache Governance (`rust_cache_management_v1`)
+- **`RustStoragePreflight` (`RustStoragePreflightRequest` -> `RustStoragePreflightReport`)**, protocol 1.5 or newer: `rust_storage_preflight` estimates one project's staged build and concurrent starts without claiming capacity. Both peers reject the method on older negotiated versions. Supply the actual environment and seed-builder quotas in MiB. The [storage guide](rust-cache-storage.md#plan-a-rust-build) defines the byte estimates, verdicts and optional project preset. The call needs no operation ID.
 - **`RustCacheStatus` (`RustCacheStatusRequest` -> `RustCacheStatusReport`)**:
   - Optional filters and pagination: `store` (`dependencies` | `compiler_cache` | `warm_seeds`), `project_id`, `max_entries_per_store`, `offset`.
   - Returns `governance_schema_version`, `backing_filesystem`, `shared_block_accounting_model`, configured `limits` (`RustCacheBudgetConfig`), aggregate and per-store `logical_bytes` vs `allocated_bytes`, `reserved_bytes`, `reclaimable_allocated_bytes`, `pinned_allocated_bytes`, per-store `schema_version`, `trust_rule`, `invalidation_rules`, opaque entry summaries (health, pin state, pin reasons, never leaking host paths), per-project usage, `reuse_summary` (dep bundle reuse, compiler hits/misses/bypasses, warm seed clones/fallbacks, `budget_refusals`, `budget_bypasses`, `fallback_reasons`, `bypass_reasons`), `supported_cleanup_modes`, and `active_reservations`. Detail lists are automatically bounded to fit inside `MAX_FRAME_PAYLOAD_BYTES` (256 KiB), setting `details_truncated`, `entries_truncated`, and `omitted_*_count` when trimmed while preserving exact aggregate totals.
@@ -302,7 +303,7 @@ Downstream Rust consumers (for example, a standalone tool or a Kithyard client a
    mitibox-client = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    mitibox-protocol = { git = "https://example.invalid/mitibox.git", tag = "api-v1.0.0", rev = "<exact-40-char-commit-sha>" }
    ```
-   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.4`) are locked reproducibly.
+   Commit `Cargo.lock` so the exact crate source and protocol constants (`PROTOCOL_VERSION = 1.5`) are locked reproducibly.
 
 3. **Language-agnostic contract pinning via golden fixtures**:
-   - Non-Rust clients can vendor the versioned wire fixtures in `fixtures/protocol/v1/`, listed in `manifest.json`. Use them to verify framing, capability checks, error codes, and JSON serialization against protocol 1.4. `snapshot_management.json` covers inventory, cleanup preview, apply, and replay.
+   - Non-Rust clients can vendor the versioned wire fixtures in `fixtures/protocol/v1/`, listed in `manifest.json`. Use them to verify framing, capability checks, error codes, and JSON serialization against protocol 1.5. `snapshot_management.json` covers inventory, cleanup preview, apply, and replay.

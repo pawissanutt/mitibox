@@ -67,6 +67,7 @@ use crate::snapshot::{
 };
 
 pub const RUST_WARM_SEED_SCHEMA_VERSION: u32 = 1;
+pub(crate) const MANIFEST_HEADROOM_BYTES: u64 = 64 * 1024;
 
 const SEEDS_ROOT_SUBDIR: &str = "rust-warm-seeds";
 const SEEDS_SUBDIR: &str = "seeds";
@@ -806,7 +807,6 @@ fn build_seed(req: &BuildRustWarmSeedRequest, kind: SeedKind) -> Result<BuiltRus
             SnapshotEntryKind::Directory | SnapshotEntryKind::RelativeSymlink { .. } => 4096,
         })
         .fold(4096u64, |acc, v| acc.saturating_add(v));
-    const MANIFEST_HEADROOM_BYTES: u64 = 64 * 1024;
     let min_build_bytes = base_est.saturating_add(16 * 1024);
     let desired_build_bytes = split
         .persistent_bytes()
