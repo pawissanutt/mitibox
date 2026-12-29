@@ -190,7 +190,8 @@ pub(crate) fn manage(
         return Err(ApiError::new(
             ErrorCode::Conflict,
             "confirmation no longer matches; nothing was deleted",
-        ));
+        )
+        .with_detail("reason", "snapshot_confirmation_mismatch"));
     }
     let mut result = SnapshotCleanupResponse {
         schema_version: 1,

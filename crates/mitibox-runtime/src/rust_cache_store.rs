@@ -63,6 +63,13 @@ const DEPS_BUNDLES_COMPONENTS: &[&str] = &["rust-deps", "bundles"];
 const COMPILER_NAMESPACES_COMPONENTS: &[&str] = &["rust-cache", "namespaces"];
 const WARM_SEEDS_COMPONENTS: &[&str] = &["rust-warm-seeds", "seeds"];
 
+/// Unpublished seed entries are not manifests, even after an interrupted build.
+pub(crate) fn is_incomplete_seed(name: &str) -> bool {
+    [".staging-", ".stage-", ".build-", ".tmp-", ".evicting-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 const META_SUBDIR: &str = "rust-cache-meta";
 const LEASES_SUBDIR: &str = "leases";
 const RESERVATIONS_SUBDIR: &str = "reservations";
@@ -2169,12 +2176,7 @@ impl RustCacheStoreManager {
                 continue;
             };
             let path = ent.path();
-            if name.starts_with(".staging-")
-                || name.starts_with(".stage-")
-                || name.starts_with(".build-")
-                || name.starts_with(".tmp-")
-                || name.starts_with(".evicting-")
-            {
+            if is_incomplete_seed(name) {
                 let (locked, reasons, stale) =
                     self.inspect_live_lease(RustCacheStoreKind::WarmSeeds, name, reap_stale);
                 *cleaned_stale_meta += stale;

@@ -36,7 +36,7 @@ pub async fn list(
     let inventory = client
         .list_snapshots()
         .await
-        .map_err(|e| format_client_error(&e, socket_path))?;
+        .map_err(|e| format_snapshot_error(&e, socket_path))?;
     if json {
         println!(
             "{}",
@@ -67,7 +67,7 @@ pub async fn cleanup(args: CleanupArgs, socket_path: &Path, json: bool) -> Resul
     let response = client
         .snapshot_cleanup(request)
         .await
-        .map_err(|e| format_cleanup_error(&e, socket_path))?;
+        .map_err(|e| format_snapshot_error(&e, socket_path))?;
     if json {
         println!(
             "{}",
@@ -80,14 +80,20 @@ pub async fn cleanup(args: CleanupArgs, socket_path: &Path, json: bool) -> Resul
 }
 
 /// The shared hints for these codes refer to environments, so replace them.
-fn format_cleanup_error(err: &ClientError, socket_path: &Path) -> String {
+fn format_snapshot_error(err: &ClientError, socket_path: &Path) -> String {
     let mut message = format_client_error(err, socket_path);
     let hint = match err {
         ClientError::Api(api) if api.code == ErrorCode::NotFound => {
             "run `mitibox snapshot list` to see stored snapshot IDs"
         }
         ClientError::Api(api) if api.code == ErrorCode::Conflict => {
-            "review the selection with `--dry-run` before confirming again"
+            match api.details.get("reason").map(String::as_str) {
+                Some("snapshot_store_busy") => "wait for the seed build to finish, then retry",
+                Some("snapshot_confirmation_mismatch") => {
+                    "review the selection with `--dry-run` before confirming again"
+                }
+                _ => "check the state directory's ownership and permissions, then retry",
+            }
         }
         _ => return message,
     };
@@ -108,7 +114,10 @@ fn print_cleanup(response: &SnapshotCleanupResponse) {
             println!("replayed:     yes (result of the original run; nothing more was deleted)");
         }
         print_ids("deleted", &response.deleted);
-        println!("removed:      {} B of snapshot storage", response.freed_bytes);
+        println!(
+            "removed:      {} B of snapshot storage",
+            response.freed_bytes
+        );
     }
     println!("protected:    {}", response.protected.len());
     for item in &response.protected {

@@ -20,10 +20,7 @@ pub(crate) struct Store {
 }
 
 fn conflict() -> ApiError {
-    ApiError::new(
-        ErrorCode::Conflict,
-        "cannot verify snapshot storage; check ownership and retry with a new preview",
-    )
+    ApiError::new(ErrorCode::Conflict, "cannot verify snapshot storage")
 }
 
 fn private_file(path: &Path, limit: u64) -> Result<(File, Metadata), ApiError> {

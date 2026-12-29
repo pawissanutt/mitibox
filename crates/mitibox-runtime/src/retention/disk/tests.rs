@@ -171,6 +171,39 @@ fn seed_publication_is_serialized_and_protects_only_its_base() {
 }
 
 #[test]
+fn interrupted_seed_build_does_not_block_an_unrelated_snapshot() {
+    let (temp, store) = setup();
+    let id = publish(&store, b"unrelated project");
+    let seeds = temp.path().join("rust-warm-seeds/seeds");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&seeds)
+        .unwrap();
+    for name in [
+        ".build-1-2",
+        ".stage-1-2",
+        ".staging-1",
+        ".tmp-1-2",
+        ".evicting-abc",
+    ] {
+        fs::create_dir(seeds.join(name)).unwrap();
+    }
+    let token = cleanup(&store, &id, None).unwrap().confirmation.unwrap();
+    let unknown = seeds.join(".unknown-1-2");
+    fs::create_dir(&unknown).unwrap();
+    let blocked = cleanup(&store, &id, None).unwrap();
+    assert_eq!(
+        blocked.protected[0].protected_reasons,
+        [SnapshotProtection::UncertainOwnership]
+    );
+    assert!(cleanup(&store, &id, Some(token.clone())).is_err());
+    fs::remove_dir(unknown).unwrap();
+    assert_eq!(cleanup(&store, &id, Some(token)).unwrap().deleted, [id]);
+    assert_eq!(fs::read_dir(seeds).unwrap().count(), 5);
+}
+
+#[test]
 fn links_malformed_pairs_and_orphan_storage_fail_closed() {
     let (temp, store) = setup();
     let id = publish(&store, b"source");

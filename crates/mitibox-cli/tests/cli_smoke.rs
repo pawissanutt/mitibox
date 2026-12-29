@@ -1043,7 +1043,46 @@ async fn cli_exercises_rust_cache_status_and_cleanup_online_and_offline() {
     assert_eq!(gc_json["reclaimed_entries"].as_array().unwrap().len(), 1);
     assert!(!corrupt.exists());
 
+    check_snapshot_store_hints(&sock_str, &state_dir);
     daemon.shutdown().await;
+}
+
+fn check_snapshot_store_hints(socket: &str, state: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+    let commands: &[&[&str]] = &[
+        &["list"],
+        &["cleanup", "--snapshot", "snap_0000000000000001", "--dry-run"],
+    ];
+    let errors = || {
+        let mut messages = Vec::new();
+        for args in commands {
+            let output = Command::new(mitibox_bin())
+                .args(["--socket", socket, "snapshot"])
+                .args(*args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let message = String::from_utf8(output.stderr).unwrap();
+            println!("$ mitibox snapshot {}\n{message}", args.join(" "));
+            messages.push(message);
+        }
+        messages
+    };
+    let guard = std::fs::File::open(state).unwrap();
+    // SAFETY: hold the same shared directory lock as a seed builder until drop.
+    let rc = unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    assert_eq!(rc, 0);
+    let busy = errors();
+    drop(guard);
+    let moved = state.with_extension("unavailable");
+    std::fs::rename(state, &moved).unwrap();
+    let unavailable = errors();
+    std::fs::rename(moved, state).unwrap();
+    for message in busy.iter().chain(&unavailable) {
+        assert!(!message.contains("mitibox env") && !message.contains("--dry-run"), "{message}");
+    }
+    assert!(busy.iter().all(|m| m.contains("seed build") && m.contains("retry")));
+    assert!(unavailable.iter().all(|m| m.contains("ownership")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1182,6 +1221,7 @@ async fn cli_lists_and_cleans_up_named_snapshots_against_fake_runtime() {
     let wrong = run(&[&select[..], &["--confirm", &token]].concat());
     assert!(!wrong.status.success());
     let wrong_err = String::from_utf8_lossy(&wrong.stderr);
+    println!("$ mitibox snapshot cleanup (mismatched confirmation)\n{wrong_err}");
     assert!(
         wrong_err.contains("[conflict]") && wrong_err.contains("with `--dry-run`"),
         "{wrong_err}"

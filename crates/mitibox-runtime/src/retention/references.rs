@@ -27,9 +27,14 @@ pub(super) fn private_dir(path: &Path) -> io::Result<File> {
 fn lock(root: &File, mode: libc::c_int) -> Result<(), ApiError> {
     // SAFETY: the directory descriptor stays open until after the guarded operation.
     if unsafe { libc::flock(root.as_raw_fd(), mode) } != 0 {
+        if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+            return Err(ApiError::new(ErrorCode::Conflict, "snapshot store is busy")
+                .with_detail("reason", "snapshot_store_busy")
+                .with_retryable(true));
+        }
         return Err(ApiError::new(
             ErrorCode::Conflict,
-            "snapshot store is busy or unavailable; retry later",
+            "cannot lock snapshot storage",
         ));
     }
     Ok(())
@@ -81,7 +86,7 @@ impl SnapshotPins {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_str().ok_or(io::ErrorKind::InvalidData)?;
-            if name.starts_with(".stage-") {
+            if crate::rust_cache_store::is_incomplete_seed(name) {
                 continue;
             }
             let id = RustWarmSeedId::parse(name).map_err(|_| io::ErrorKind::InvalidData)?;
